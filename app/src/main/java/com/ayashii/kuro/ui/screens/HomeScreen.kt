@@ -206,6 +206,9 @@ fun HomeScreen(
     val favorites by viewModel.favorites.collectAsState()
     val recentlyPlayed by viewModel.recentlyPlayed.collectAsState()
     val favoriteIds = remember(favorites) { favorites.mapTo(HashSet()) { it.id } }
+    /* Hoisted once per screen: TrackItem rows receive this instead of each row*/
+    /* re-reading two Settings.Global animation scales (see rememberReducedMotion).*/
+    val reducedMotion = rememberReducedMotion()
 
     var showProfileMenu by rememberSaveable { mutableStateOf(false) }
     var showLoginWebView by rememberSaveable { mutableStateOf(false) }
@@ -452,7 +455,8 @@ fun HomeScreen(
                                         onFavoriteClick = { viewModel.toggleFavorite(track) },
                                         onMoreClick = { trackForOptions = track },
                                         onPlayNext = { playNextFromUi(track, viewModel) },
-                                        onAddQueue = { viewModel.addToQueue(track) }
+                                        onAddQueue = { viewModel.addToQueue(track) },
+                                        reducedMotion = reducedMotion
                                     )
                                 }
                                 item { Spacer(modifier = Modifier.height(130.dp)) }

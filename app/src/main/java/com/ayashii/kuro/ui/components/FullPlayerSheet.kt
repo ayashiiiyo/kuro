@@ -1659,9 +1659,11 @@ private fun formatMs(ms: Long): String {
  * ARTWORK PAGER (feature 2) + PLAY/PAUSE BREATHING (feature 3) + DOUBLE-TAP SEEK
  * (feature 4), extracted from the old hand-rolled swipe Box.
  *
- * - HorizontalPager over the queue: swipe left = next, right = previous. Neighbor
- *   covers peek at the edges via pageSpacing + contentPadding. When a page settles
- *   past half its width, the track is committed via playTrackAtIndex.
+ * - HorizontalPager over the queue: swipe left = next, right = previous. Pages
+ *   render full-bleed inside the framed card (zero contentPadding and zero
+ *   pageSpacing), so exactly one artwork is visible with no neighbor slivers in
+ *   the gutters; swipe navigation between artworks is preserved. When a page
+ *   settles past half its width, the track is committed via playTrackAtIndex.
  * - External track changes (notification / queue skips) snap the pager with
  *   scrollToPage (no animation) so the visible page always equals the playing track.
  * - The artwork breathes: scale 1.0 while playing, 0.92 while paused
@@ -1786,8 +1788,8 @@ private fun ArtworkPagerSection(
         } else {
             HorizontalPager(
                 state = pagerState,
-                pageSpacing = 12.dp,
-                contentPadding = PaddingValues(horizontal = 24.dp),
+                pageSpacing = 0.dp,
+                contentPadding = PaddingValues(0.dp),
                 modifier = Modifier.fillMaxSize()
             ) { page ->
                 val pageTrack = queueTracks.getOrNull(page) ?: track

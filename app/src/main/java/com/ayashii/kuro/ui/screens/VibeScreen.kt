@@ -52,6 +52,7 @@ import com.ayashii.kuro.ui.components.QueueBottomSheet
 import com.ayashii.kuro.ui.components.SettingsDialog
 import com.ayashii.kuro.ui.components.TrackItem
 import com.ayashii.kuro.ui.components.TrackOptionsBottomSheet
+import com.ayashii.kuro.ui.components.rememberReducedMotion
 import com.ayashii.kuro.ui.theme.KuroAppTheme
 import com.ayashii.kuro.ui.theme.Typography
 import com.ayashii.kuro.ui.theme.rememberDynamicDominantColor
@@ -74,6 +75,9 @@ fun VibeScreen(
     val favoriteIds = remember(favorites) {
         favorites.mapTo(HashSet()) { it.id }
     }
+    /* Hoisted once per screen: TrackItem rows receive this instead of each row*/
+    /* re-reading two Settings.Global animation scales (see rememberReducedMotion).*/
+    val reducedMotion = rememberReducedMotion()
 
     var selectedMoodIndex by rememberSaveable { mutableStateOf(0) }
     var trackForOptions by remember { mutableStateOf<Track?>(null) }
@@ -352,7 +356,8 @@ fun VibeScreen(
                     onFavoriteClick = { viewModel.toggleFavorite(track) },
                     onMoreClick = { trackForOptions = track },
                     onPlayNext = { playNextFromUi(track, viewModel) },
-                    onAddQueue = { viewModel.addToQueue(track) }
+                    onAddQueue = { viewModel.addToQueue(track) },
+                    reducedMotion = reducedMotion
                 )
             }
         }

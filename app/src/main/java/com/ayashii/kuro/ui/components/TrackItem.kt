@@ -88,6 +88,10 @@ private enum class TrackSwipeSide { PLAY_NEXT, ADD_QUEUE }
  * Setelan sistem "remove animations" aktif (ANIMATOR_DURATION_SCALE atau
  * TRANSITION_ANIMATION_SCALE == 0). Dibaca sekali per composable; dipakai untuk
  * mematikan stagger/press-bounce dan memakai fade pendek sebagai gantinya.
+ *
+ * List screens HOIST this read once per screen (not per row) and pass it down to
+ * [TrackItem] via the `reducedMotion` parameter, so a 200-row list performs two
+ * Settings.Global lookups per composition instead of 400.
  */
 @Composable
 internal fun rememberReducedMotion(): Boolean {
@@ -120,13 +124,13 @@ fun TrackItem(
     onPlayNext: (() -> Unit)? = null,
     onAddQueue: (() -> Unit)? = null,
     onSwipeAddToQueue: (() -> Unit)? = null,
+    reducedMotion: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val colors = KuroAppTheme.colors
     val haptic = LocalHapticFeedback.current
     val kuroHaptics = rememberKuroHaptics()
     val context = LocalContext.current
-    val reducedMotion = rememberReducedMotion()
 
     val rowInteractionSource = remember { MutableInteractionSource() }
     val isPressed by rowInteractionSource.collectIsPressedAsState()

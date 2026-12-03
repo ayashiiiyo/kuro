@@ -96,6 +96,7 @@ import com.ayashii.kuro.ui.components.QueueBottomSheet
 import com.ayashii.kuro.ui.components.SettingsDialog
 import com.ayashii.kuro.ui.components.TrackItem
 import com.ayashii.kuro.ui.components.TrackOptionsBottomSheet
+import com.ayashii.kuro.ui.components.rememberReducedMotion
 import com.ayashii.kuro.ui.theme.KuroAppTheme
 import com.ayashii.kuro.ui.theme.KuroMotion
 import com.ayashii.kuro.ui.theme.KuroMotion.pagerMotionBlurTransition
@@ -118,6 +119,9 @@ fun LibraryScreen(
     val currentTrack by viewModel.currentTrack.collectAsState()
     val currentAccount by viewModel.authState.collectAsState()
     val favoriteIds = remember(favorites) { favorites.mapTo(HashSet()) { it.id } }
+    /* Hoisted once per screen: TrackItem rows receive this instead of each row*/
+    /* re-reading two Settings.Global animation scales (see rememberReducedMotion).*/
+    val reducedMotion = rememberReducedMotion()
 
     var selectedTab by rememberSaveable { mutableStateOf(0) }
     var sortAlphabetical by rememberSaveable { mutableStateOf(false) }
@@ -193,7 +197,8 @@ fun LibraryScreen(
                     isLoadingTrack = isLoadingTrack,
                     favoriteIds = favoriteIds,
                     onBack = { selectedPlaylistId = null },
-                    onMoreClick = { trackForOptions = it }
+                    onMoreClick = { trackForOptions = it },
+                    reducedMotion = reducedMotion
                 )
             } else {
                 Box(modifier = Modifier.fillMaxSize().statusBarsPadding()) {
@@ -478,7 +483,8 @@ fun LibraryScreen(
                                                         onFavoriteClick = { viewModel.toggleFavorite(track) },
                                                         onMoreClick = { trackForOptions = track },
                                                         onPlayNext = { playNextFromUi(track, viewModel) },
-                                                        onAddQueue = { viewModel.addToQueue(track) }
+                                                        onAddQueue = { viewModel.addToQueue(track) },
+                                                        reducedMotion = reducedMotion
                                                     )
                                                 }
                                                 item {
@@ -547,7 +553,8 @@ fun LibraryScreen(
                                                         onFavoriteClick = { viewModel.toggleFavorite(track) },
                                                         onMoreClick = { trackForOptions = track },
                                                         onPlayNext = { playNextFromUi(track, viewModel) },
-                                                        onAddQueue = { viewModel.addToQueue(track) }
+                                                        onAddQueue = { viewModel.addToQueue(track) },
+                                                        reducedMotion = reducedMotion
                                                     )
                                                 }
                                                 item {
@@ -581,7 +588,8 @@ fun LibraryScreen(
                                                         onFavoriteClick = { viewModel.toggleFavorite(item.track) },
                                                         onMoreClick = { trackForOptions = item.track },
                                                         onPlayNext = { playNextFromUi(item.track, viewModel) },
-                                                        onAddQueue = { viewModel.addToQueue(item.track) }
+                                                        onAddQueue = { viewModel.addToQueue(item.track) },
+                                                        reducedMotion = reducedMotion
                                                     )
                                                 }
                                                 item {
@@ -853,7 +861,8 @@ fun PlaylistDetailView(
     isLoadingTrack: Boolean,
     favoriteIds: Set<String> = emptySet(),
     onBack: () -> Unit,
-    onMoreClick: (Track) -> Unit
+    onMoreClick: (Track) -> Unit,
+    reducedMotion: Boolean = false
 ) {
     val colors = KuroAppTheme.colors
     val haptic = LocalHapticFeedback.current
@@ -1022,7 +1031,8 @@ fun PlaylistDetailView(
                         onFavoriteClick = { viewModel.toggleFavorite(track) },
                         onMoreClick = { onMoreClick(track) },
                         onPlayNext = { playNextFromUi(track, viewModel) },
-                        onAddQueue = { viewModel.addToQueue(track) }
+                        onAddQueue = { viewModel.addToQueue(track) },
+                        reducedMotion = reducedMotion
                     )
                 }
             }

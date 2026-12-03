@@ -109,21 +109,15 @@ jobs:
           VERSION_NAME: ${{ steps.apk.outputs.version }}
         run: |
           cat > RELEASE_NOTES.md <<'EOF'
-          ## Kuro v4.0.1 — Performance & Premium Motion Overhaul
+          ## Kuro v4.0.2 — Player UI Fixes & Smoother Motion
 
-          - **Native Core**:
-            - Rust core now LTO-optimized with the release profile fixed; thumbnail and Innertube parsing paths hardened.
-          - **Correctness & Playback**:
-            - 60+ correctness and performance fixes across playback, queue, lyrics and downloads.
-            - History dedup window shortened so short tracks are recorded reliably.
-          - **Premium Motion**:
-            - Compose 1.7.1 + Kotlin 2.0.20.
-            - Shared-element player morph: mini player and fullscreen player animate as one continuous surface.
-            - Interactive artwork pager with motion-blur page transitions and neighbor peek.
-            - 3-state lyrics view with spring auto-scroll that respects user gestures.
-            - Queue drag-reorder with undo, swipe actions with haptics, double-tap seek with side indicator, breathing artwork.
-          - **Accessibility**:
-            - Reduced-motion support across all screens.
+          - **Fixes**:
+            - Duplicate mini player removed from the Home screen; a single player bar now sits above the bottom navigation.
+            - Fullscreen artwork no longer shows slivers of neighboring songs; the pager renders one full-bleed cover while swipe still works.
+          - **Performance**:
+            - Progress updates no longer recompose the whole player bar; only the progress leaf re-renders, and polling slows while the player is collapsed.
+            - Player morph reuses the cached high-res artwork instead of decoding it mid-animation.
+            - Reduced-motion settings are read once per screen instead of once per list row.
           - Published signed release, per-ABI, and debug APKs.
           EOF
           gh release delete "$RELEASE_TAG" --yes --cleanup-tag 2>/dev/null || true
@@ -132,7 +126,7 @@ jobs:
             "${{ steps.apk.outputs.arm64_path }}" \
             "${{ steps.apk.outputs.arm32_path }}" \
             "${{ steps.apk.outputs.debug_path }}" \
-            --title "Kuro $RELEASE_TAG (Performance & Premium Motion Overhaul)" \
+            --title "Kuro $RELEASE_TAG (Player UI Fixes & Smoother Motion)" \
             --notes-file RELEASE_NOTES.md \
             --latest
 

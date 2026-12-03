@@ -163,6 +163,9 @@ fun SearchScreen(
     val currentAccount by viewModel.authState.collectAsState()
     val favorites by viewModel.favorites.collectAsState()
     val favoriteIds = remember(favorites) { favorites.mapTo(HashSet()) { it.id } }
+    /* Hoisted once per screen: result rows read this instead of re-reading two*/
+    /* Settings.Global animation scales per row (see rememberReducedMotion).*/
+    val reducedMotion = rememberReducedMotion()
 
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
@@ -645,7 +648,7 @@ fun SearchScreen(
                                     val rowInteractionSource = remember { MutableInteractionSource() }
                                     val isPressed by rowInteractionSource.collectIsPressedAsState()
                                     val pressScale by animateFloatAsState(
-                                        targetValue = if (isPressed && !rememberReducedMotion()) 0.97f else 1f,
+                                        targetValue = if (isPressed && !reducedMotion) 0.97f else 1f,
                                         animationSpec = KuroMotion.appleSnappySpring(),
                                         label = "search_row_press"
                                     )

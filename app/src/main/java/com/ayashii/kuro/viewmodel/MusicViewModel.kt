@@ -888,7 +888,9 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                     syncWidgetState()
                 }
 
-                delay(if (_isPlayerExpanded.value) 250L else 500L)
+                /* Collapsed player polls at 1s (only the progress-bar leaf reads the*/
+                /* State); expanded keeps 250ms for scrubber + live lyrics smoothness.*/
+                delay(if (_isPlayerExpanded.value) 250L else 1000L)
             }
         }
     }

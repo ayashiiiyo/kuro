@@ -62,6 +62,7 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -77,6 +78,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -91,6 +93,7 @@ import com.ayashii.kuro.data.update.UpdateManager
 import com.ayashii.kuro.ui.components.FullPlayerSheet
 import com.ayashii.kuro.ui.components.MiniPlayer
 import com.ayashii.kuro.ui.components.UpdateDialog
+import com.ayashii.kuro.ui.components.rememberPlaybackProgressRatio
 import com.ayashii.kuro.ui.motion.KuroFlowEngine
 import com.ayashii.kuro.ui.motion.KuroFlowEngine.kuroElasticPress
 import com.ayashii.kuro.ui.motion.KuroFlowEngine.kuroFlowPagerTransition
@@ -258,6 +261,13 @@ fun MainAppScreen(viewModel: MusicViewModel, onPageChanged: (Int) -> Unit = {}) 
     } else null
     var navSwipeOffsetX by remember { mutableFloatStateOf(0f) }
 
+    /**
+     * Bottom bar height captured once per composition; the SharedTransitionLayout
+     * hero layer lives OUTSIDE the Scaffold content lambda so it cannot receive
+     * innerPadding directly and re-applies this inset for the MiniPlayer host.
+     */
+    var bottomBarHeightPx by remember { mutableIntStateOf(0) }
+
     val navigateToPage: (Int) -> Unit = { targetPage ->
         val clamped = targetPage.coerceIn(0, navItems.lastIndex)
         if (pagerState.currentPage != clamped) {
@@ -303,6 +313,7 @@ fun MainAppScreen(viewModel: MusicViewModel, onPageChanged: (Int) -> Unit = {}) 
                     modifier = Modifier
                         .fillMaxWidth()
                         .background(colors.surface.copy(alpha = 0.96f))
+                        .onSizeChanged { size -> bottomBarHeightPx = size.height }
                 ) {
                     Box(
                         modifier = Modifier
@@ -480,31 +491,12 @@ fun MainAppScreen(viewModel: MusicViewModel, onPageChanged: (Int) -> Unit = {}) 
                         )
                 )
 
-                AnimatedVisibility(
-                    visible = currentTrack != null && !isExpanded,
-                    modifier = Modifier.align(Alignment.BottomCenter),
-                    enter = slideInVertically(
-                        animationSpec = KuroFlowEngine.fluidSpring(),
-                        initialOffsetY = { it }
-                    ) + fadeIn(tween(200)),
-                    exit = slideOutVertically(
-                        animationSpec = KuroFlowEngine.snappySpring(),
-                        targetOffsetY = { it }
-                    ) + fadeOut(tween(150))
-                ) {                    currentTrack?.let { activeTrack ->
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                        ) {
-                            MiniPlayerContainer(
-                                viewModel = viewModel,
-                                track = activeTrack,
-                                isPlaying = isPlaying,
-                                isLoading = isLoadingTrack
-                            )
-                        }
-                    }
-                }
+                /**
+                 * Fading scrim anchors the pager content into the background at the
+                 * bottom edge; the MiniPlayer itself lives inside the
+                 * SharedTransitionLayout hero morph layer below (single instance),
+                 * padded above the bottom bar so navigation stays reachable.
+                 */
             }
         }
 
@@ -522,7 +514,10 @@ fun MainAppScreen(viewModel: MusicViewModel, onPageChanged: (Int) -> Unit = {}) 
          * instead of two independent enter/exit animations.
          * FullPlayerSheet is a custom in-composition sheet (not ModalBottomSheet
          * and not a Dialog), which keeps it a legal shared-element host.
+         * Exactly ONE MiniPlayerContainer instance composes here (collapsed
+         * branch); the former Scaffold-layer duplicate was removed.
          */
+        val bottomBarHeightDp = with(LocalDensity.current) { bottomBarHeightPx.toDp() }
         SharedTransitionLayout(modifier = Modifier.fillMaxSize()) {
             AnimatedContent(
                 targetState = isExpanded,
@@ -571,9 +566,17 @@ fun MainAppScreen(viewModel: MusicViewModel, onPageChanged: (Int) -> Unit = {}) 
                         )
                     }
                 } else {
+                    /**
+                     * Collapsed branch: host Box carries the bottom bar height as
+                     * bottom padding so the single MiniPlayer instance sits ABOVE
+                     * the navigation bar instead of covering it (the Scaffold
+                     * content already pads its own pager, so this host is the one
+                     * place the inset must be re-applied for the hero layer).
+                     */
                     Box(
                         modifier = Modifier
-                            .fillMaxSize(),
+                            .fillMaxSize()
+                            .padding(bottom = bottomBarHeightDp),
                         contentAlignment = Alignment.BottomCenter
                     ) {
                         AnimatedVisibility(
@@ -660,19 +663,19 @@ fun MiniPlayerContainer(
     animatedVisibilityScope: AnimatedVisibilityScope? = null,
     modifier: Modifier = Modifier
 ) {
-    /* Reactive position State: recomposes this container on every playback tick so the*/
-    /* MiniPlayer progress bar redraws (drawBehind alone never invalidates itself).*/
-    val playbackPosition by viewModel.playbackPosition.collectAsState()
+    /* Position State is read ONLY inside the leaf (rememberPlaybackProgressRatio):*/
+    /* recomposition on every playback tick is confined to the progress bar, not*/
+    /* this container that hosts the hero sharedBounds morph surface.*/
+    val progress = rememberPlaybackProgressRatio(
+        viewModel = viewModel,
+        fallbackProgress = viewModel.getProgress()
+    )
     MiniPlayer(
         track = track,
         isPlaying = isPlaying,
         isLoading = isLoading,
         progressProvider = { viewModel.getProgress() },
-        progress = if (viewModel.duration.value > 0) {
-            (playbackPosition.toFloat() / viewModel.duration.value.toFloat()).coerceIn(0f, 1f)
-        } else {
-            playbackPosition / 1000f % 1f
-        },
+        progress = progress,
         onPlayPauseClick = { viewModel.togglePlayPause() },
         onSkipNextClick = { viewModel.skipNext() },
         onSkipPreviousClick = { viewModel.skipPrevious() },

@@ -261,8 +261,18 @@ fun MiniPlayer(
                     } else {
                         Modifier
                     }
+                    /* Morph-side artwork request matches the full player (768): both*/
+                    /* ends of the sharedElement ("art-<id>") resolve to the SAME*/
+                    /* cached bitmap so the morph never decodes mid-animation. This*/
+                    /* AnimatedContent slot only hosts the shared artwork; other*/
+                    /* (non-morph) mini contexts keep the small 160 request below.*/
+                    val artworkRequest = if (sharedTransitionScope != null && animatedVisibilityScope != null) {
+                        animatedTrack.thumbnailUrlForDisplay(768)
+                    } else {
+                        animatedTrack.thumbnailUrlForDisplay(160)
+                    }
                     AsyncImage(
-                        model = animatedTrack.thumbnailUrlForDisplay(160),
+                        model = artworkRequest,
                         contentDescription = animatedTrack.title,
                         modifier = artworkModifier
                             .size(44.dp)
