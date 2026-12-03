@@ -18,5 +18,7 @@ app/build
 *.aab
 app/*.keystore
 .agents/
+/target
+**/target
 
 __pycache__/

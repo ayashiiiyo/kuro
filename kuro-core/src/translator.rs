@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use serde::{Deserialize, Serialize};
 
 pub const ENDPOINT_FAL: &str = "https://oneshot.fal.free.deepl.com/v1/translate";
@@ -25,23 +27,22 @@ struct DeepLResponse {
 pub fn build_payload(texts: &[String], target_lang: &str) -> String {
     let trimmed = target_lang.trim();
     /* DeepL expects uppercase codes ("ID", "JA"); "in" is the Java locale alias for Indonesian. */
-    let normalized_lang = if trimmed.is_empty() {
+    let normalized_lang: Cow<'_, str> = if trimmed.is_empty() {
         /* No target language: echo request without translating (DeepL default source handling). */
-        ""
+        Cow::Borrowed("")
     } else if trimmed.eq_ignore_ascii_case("in") {
-        "ID"
+        Cow::Borrowed("ID")
     } else {
-        /* Uppercase ASCII codes ("ID", "JA", "EN", "PT-BR") without a per-call
-           String allocation; fixed buffer covers codes up to 5 chars. */
+        /* Uppercase ASCII codes ("ID", "JA", "EN", "PT-BR") without a heap
+           allocation on the borrowed fast path. */
         if trimmed.len() <= 5 && trimmed.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
-            let mut buf = [0u8; 5];
-            buf[..trimmed.len()].copy_from_slice(trimmed.as_bytes());
-            for b in buf[..trimmed.len()].iter_mut() {
-                b.make_ascii_uppercase();
+            if trimmed.bytes().all(|b| !b.is_ascii_lowercase()) {
+                Cow::Borrowed(trimmed)
+            } else {
+                Cow::Owned(trimmed.to_ascii_uppercase())
             }
-            std::str::from_utf8(&buf[..trimmed.len()]).unwrap_or("")
         } else {
-            ""
+            Cow::Borrowed("")
         }
     };
 
@@ -52,7 +53,7 @@ pub fn build_payload(texts: &[String], target_lang: &str) -> String {
 
     let req = DeepLRequest {
         text: texts,
-        target_lang: normalized_lang,
+        target_lang: &normalized_lang,
     };
 
     serde_json::to_string(&req).unwrap_or_else(|_| "{\"text\":[],\"target_lang\":\"ID\"}".to_string())

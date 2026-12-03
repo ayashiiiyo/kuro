@@ -164,11 +164,11 @@ pub fn clean_title(raw: &str) -> Cow<'_, str> {
     let step1 = strip_bracketed_noise(raw);
     let step2 = strip_pipe_noise(&step1);
     let trimmed = step2.trim();
-    if trimmed.len() == step2.len() && step1.len() == raw.len() {
-        /* No noise stripped and no surrounding whitespace: avoid re-allocating.*/
+    if trimmed == raw {
+        /* Nothing stripped anywhere: avoid re-allocating. */
         Cow::Borrowed(raw)
     } else {
-        Cow::Owned(trimmed.to_string())
+        Cow::Owned(trimmed.to_owned())
     }
 }
 
