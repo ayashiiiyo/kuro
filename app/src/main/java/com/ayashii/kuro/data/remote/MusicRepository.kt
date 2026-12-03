@@ -10,7 +10,10 @@ import com.ayashii.kuro.data.model.Track
 import com.ayashii.kuro.data.model.YtmComment
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -60,7 +63,9 @@ class MusicRepository {
         private var homeCache: Pair<List<HomeSection>, Long>? = null
         private val homeCacheLock = Any()
         private val searchCache = LruCache<String, Pair<List<Track>, Long>>(30)
-        private val radioCache = LruCache<String, Pair<List<Track>, Long>>(20)
+        /* Slightly larger pool so an ongoing playlist fetch doesn't evict the*/
+        /* radio queue entries of the currently playing track.*/
+        private val radioCache = LruCache<String, Pair<List<Track>, Long>>(100)
         private val VISITOR_DATA_REGEX = Regex("\"VISITOR_DATA\"\\s*:\\s*\"([^\"]+)\"")
 
         @Volatile
@@ -383,6 +388,9 @@ class MusicRepository {
         }
 
         val fallbackTracks = if (ytmTracks.size < 8) {
+            /* Heavy blocking NewPipe fetch ahead; honor cooperative cancellation*/
+            /* before starting it.*/
+            coroutineContext.ensureActive()
             fetchNewPipeSearchTracks(query)
         } else {
             emptyList()
@@ -2326,11 +2334,21 @@ class MusicRepository {
                 }
             }
 
-            candidates.map { (browseId, title) ->
-                val normalizedId = if (browseId.startsWith("VL")) browseId else "VL$browseId"
-                val tracks = fetchBrowseTrackListPaginated(normalizedId, markFavorite = false, maxPages = 15)
-                Triple(browseId, title, tracks)
+            val playlistResults = mutableListOf<Triple<String, String, List<Track>>>()
+            /* Parallel fetch, bounded to 4 concurrent playlist requests per batch.*/
+            for (chunk in candidates.chunked(4)) {
+                val deferred = chunk.map { (browseId, title) ->
+                    async {
+                        val normalizedId = if (browseId.startsWith("VL")) browseId else "VL$browseId"
+                        val tracks = runCatching {
+                            fetchBrowseTrackListPaginated(normalizedId, markFavorite = false, maxPages = 15)
+                        }.getOrDefault(emptyList())
+                        Triple(browseId, title, tracks)
+                    }
+                }
+                playlistResults.addAll(deferred.awaitAll())
             }
+            playlistResults
         } catch (e: Exception) {
             Log.e("MusicRepository", "Failed to fetch user playlists: ${e.message}", e)
             emptyList()
@@ -2357,7 +2375,9 @@ class MusicRepository {
         return m?.takeIf { it.isNotBlank() }
     }
 
-    private fun extractCommentTokensRecursive(node: Any?, outTokens: MutableList<String>) {
+    private fun extractCommentTokensRecursive(node: Any?, outTokens: MutableList<String>, depth: Int = 0) {
+        /* Depth cap: hostile/deeply nested payloads must not blow the stack.*/
+        if (depth > 16) return
         when (node) {
             is org.json.JSONObject -> {
                 val panelId = node.optString("panelIdentifier", "")
@@ -2380,12 +2400,12 @@ class MusicRepository {
                 val keys = node.keys()
                 while (keys.hasNext()) {
                     val k = keys.next()
-                    extractCommentTokensRecursive(node.opt(k), outTokens)
+                    extractCommentTokensRecursive(node.opt(k), outTokens, depth + 1)
                 }
             }
             is org.json.JSONArray -> {
                 for (i in 0 until node.length()) {
-                    extractCommentTokensRecursive(node.opt(i), outTokens)
+                    extractCommentTokensRecursive(node.opt(i), outTokens, depth + 1)
                 }
             }
         }
@@ -2805,7 +2825,8 @@ class MusicRepository {
             )
 
             for (paramsToUse in candidateParams) {
-                for ((origin, clientName, verAndId) in targets) {
+                for ((targetIdx, (origin, clientName, verAndId)) in targets.withIndex()) {
+                    if (targetIdx > 0) delay(300L) /* brief backoff between retry attempts*/
                     val (clientVer, clientIdNum) = verAndId
                     val payload = org.json.JSONObject().apply {
                         put("context", org.json.JSONObject().apply {

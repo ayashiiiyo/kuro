@@ -19,7 +19,6 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -32,7 +31,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -73,8 +71,8 @@ fun VibeScreen(
     val isPlayerExpanded by viewModel.isPlayerExpanded.collectAsState()
     val genreTracks by viewModel.genreTracks.collectAsState()
 
-    val favoriteIds by remember(favorites) {
-        derivedStateOf { favorites.mapTo(HashSet()) { it.id } }
+    val favoriteIds = remember(favorites) {
+        favorites.mapTo(HashSet()) { it.id }
     }
 
     var selectedMoodIndex by rememberSaveable { mutableStateOf(0) }
@@ -168,7 +166,7 @@ fun VibeScreen(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                items(moodLabels.indices.toList(), key = { it }) { idx ->
+                items(moodLabels.size, key = { it }) { idx ->
                     val (label, query) = moodLabels[idx]
                     val isSelected = selectedMoodIndex == idx
                     Box(
@@ -353,7 +351,8 @@ fun VibeScreen(
                     onClick = { viewModel.playTrack(track, listOf(track)) },
                     onFavoriteClick = { viewModel.toggleFavorite(track) },
                     onMoreClick = { trackForOptions = track },
-                    onSwipeAddToQueue = { viewModel.addToQueue(track) }
+                    onPlayNext = { playNextFromUi(track, viewModel) },
+                    onAddQueue = { viewModel.addToQueue(track) }
                 )
             }
         }

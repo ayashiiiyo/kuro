@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 fn normalize_ascii_spaces(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut prev_space = false;
@@ -63,37 +65,87 @@ fn is_noise_tag(content: &str) -> bool {
 }
 
 fn strip_bracketed_noise(input: &str) -> String {
-    let mut result = String::with_capacity(input.len());
-    let chars: Vec<char> = input.chars().collect();
-    let len = chars.len();
-    let mut i = 0;
+    struct Frame {
+        open: char,
+        close: char,
+        buf: String,
+        out_len: usize,
+    }
 
-    while i < len {
-        let ch = chars[i];
-        if ch == '(' || ch == '[' {
-            let close_ch = if ch == '(' { ')' } else { ']' };
-            let mut j = i + 1;
-            while j < len && chars[j] != close_ch && chars[j] != '(' && chars[j] != '[' {
-                j += 1;
-            }
-            if j < len && chars[j] == close_ch {
-                let inner: String = chars[i + 1..j].iter().collect();
-                if is_noise_tag(&inner) {
-                    while result.ends_with(' ') || result.ends_with('\t') {
-                        result.pop();
+    let mut out = String::with_capacity(input.len());
+    let mut stack: Vec<Frame> = Vec::new();
+
+    for ch in input.chars() {
+        let is_open = ch == '(' || ch == '[';
+        match stack.last_mut() {
+            Some(frame) => {
+                if ch == frame.close {
+                    let frame = stack.pop().unwrap();
+                    /* Nested noise (#15): a bracket run that is itself a noise
+                       tag, or that became empty after an inner noise tag was
+                       stripped, is dropped. */
+                    let empty = frame.buf.trim().is_empty();
+                    if empty || is_noise_tag(&frame.buf) {
+                        match stack.last_mut() {
+                            Some(parent) => {
+                                /* Drop the noise; also collapse the gap it left.*/
+                                while parent.buf.ends_with(' ') || parent.buf.ends_with('\t') {
+                                    parent.buf.pop();
+                                }
+                            }
+                            None => {
+                                out.truncate(frame.out_len);
+                                while out.ends_with(' ') || out.ends_with('\t') {
+                                    out.pop();
+                                }
+                            }
+                        }
+                    } else {
+                        let mut piece = String::with_capacity(frame.buf.len() + 2);
+                        piece.push(frame.open);
+                        piece.push_str(&frame.buf);
+                        piece.push(frame.close);
+                        match stack.last_mut() {
+                            Some(parent) => parent.buf.push_str(&piece),
+                            None => out.push_str(&piece),
+                        }
                     }
-                    i = j + 1;
-                    continue;
+                } else if is_open {
+                    stack.push(Frame {
+                        open: ch,
+                        close: if ch == '(' { ')' } else { ']' },
+                        buf: String::new(),
+                        out_len: out.len(),
+                    });
+                } else {
+                    frame.buf.push(ch);
+                }
+            }
+            None => {
+                if is_open {
+                    stack.push(Frame {
+                        open: ch,
+                        close: if ch == '(' { ')' } else { ']' },
+                        buf: String::new(),
+                        out_len: out.len(),
+                    });
+                } else {
+                    out.push(ch);
                 }
             }
         }
-        result.push(ch);
-        i += 1;
     }
-    result
+
+    /* Unclosed bracket runs: emit verbatim, outermost first.*/
+    for frame in stack {
+        out.push(frame.open);
+        out.push_str(&frame.buf);
+    }
+
+    out
 }
 
-fn strip_pipe_noise(input: &str) -> String {
+fn strip_pipe_noise(input: &str) -> Cow<'_, str> {
     for (pipe_idx, _) in input.match_indices('|') {
         let after = normalize_ascii_spaces(&input[pipe_idx + 1..]);
         if after.starts_with("official music video")
@@ -102,16 +154,22 @@ fn strip_pipe_noise(input: &str) -> String {
             || after.starts_with("official lyric")
             || after.starts_with("visualizer")
         {
-            return input[..pipe_idx].trim_end().to_string();
+            return Cow::Borrowed(input[..pipe_idx].trim_end());
         }
     }
-    input.to_string()
+    Cow::Borrowed(input)
 }
 
-pub fn clean_title(raw: &str) -> String {
+pub fn clean_title(raw: &str) -> Cow<'_, str> {
     let step1 = strip_bracketed_noise(raw);
     let step2 = strip_pipe_noise(&step1);
-    step2.trim().to_string()
+    let trimmed = step2.trim();
+    if trimmed.len() == step2.len() && step1.len() == raw.len() {
+        /* No noise stripped and no surrounding whitespace: avoid re-allocating.*/
+        Cow::Borrowed(raw)
+    } else {
+        Cow::Owned(trimmed.to_string())
+    }
 }
 
 #[cfg(test)]
@@ -125,5 +183,12 @@ mod tests {
         assert_eq!(clean_title("Hit Song | Official Video"), "Hit Song");
         assert_eq!(clean_title("Track (Official Lyric Video)"), "Track");
         assert_eq!(clean_title("Clean Title"), "Clean Title");
+        /* Nested noise (#15). */
+        assert_eq!(clean_title("Song ((Official Video))"), "Song");
+        assert_eq!(clean_title("Song (Official (Music Video)) extra"), "Song (Official) extra");
+        /* Non-noise remnants are preserved. */
+        assert_eq!(clean_title("Song (feat. X) (Official Video)"), "Song (feat. X)");
+        /* Unclosed brackets pass through. */
+        assert_eq!(clean_title("Song (Unclosed"), "Song (Unclosed");
     }
 }

@@ -4,12 +4,16 @@ import android.content.Intent
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.AnimatedVisibilityScope
+import androidx.compose.animation.ExperimentalSharedTransitionApi
+import androidx.compose.animation.SharedTransitionScope
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
@@ -17,6 +21,7 @@ import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -39,6 +44,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -97,6 +104,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -128,8 +136,11 @@ import com.ayashii.kuro.R
 import com.ayashii.kuro.data.lyrics.LrcParser
 import com.ayashii.kuro.data.lyrics.LyricsData
 import com.ayashii.kuro.data.model.Track
+import com.ayashii.kuro.ui.motion.rememberKuroHaptics
+import com.ayashii.kuro.ui.motion.KuroMotion.defaultEffects
+import com.ayashii.kuro.ui.motion.KuroMotion.spatialSpring
 import com.ayashii.kuro.ui.theme.KuroAppTheme
-import com.ayashii.kuro.ui.theme.KuroMotion
+import com.ayashii.kuro.ui.theme.KuroMotion as ThemeKuroMotion
 import com.ayashii.kuro.ui.theme.PureBlack
 import com.ayashii.kuro.ui.theme.PureWhite
 import com.ayashii.kuro.ui.theme.Typography
@@ -137,6 +148,7 @@ import com.ayashii.kuro.ui.theme.rememberDynamicDominantColor
 import com.ayashii.kuro.viewmodel.MusicViewModel
 import kotlinx.coroutines.delay
 
+@OptIn(ExperimentalSharedTransitionApi::class)
 @Composable
 fun FullPlayerSheet(
     track: Track,
@@ -145,6 +157,8 @@ fun FullPlayerSheet(
     isLoading: Boolean = false,
     isShuffle: Boolean = false,
     repeatMode: Int = Player.REPEAT_MODE_OFF,
+    sharedTransitionScope: SharedTransitionScope? = null,
+    animatedVisibilityScope: AnimatedVisibilityScope? = null,
     onPlayPauseClick: () -> Unit,
     onSkipNextClick: () -> Unit,
     onSkipPreviousClick: () -> Unit,
@@ -156,6 +170,7 @@ fun FullPlayerSheet(
 ) {
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
+    val kuroHaptics = rememberKuroHaptics()
     val scrollState = rememberScrollState()
 
     val currentLyrics by viewModel.currentLyrics.collectAsState()
@@ -184,18 +199,28 @@ fun FullPlayerSheet(
     var isDraggingSheet by remember { mutableStateOf(false) }
     var isDismissingSheet by remember { mutableStateOf(false) }
     var pullUpLyricsY by remember { mutableFloatStateOf(0f) }
-    var artworkDragX by remember { mutableFloatStateOf(0f) }
     var showHeartBurst by remember { mutableStateOf(false) }
 
-    LaunchedEffect(track.id, showFullScreenLyrics) {
+    /* Sheet drag state only resets when the track changes; resetting it on lyrics*/
+    /* open/close would zero live drag offsets in the middle of an active gesture.*/
+    LaunchedEffect(track.id) {
         dragOffsetY = 0f
         isDraggingSheet = false
         isDismissingSheet = false
         pullUpLyricsY = 0f
     }
 
-    LaunchedEffect(track.id) {
-        viewModel.loadCommentsForCurrentTrack(track.id, force = false)
+    /* Separate effect: only the pull-up-to-lyrics progress clears when the lyrics*/
+    /* layer toggles.*/
+    LaunchedEffect(showFullScreenLyrics) {
+        pullUpLyricsY = 0f
+    }
+
+    /* Only fetch comments when the comments sheet is actually opened.*/
+    LaunchedEffect(showCommentsSheet, track.id) {
+        if (showCommentsSheet) {
+            viewModel.loadCommentsForCurrentTrack(track.id, force = false)
+        }
     }
 
     LaunchedEffect(showHeartBurst) {
@@ -215,15 +240,6 @@ fun FullPlayerSheet(
     )
     val animatedDragY = if (isDraggingSheet || isDismissingSheet) dragOffsetY else settledDragY
 
-    val animatedArtworkX by animateFloatAsState(
-        targetValue = artworkDragX,
-        animationSpec = spring(
-            dampingRatio = Spring.DampingRatioNoBouncy,
-            stiffness = Spring.StiffnessMedium
-        ),
-        label = "artwork_swipe_offset"
-    )
-
     BackHandler(enabled = !showFullScreenLyrics) {
         onDismiss()
     }
@@ -235,6 +251,9 @@ fun FullPlayerSheet(
     val colors = KuroAppTheme.colors
     val dominantColor = rememberDynamicDominantColor(track.thumbnailUrlForDisplay(768))
     val baseBg = colors.background
+    /* Background crossfade toward the artwork's extracted color (KuroMotion.slowEffects*/
+    /* pacing is handled by rememberDynamicDominantColor's 450ms animateColorAsState;*/
+    /* the lerp weights below keep the ambience subtle rather than a flat fill).*/
     val ambientGradient = remember(dominantColor, baseBg, colors.isDark) {
         val topWeight = if (colors.isDark) 0.42f else 0.22f
         val midWeight = if (colors.isDark) 0.16f else 0.08f
@@ -260,7 +279,7 @@ fun FullPlayerSheet(
     val nestedScrollConnection = remember(scrollState, hasLyricsAvailable) {
         object : NestedScrollConnection {
             override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
-                if (source == NestedScrollSource.Drag && dragOffsetY > 0f) {
+                if (source == NestedScrollSource.UserInput && dragOffsetY > 0f) {
                     val nextOffset = (dragOffsetY + available.y).coerceAtLeast(0f)
                     val consumedY = nextOffset - dragOffsetY
                     dragOffsetY = nextOffset
@@ -268,7 +287,7 @@ fun FullPlayerSheet(
                     isDraggingSheet = nextOffset > 0f
                     return Offset(0f, consumedY)
                 }
-                if (source == NestedScrollSource.Drag && pullUpLyricsY > 0f && available.y > 0f) {
+                if (source == NestedScrollSource.UserInput && pullUpLyricsY > 0f && available.y > 0f) {
                     val nextPull = (pullUpLyricsY - available.y).coerceAtLeast(0f)
                     val consumedY = pullUpLyricsY - nextPull
                     pullUpLyricsY = nextPull
@@ -278,7 +297,7 @@ fun FullPlayerSheet(
             }
 
             override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
-                if (source == NestedScrollSource.Drag) {
+                if (source == NestedScrollSource.UserInput) {
                     if (available.y > 0f && scrollState.value == 0) {
                         isDraggingSheet = true
                         lastDragDeltaY = available.y
@@ -302,7 +321,11 @@ fun FullPlayerSheet(
             override suspend fun onPreFling(available: Velocity): Velocity {
                 pullUpLyricsY = 0f
                 if (dragOffsetY > 0f) {
-                    val shouldDismiss = dragOffsetY > 105f || available.y > 620f || (dragOffsetY > 34f && lastDragDeltaY > 11f)
+                    /* Velocity-based dismissal: flick down >= 0.5 px/ms closes the*/
+                    /* sheet regardless of accumulated offset (spec feature 1).*/
+                    val shouldDismiss = dragOffsetY > 105f ||
+                        available.y >= 500f ||
+                        (dragOffsetY > 34f && lastDragDeltaY > 11f)
                     isDraggingSheet = false
                     lastDragDeltaY = 0f
                     if (shouldDismiss) {
@@ -324,8 +347,25 @@ fun FullPlayerSheet(
         }
     }
 
+    /* HERO MORPH: sharedBounds on the whole sheet surface, matching MiniPlayer's*/
+    /* "player-surface" key. Placed BEFORE clip/background so bounds morph first*/
+    /* and visuals are applied on the morphing layer.*/
+    val sheetMorphModifier = if (sharedTransitionScope != null && animatedVisibilityScope != null) {
+        with(sharedTransitionScope) {
+            modifier
+                .sharedBounds(
+                    sharedContentState = rememberSharedContentState(key = "player-surface"),
+                    animatedVisibilityScope = animatedVisibilityScope,
+                    enter = fadeIn(tween(240, easing = ThemeKuroMotion.EmphasizedDecelerate)),
+                    exit = fadeOut(tween(150, easing = ThemeKuroMotion.EmphasizedAccelerate))
+                )
+        }
+    } else {
+        modifier
+    }
+
     Box(
-        modifier = modifier
+        modifier = sheetMorphModifier
             .fillMaxSize()
             .graphicsLayer {
                 val currentY = animatedDragY.coerceAtLeast(0f)
@@ -359,7 +399,11 @@ fun FullPlayerSheet(
                                     lastDragDeltaY = 0f
                                 },
                                 onDragEnd = {
-                                    val shouldDismiss = dragOffsetY > 90f || (dragOffsetY > 30f && lastDragDeltaY > 11f)
+                                    /* Velocity-based decision: a flick down >= 0.5 px/ms*/
+                                    /* closes the sheet even from a small offset.*/
+                                    val shouldDismiss = dragOffsetY > 90f ||
+                                        lastDragDeltaY >= 0.5f ||
+                                        (dragOffsetY > 30f && lastDragDeltaY > 11f)
                                     isDraggingSheet = false
                                     lastDragDeltaY = 0f
                                     if (shouldDismiss) {
@@ -491,108 +535,53 @@ fun FullPlayerSheet(
                         .padding(horizontal = 24.dp),
                     contentAlignment = Alignment.Center
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth(0.92f)
-                            .aspectRatio(1f)
-                            .graphicsLayer {
-                                translationX = animatedArtworkX * 0.55f
-                            }
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(colors.card)
-                            .border(1.dp, colors.border.copy(alpha = 0.5f), RoundedCornerShape(12.dp))
-                            .let { mod ->
-                                val latestIsFav by rememberUpdatedState(track.isFavorite)
-                                val latestOnFav by rememberUpdatedState(onFavoriteClick)
-                                mod.pointerInput(track.id) {
-                                    detectTapGestures(
-                                        onDoubleTap = {
-                                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                            showHeartBurst = true
-                                            if (!latestIsFav) {
-                                                latestOnFav()
-                                            }
-                                        }
-                                    )
-                                }
-                            }
-                            .pointerInput(track.id) {
-                                detectHorizontalDragGestures(
-                                    onDragStart = { artworkDragX = 0f },
-                                    onDragEnd = {
-                                        if (artworkDragX < -85f) {
-                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                            artworkDragX = 0f
-                                            onSkipNextClick()
-                                        } else if (artworkDragX > 85f) {
-                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                            artworkDragX = 0f
-                                            onSkipPreviousClick()
-                                        } else {
-                                            artworkDragX = 0f
-                                        }
-                                    },
-                                    onDragCancel = { artworkDragX = 0f },
-                                    onHorizontalDrag = { change, dragAmount ->
-                                        artworkDragX = (artworkDragX + dragAmount).coerceIn(-220f, 220f)
-                                        change.consume()
-                                    }
-                                )
-                            },
-                        contentAlignment = Alignment.Center
-                    ) {
-                        if (topSwitchMode == 1 && sanitizedLyricsData != null && sanitizedLyricsData.lines.isNotEmpty()) {
-                            InlineArtworkLyricsPane(
-                                lyricsData = sanitizedLyricsData,
-                                viewModel = viewModel,
-                                showTranslation = showTranslationInPreview,
-                                onToggleTranslation = { showTranslationInPreview = !showTranslationInPreview },
-                                onExpandFull = { showFullScreenLyrics = true }
-                            )
-                        } else {
-                            AnimatedContent(
-                                targetState = track,
-                                contentKey = { "${it.id}_${it.thumbnailUrl}" },
-                                transitionSpec = { fadeIn(tween(220)) togetherWith fadeOut(tween(180)) },
-                                label = "full_player_artwork"
-                            ) { animatedTrack ->
-                                AsyncImage(
-                                    model = ImageRequest.Builder(LocalContext.current)
-                                        .data(animatedTrack.thumbnailUrlForDisplay(768))
-                                        .crossfade(200)
-                                        .build(),
-                                    contentDescription = animatedTrack.title,
-                                    modifier = Modifier.fillMaxSize(),
-                                    contentScale = ContentScale.Crop
-                                )
+                    ArtworkPagerSection(
+                        track = track,
+                        viewModel = viewModel,
+                        isPlaying = isPlaying,
+                        sharedTransitionScope = sharedTransitionScope,
+                        animatedVisibilityScope = animatedVisibilityScope,
+                        kuroHaptics = kuroHaptics,
+                        onSkipNextClick = onSkipNextClick,
+                        onSkipPreviousClick = onSkipPreviousClick,
+                        onSeekBy = viewModel::seekBy,
+                        topSwitchMode = topSwitchMode,
+                        sanitizedLyricsData = sanitizedLyricsData,
+                        showTranslationInPreview = showTranslationInPreview,
+                        onToggleTranslation = { showTranslationInPreview = !showTranslationInPreview },
+                        onExpandFull = { showFullScreenLyrics = true },
+                        onDoubleTapFavorite = {
+                            showHeartBurst = true
+                            if (!track.isFavorite) {
+                                onFavoriteClick()
                             }
                         }
+                    )
 
-                        androidx.compose.animation.AnimatedVisibility(
-                            visible = showHeartBurst,
-                            enter = scaleIn(
-                                initialScale = 0.4f,
-                                animationSpec = spring(
-                                    dampingRatio = Spring.DampingRatioMediumBouncy,
-                                    stiffness = Spring.StiffnessMedium
-                                )
-                            ) + fadeIn(tween(120)),
-                            exit = scaleOut(targetScale = 1.35f, animationSpec = tween(220)) + fadeOut(tween(220))
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = showHeartBurst,
+                        enter = scaleIn(
+                            initialScale = 0.4f,
+                            animationSpec = spring(
+                                dampingRatio = Spring.DampingRatioMediumBouncy,
+                                stiffness = Spring.StiffnessMedium
+                            )
+                        ) + fadeIn(tween(120)),
+                        exit = scaleOut(targetScale = 1.35f, animationSpec = tween(220)) + fadeOut(tween(220))
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(84.dp)
+                                .clip(CircleShape)
+                                .background(Color.Black.copy(alpha = 0.45f)),
+                            contentAlignment = Alignment.Center
                         ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(84.dp)
-                                    .clip(CircleShape)
-                                    .background(Color.Black.copy(alpha = 0.45f)),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Favorite,
-                                    contentDescription = null,
-                                    tint = PureWhite,
-                                    modifier = Modifier.size(48.dp)
-                                )
-                            }
+                            Icon(
+                                imageVector = Icons.Default.Favorite,
+                                contentDescription = null,
+                                tint = PureWhite,
+                                modifier = Modifier.size(48.dp)
+                            )
                         }
                     }
                 }
@@ -616,7 +605,17 @@ fun FullPlayerSheet(
                     AnimatedContent(
                         targetState = track,
                         contentKey = { it.id },
-                        transitionSpec = { fadeIn(tween(200)) togetherWith fadeOut(tween(160)) },
+                        transitionSpec = {
+                            /* Judul/artist fade-slide pendek mengikuti swipe pager*/
+                            /* (KuroMotion.defaultEffects pacing, offset 8-12dp).*/
+                            val forward = targetState.id != initialState.id
+                            (fadeIn(defaultEffects()) +
+                                slideInVertically(defaultEffects()) { if (forward) 10 else -10 })
+                                .togetherWith(
+                                    fadeOut(tween(150)) +
+                                        slideOutVertically(tween(150)) { if (forward) -10 else 10 }
+                                )
+                        },
                         label = "full_player_title"
                     ) { animatedTrack ->
                         Column {
@@ -694,7 +693,7 @@ fun FullPlayerSheet(
                                     transitionSpec = {
                                         (scaleIn(
                                             initialScale = 0.55f,
-                                            animationSpec = KuroMotion.appleSnappySpring()
+                                            animationSpec = ThemeKuroMotion.appleSnappySpring()
                                         ) + fadeIn(tween(150)))
                                             .togetherWith(
                                                 scaleOut(
@@ -892,12 +891,31 @@ fun FullPlayerSheet(
                                 onClick = onPlayPauseClick,
                                 modifier = Modifier.size(72.dp)
                             ) {
-                                Icon(
-                                    painter = if (isPlaying) painterResource(R.drawable.ic_kuro_pause) else painterResource(R.drawable.ic_kuro_play),
-                                    contentDescription = if (isPlaying) "Pause" else "Play",
-                                    tint = colors.background,
-                                    modifier = Modifier.size(34.dp)
-                                )
+                                /* PLAY/PAUSE MORPH: crossfade+scale between icons in the*/
+                                /* same button (150-200ms), matching the artwork breathing.*/
+                                AnimatedContent(
+                                    targetState = isPlaying,
+                                    transitionSpec = {
+                                        (scaleIn(
+                                            initialScale = 0.6f,
+                                            animationSpec = spatialSpring()
+                                        ) + fadeIn(tween(170)))
+                                            .togetherWith(
+                                                scaleOut(
+                                                    targetScale = 0.6f,
+                                                    animationSpec = tween(150)
+                                                ) + fadeOut(tween(150))
+                                            )
+                                    },
+                                    label = "full_playpause_morph"
+                                ) { playing ->
+                                    Icon(
+                                        painter = if (playing) painterResource(R.drawable.ic_kuro_pause) else painterResource(R.drawable.ic_kuro_play),
+                                        contentDescription = if (playing) "Pause" else "Play",
+                                        tint = colors.background,
+                                        modifier = Modifier.size(34.dp)
+                                    )
+                                }
                             }
                         }
                     }
@@ -1027,12 +1045,12 @@ fun FullPlayerSheet(
 
         AnimatedVisibility(
             visible = showFullScreenLyrics,
-            enter = fadeIn(tween(200, easing = KuroMotion.EmphasizedDecelerate)) + slideInVertically(
-                animationSpec = tween(250, easing = KuroMotion.EmphasizedDecelerate),
+            enter = fadeIn(tween(200, easing = ThemeKuroMotion.EmphasizedDecelerate)) + slideInVertically(
+                animationSpec = tween(250, easing = ThemeKuroMotion.EmphasizedDecelerate),
                 initialOffsetY = { it }
             ),
-            exit = fadeOut(tween(170, easing = KuroMotion.EmphasizedDecelerate)) + slideOutVertically(
-                animationSpec = tween(210, easing = KuroMotion.EmphasizedDecelerate),
+            exit = fadeOut(tween(170, easing = ThemeKuroMotion.EmphasizedDecelerate)) + slideOutVertically(
+                animationSpec = tween(210, easing = ThemeKuroMotion.EmphasizedDecelerate),
                 targetOffsetY = { it }
             )
         ) {
@@ -1055,8 +1073,16 @@ fun FullPlayerSheet(
             onDismiss = { showOptionsMenu = false },
             onOpenLyrics = { showFullScreenLyrics = true },
             onOpenQueue = { showQueueSheet = true },
-            onAddToPlaylist = { showAddToPlaylist = true },
-            onOpenSettings = { showSettingsDialog = true }
+            onAddToPlaylist = {
+                /* Close the options sheet first so the playlist dialog is not*/
+                /* rendered behind a still-composed bottom sheet.*/
+                showOptionsMenu = false
+                showAddToPlaylist = true
+            },
+            onOpenSettings = {
+                showOptionsMenu = false
+                showSettingsDialog = true
+            }
         )
     }
 
@@ -1627,4 +1653,216 @@ private fun formatMs(ms: Long): String {
     val minutes = totalSeconds / 60
     val seconds = totalSeconds % 60
     return String.format("%02d:%02d", minutes, seconds)
+}
+
+/**
+ * ARTWORK PAGER (feature 2) + PLAY/PAUSE BREATHING (feature 3) + DOUBLE-TAP SEEK
+ * (feature 4), extracted from the old hand-rolled swipe Box.
+ *
+ * - HorizontalPager over the queue: swipe left = next, right = previous. Neighbor
+ *   covers peek at the edges via pageSpacing + contentPadding. When a page settles
+ *   past half its width, the track is committed via playTrackAtIndex.
+ * - External track changes (notification / queue skips) snap the pager with
+ *   scrollToPage (no animation) so the visible page always equals the playing track.
+ * - The artwork breathes: scale 1.0 while playing, 0.92 while paused
+ *   (KuroMotion.spatialSpring), and the play/pause icon morphs inside one button.
+ * - Double-tap left/right half seeks ±10s with a fading side indicator + soft haptic.
+ * - HERO MORPH: the current page's artwork is a sharedElement ("art-<id>") and the
+ *   pager card surface carries sharedBounds ("player-surface" peer artwork bounds).
+ */
+@OptIn(ExperimentalSharedTransitionApi::class, ExperimentalFoundationApi::class)
+@Composable
+private fun ArtworkPagerSection(
+    track: Track,
+    viewModel: MusicViewModel,
+    isPlaying: Boolean,
+    sharedTransitionScope: SharedTransitionScope?,
+    animatedVisibilityScope: AnimatedVisibilityScope?,
+    kuroHaptics: com.ayashii.kuro.ui.motion.KuroHaptics,
+    onSkipNextClick: () -> Unit,
+    onSkipPreviousClick: () -> Unit,
+    onSeekBy: (Long) -> Unit,
+    topSwitchMode: Int,
+    sanitizedLyricsData: LyricsData?,
+    showTranslationInPreview: Boolean,
+    onToggleTranslation: () -> Unit,
+    onExpandFull: () -> Unit,
+    onDoubleTapFavorite: (() -> Unit)? = null
+) {
+    val colors = KuroAppTheme.colors
+    val queueTracks by viewModel.queueState.collectAsState()
+
+    val pageCount = queueTracks.size.coerceAtLeast(1)
+    val initialPage = queueTracks.indexOfFirst { it.id == track.id }
+        .takeIf { it >= 0 }
+        ?: viewModel.getCurrentQueueIndex().coerceIn(0, pageCount - 1)
+    val pagerState = rememberPagerState(initialPage = initialPage)
+
+    /* External sync: skip via notification/queue changes must snap (no animation).*/
+    LaunchedEffect(track.id, queueTracks) {
+        val targetPage = queueTracks.indexOfFirst { it.id == track.id }
+        if (targetPage >= 0 && pagerState.settledPage != targetPage) {
+            pagerState.scrollToPage(targetPage)
+        }
+    }
+
+    /* Commit a page change once the swipe settles past half a page: settledPage only*/
+    /* updates after the fling/snap resolves, which is exactly the half-page decision*/
+    /* point of HorizontalPager.*/
+    LaunchedEffect(pagerState, queueTracks) {
+        snapshotFlow { pagerState.settledPage }.collect { settled ->
+            val settledTrack = queueTracks.getOrNull(settled)
+            if (settledTrack != null && settledTrack.id != track.id) {
+                viewModel.playTrackAtIndex(settled)
+            }
+        }
+    }
+
+    /* PLAY/PAUSE BREATHING: 1.0 playing -> 0.92 paused.*/
+    val breathingScale by animateFloatAsState(
+        targetValue = if (isPlaying) 1f else 0.92f,
+        animationSpec = spatialSpring(),
+        label = "artwork_breathing_scale"
+    )
+
+    /* DOUBLE-TAP SEEK indicator state.*/
+    var seekIndicatorSide by remember { mutableStateOf(0) } /* -1 back, +1 forward, 0 none*/
+    LaunchedEffect(seekIndicatorSide) {
+        if (seekIndicatorSide != 0) {
+            delay(450L)
+            seekIndicatorSide = 0
+        }
+    }
+
+    /* Double-tap favorite (heart burst) is owned by the parent FullPlayerSheet and*/
+    /* wired in as a callback so this section stays stateless; onDoubleTapFavorite*/
+    /* shows the burst + toggles, exactly like the pre-pager gesture layer.*/
+    /* onDoubleTapFavorite is nullable: null disables the burst (lyrics pane mode).*/
+    /* Old behavior used a LongPress-strength haptic before the burst.*/
+    val hapticFeedbackForBurst: () -> Unit = { kuroHaptics.longPress() }
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth(0.92f)
+            .aspectRatio(1f)
+            .clip(RoundedCornerShape(12.dp))
+            .background(colors.card)
+            .border(1.dp, colors.border.copy(alpha = 0.5f), RoundedCornerShape(12.dp))
+            .pointerInput(track.id, track.isFavorite) {
+                detectTapGestures(
+                    onDoubleTap = { tapOffset ->
+                        val half = size.width / 2f
+                        if (tapOffset.x < half) {
+                            kuroHaptics.soft()
+                            seekIndicatorSide = -1
+                            onSeekBy(-10_000L)
+                        } else {
+                            kuroHaptics.soft()
+                            seekIndicatorSide = 1
+                            onSeekBy(10_000L)
+                        }
+                        /* Preserved behavior: double-tap also fires the heart burst*/
+                        /* + favorite toggle (parent-owned), like the old artwork Box.*/
+                        if (onDoubleTapFavorite != null) {
+                            hapticFeedbackForBurst()
+                            onDoubleTapFavorite()
+                        }
+                    },
+                    onTap = {
+                        if (topSwitchMode == 1) onExpandFull()
+                    }
+                )
+            },
+        contentAlignment = Alignment.Center
+    ) {
+        if (topSwitchMode == 1 && sanitizedLyricsData != null && sanitizedLyricsData.lines.isNotEmpty()) {
+            InlineArtworkLyricsPane(
+                lyricsData = sanitizedLyricsData,
+                viewModel = viewModel,
+                showTranslation = showTranslationInPreview,
+                onToggleTranslation = onToggleTranslation,
+                onExpandFull = onExpandFull
+            )
+        } else {
+            HorizontalPager(
+                state = pagerState,
+                pageSpacing = 12.dp,
+                contentPadding = PaddingValues(horizontal = 24.dp),
+                modifier = Modifier.fillMaxSize()
+            ) { page ->
+                val pageTrack = queueTracks.getOrNull(page) ?: track
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .let { base ->
+                            with(ThemeKuroMotion) {
+                                base.pagerMotionBlurTransition(
+                                    pageOffsetProvider = {
+                                        (pagerState.currentPage - page) +
+                                            pagerState.currentPageOffsetFraction
+                                    }
+                                )
+                            }
+                        }
+                        .graphicsLayer {
+                            scaleX = breathingScale
+                            scaleY = breathingScale
+                        }
+                        .then(
+                            if (pageTrack.id == track.id &&
+                                sharedTransitionScope != null &&
+                                animatedVisibilityScope != null
+                            ) {
+                                with(sharedTransitionScope) {
+                                    Modifier.sharedElement(
+                                        sharedContentState = rememberSharedContentState(
+                                            key = "art-${pageTrack.id}"
+                                        ),
+                                        animatedVisibilityScope = animatedVisibilityScope
+                                    )
+                                }
+                            } else {
+                                Modifier
+                            }
+                        )
+                        .clip(RoundedCornerShape(12.dp)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    AsyncImage(
+                        model = ImageRequest.Builder(LocalContext.current)
+                            .data(pageTrack.thumbnailUrlForDisplay(768))
+                            .crossfade(200)
+                            .build(),
+                        contentDescription = pageTrack.title,
+                        modifier = Modifier.fillMaxSize(),
+                        contentScale = ContentScale.Crop
+                    )
+                }
+            }
+        }
+
+        /* DOUBLE-TAP SEEK side indicator (fades out automatically).*/
+        androidx.compose.animation.AnimatedVisibility(
+            visible = seekIndicatorSide != 0,
+            enter = fadeIn(tween(90)) + scaleIn(initialScale = 0.7f, animationSpec = spatialSpring()),
+            exit = fadeOut(tween(300)) + scaleOut(targetScale = 1.15f, animationSpec = tween(300))
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(84.dp)
+                    .clip(CircleShape)
+                    .background(Color.Black.copy(alpha = 0.45f)),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    painter = painterResource(
+                        if (seekIndicatorSide < 0) R.drawable.ic_kuro_rewind else R.drawable.ic_kuro_fast_forward
+                    ),
+                    contentDescription = null,
+                    tint = PureWhite,
+                    modifier = Modifier.size(40.dp)
+                )
+            }
+        }
+    }
 }

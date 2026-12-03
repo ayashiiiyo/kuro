@@ -1,5 +1,6 @@
 package com.ayashii.kuro.ui.components
 
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
@@ -20,18 +21,22 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteOutline
-import androidx.compose.material.icons.filled.KeyboardArrowDown
-import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.filled.DragIndicator
 import androidx.compose.material.icons.outlined.Equalizer
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -39,17 +44,18 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -58,10 +64,28 @@ import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.ayashii.kuro.R
 import com.ayashii.kuro.data.model.Track
+import com.ayashii.kuro.ui.motion.KuroMotion
+import com.ayashii.kuro.ui.motion.rememberKuroHaptics
 import com.ayashii.kuro.ui.theme.KuroAppTheme
 import com.ayashii.kuro.ui.theme.Typography
 import com.ayashii.kuro.viewmodel.MusicViewModel
+import kotlinx.coroutines.launch
+import sh.calvin.reorderable.ReorderableItem
+import sh.calvin.reorderable.rememberReorderableLazyListState
 import kotlin.math.abs
+
+/**
+ * LANE-B: upcoming queue entry with its stable LazyColumn key (previous lane's
+ * track.id + duplicate-suffix fix) and absolute queue index.
+ * [segmentPos] is the entry's position in the original upcoming order — used as a
+ * stable identity while committing the buffered drag order back to the ViewModel.
+ */
+private data class UpcomingEntry(
+    val queueIndex: Int,
+    val track: Track,
+    val key: String,
+    val segmentPos: Int
+)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -71,9 +95,15 @@ fun QueueBottomSheet(
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val colors = KuroAppTheme.colors
+    val haptic = rememberKuroHaptics()
     val queueTracks by viewModel.queueState.collectAsState()
     val currentTrack by viewModel.currentTrack.collectAsState()
-    val currentIndex = viewModel.getCurrentQueueIndex()
+    /* LANE-B: reactive queue index via the existing queueIndexState StateFlow —*/
+    /* replaces the old one-shot getCurrentQueueIndex() call (consumes the lane TODO).*/
+    val currentIndex by viewModel.queueIndexState.collectAsState()
+
+    val snackbarHostState = remember { SnackbarHostState() }
+    val scope = rememberCoroutineScope()
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -81,160 +111,260 @@ fun QueueBottomSheet(
         containerColor = colors.surface,
         dragHandle = null
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .fillMaxHeight(0.78f)
-                .padding(horizontal = 20.dp, vertical = 12.dp)
-        ) {
-            Box(
+        Box(modifier = Modifier.fillMaxWidth().fillMaxHeight(0.78f)) {
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(bottom = 8.dp),
-                contentAlignment = Alignment.Center
+                    .fillMaxHeight()
+                    .padding(horizontal = 20.dp, vertical = 12.dp)
             ) {
                 Box(
                     modifier = Modifier
-                        .width(38.dp)
-                        .height(4.dp)
-                        .clip(CircleShape)
-                        .background(colors.textMuted.copy(alpha = 0.36f))
-                )
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = stringResource(R.string.player_queue),
-                    style = Typography.titleLarge.copy(fontSize = 20.sp, fontWeight = FontWeight.Bold),
-                    color = colors.textPrimary
-                )
-                IconButton(onClick = onDismiss) {
-                    Icon(
-                        imageVector = Icons.Default.Close,
-                        contentDescription = "Close",
-                        tint = colors.textPrimary
-                    )
-                }
-            }
-
-            Spacer(modifier = Modifier.height(16.dp))
-
-            if (queueTracks.isEmpty() && currentTrack == null) {
-                Box(
-                    modifier = Modifier.fillMaxWidth().weight(1f),
+                        .fillMaxWidth()
+                        .padding(bottom = 8.dp),
                     contentAlignment = Alignment.Center
                 ) {
-                    Text(
-                        text = stringResource(R.string.player_queue_empty),
-                        style = Typography.bodyMedium,
-                        color = colors.textMuted
+                    Box(
+                        modifier = Modifier
+                            .width(38.dp)
+                            .height(4.dp)
+                            .clip(CircleShape)
+                            .background(colors.textMuted.copy(alpha = 0.36f))
                     )
                 }
-            } else {
-                LazyColumn(
-                    modifier = Modifier.fillMaxWidth().weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    val upcomingTracks = if (currentIndex >= 0 && currentIndex + 1 < queueTracks.size) {
-                        queueTracks.mapIndexed { idx, t -> idx to t }.subList(currentIndex + 1, queueTracks.size)
-                    } else if (currentIndex < 0) {
-                        queueTracks.mapIndexed { idx, t -> idx to t }.filter { (_, t) -> t.id != currentTrack?.id }
-                    } else {
-                        emptyList()
-                    }
 
-                    currentTrack?.let { nowPlaying ->
-                        item {
-                            Text(
-                                text = stringResource(R.string.player_now_playing),
-                                style = Typography.labelSmall.copy(
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    letterSpacing = 1.2.sp
-                                ),
-                                color = colors.textMuted,
-                                modifier = Modifier.padding(bottom = 6.dp)
-                            )
-                            QueueItemRow(
-                                track = nowPlaying,
-                                isCurrent = true,
-                                onClick = { onDismiss() }
-                            )
-                            Spacer(modifier = Modifier.height(14.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = stringResource(R.string.player_queue),
+                        style = Typography.titleLarge.copy(fontSize = 20.sp, fontWeight = FontWeight.Bold),
+                        color = colors.textPrimary
+                    )
+                    IconButton(onClick = onDismiss) {
+                        Icon(
+                            imageVector = Icons.Default.Close,
+                            contentDescription = "Close",
+                            tint = colors.textPrimary
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(16.dp))
+
+                if (queueTracks.isEmpty() && currentTrack == null) {
+                    Box(
+                        modifier = Modifier.fillMaxWidth().weight(1f),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = stringResource(R.string.player_queue_empty),
+                            style = Typography.bodyMedium,
+                            color = colors.textMuted
+                        )
+                    }
+                } else {
+                    val lazyListState = rememberLazyListState()
+
+                    /* ── Drag reorder (reorderable 3.1.0) ────────────────────────────*/
+                    /* Upcoming segment rebuilt reactively with stable keys (track.id +*/
+                    /* "#n" suffix per duplicate) so rows are reused across*/
+                    /* reorders/removals and item animations are preserved.*/
+                    /* LANE-B: remember keys omit drag state — onMove below reorders the*/
+                    /* LOCAL dragOrder buffer, and the ViewModel commit happens ONCE in*/
+                    /* onDragStopped (not per onMove).*/
+                    var dragOrder by remember(queueTracks, currentIndex, currentTrack?.id) {
+                        mutableStateOf(buildUpcoming(queueTracks, currentIndex, currentTrack?.id))
+                    }
+                    val upcoming = buildUpcoming(queueTracks, currentIndex, currentTrack?.id)
+
+                    /* LazyColumn items before the first upcoming row:*/
+                    /* currentTrack != null → [np-header, np-row, upnext-header] = 3, else 1.*/
+                    val upcomingListStart = if (currentTrack != null) 3 else 1
+
+                    val reorderableState = rememberReorderableLazyListState(lazyListState) { from, to ->
+                        val fromPos = from.index - upcomingListStart
+                        val toPos = to.index - upcomingListStart
+                        if (fromPos in dragOrder.indices && toPos in dragOrder.indices) {
+                            dragOrder = dragOrder.toMutableList().apply { add(toPos, removeAt(fromPos)) }
+                            haptic.tick()
                         }
                     }
 
-                    item {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(bottom = 6.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = stringResource(R.string.player_queue_up_next),
-                                style = Typography.labelSmall.copy(
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    letterSpacing = 1.2.sp
-                                ),
-                                color = colors.textMuted
-                            )
-                            if (upcomingTracks.isNotEmpty()) {
-                                TextButton(
-                                    onClick = { viewModel.clearUpcomingQueue() },
-                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
-                                ) {
-                                    Text(
-                                        text = stringResource(R.string.player_queue_clear),
-                                        style = Typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                                        color = colors.accent
-                                    )
+                    /* LANE-B: commit the buffered order with the fewest possible*/
+                    /* moveQueueItem calls, simulating remove-then-insert semantics*/
+                    /* locally so every from/to index stays valid against the live queue.*/
+                    val commitDragOrder: () -> Unit = {
+                        if (upcoming.isNotEmpty() && dragOrder.size == upcoming.size) {
+                            val base = upcoming.first().queueIndex
+                            val segmentIntact = queueTracks.size >= base + upcoming.size &&
+                                queueTracks.subList(base, base + upcoming.size)
+                                    .map { it.id } == upcoming.map { it.track.id }
+                            if (segmentIntact) {
+                                val sim = upcoming.map { it.segmentPos }.toMutableList()
+                                dragOrder.forEachIndexed { targetPos, entry ->
+                                    val cur = sim.indexOf(entry.segmentPos)
+                                    if (cur != targetPos) {
+                                        viewModel.moveQueueItem(base + cur, base + targetPos)
+                                        sim.add(targetPos, sim.removeAt(cur))
+                                    }
                                 }
                             }
                         }
                     }
 
-                    if (upcomingTracks.isEmpty()) {
-                        item {
-                            Text(
-                                text = stringResource(R.string.player_queue_auto_radio),
-                                style = Typography.bodySmall,
-                                color = colors.textSecondary,
-                                modifier = Modifier.padding(vertical = 12.dp)
-                            )
+                    LazyColumn(
+                        state = lazyListState,
+                        modifier = Modifier.fillMaxWidth().weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        currentTrack?.let { nowPlaying ->
+                            item(key = "now_playing_header") {
+                                Text(
+                                    text = stringResource(R.string.player_now_playing),
+                                    style = Typography.labelSmall.copy(
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        letterSpacing = 1.2.sp
+                                    ),
+                                    color = colors.textMuted,
+                                    modifier = Modifier.padding(bottom = 6.dp)
+                                )
+                            }
+                            item(key = "now_playing_row") {
+                                QueueItemRow(
+                                    track = nowPlaying,
+                                    isCurrent = true,
+                                    onClick = { onDismiss() }
+                                )
+                                Spacer(modifier = Modifier.height(14.dp))
+                            }
                         }
-                    } else {
-                        itemsIndexed(upcomingTracks, key = { idx, pair -> "${pair.second.id}_${pair.first}_$idx" }) { relativeIndex, (actualIndex, track) ->
-                            val canMoveUp = relativeIndex > 0
-                            val canMoveDown = relativeIndex < upcomingTracks.size - 1
 
-                            QueueItemRow(
-                                track = track,
-                                isCurrent = false,
-                                onClick = {
-                                    viewModel.playTrackAtIndex(actualIndex)
-                                },
-                                onMoveUp = if (canMoveUp) {
-                                    { viewModel.moveQueueItem(actualIndex, actualIndex - 1) }
-                                } else null,
-                                onMoveDown = if (canMoveDown) {
-                                    { viewModel.moveQueueItem(actualIndex, actualIndex + 1) }
-                                } else null,
-                                onRemove = {
-                                    viewModel.removeFromQueue(actualIndex)
+                        item(key = "up_next_header") {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(bottom = 6.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.player_queue_up_next),
+                                    style = Typography.labelSmall.copy(
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        letterSpacing = 1.2.sp
+                                    ),
+                                    color = colors.textMuted
+                                )
+                                if (upcoming.isNotEmpty()) {
+                                    TextButton(
+                                        onClick = { viewModel.clearUpcomingQueue() },
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                    ) {
+                                        Text(
+                                            text = stringResource(R.string.player_queue_clear),
+                                            style = Typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                            color = colors.accent
+                                        )
+                                    }
                                 }
-                            )
+                            }
+                        }
+
+                        if (upcoming.isEmpty()) {
+                            item(key = "up_next_empty") {
+                                Text(
+                                    text = stringResource(R.string.player_queue_auto_radio),
+                                    style = Typography.bodySmall,
+                                    color = colors.textSecondary,
+                                    modifier = Modifier.padding(vertical = 12.dp)
+                                )
+                            }
+                        } else {
+                            itemsIndexed(
+                                items = dragOrder,
+                                key = { _, entry -> entry.key }
+                            ) { _, entry ->
+                                ReorderableItem(reorderableState, entry.key) { isDragging ->
+                                    /* Long-press anywhere on the row lifts it (longPress*/
+                                    /* haptic); commit buffered order + rigid on drop.*/
+                                    /* Modifier.animateItem() is applied by ReorderableItem's*/
+                                    /* default animateItemModifier (Compose 1.7 API).*/
+                                    Box(modifier = Modifier.longPressDraggableHandle(
+                                        onDragStarted = { haptic.longPress() },
+                                        onDragStopped = {
+                                            commitDragOrder()
+                                            haptic.rigid()
+                                        }
+                                    )) {
+                                        QueueItemRow(
+                                            track = entry.track,
+                                            isCurrent = false,
+                                            modifier = Modifier.graphicsLayer {
+                                                alpha = if (isDragging) 0.92f else 1f
+                                            },
+                                            onClick = { viewModel.playTrackAtIndex(entry.queueIndex) },
+                                            onRemove = {
+                                                /* LANE-B undo: entry is captured so a newer*/
+                                                /* removal can't hijack this snackbar's UNDO.*/
+                                                val removed = viewModel.removeFromQueue(entry.queueIndex)
+                                                if (removed) {
+                                                    scope.launch {
+                                                        val result = snackbarHostState.showSnackbar(
+                                                            message = "Dihapus dari antrean",
+                                                            actionLabel = "UNDO",
+                                                            duration = SnackbarDuration.Short /* ~4 s*/
+                                                        )
+                                                        if (result == SnackbarResult.ActionPerformed) {
+                                                            viewModel.restoreQueueItem(entry.queueIndex, entry.track)
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
+
+            SnackbarHost(
+                hostState = snackbarHostState,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 24.dp)
+            )
         }
+    }
+}
+
+/** LANE-B: upcoming segment (absolute queue index + stable key + original position). */
+private fun buildUpcoming(
+    queueTracks: List<Track>,
+    currentIndex: Int,
+    currentTrackId: String?
+): List<UpcomingEntry> {
+    val pairs = if (currentIndex >= 0) {
+        queueTracks.mapIndexed { idx, t -> idx to t }.drop(currentIndex + 1)
+    } else {
+        queueTracks.mapIndexed { idx, t -> idx to t }
+            .filter { (_, t) -> t.id != currentTrackId }
+    }
+    val keyCounts = HashMap<String, Int>()
+    return pairs.mapIndexed { pos, (qIdx, t) ->
+        val n = keyCounts.merge(t.id, 1, Int::plus) ?: 1
+        UpcomingEntry(
+            queueIndex = qIdx,
+            track = t,
+            key = if (n == 1) t.id else "${t.id}#$n",
+            segmentPos = pos
+        )
     }
 }
 
@@ -243,13 +373,16 @@ private fun QueueItemRow(
     track: Track,
     isCurrent: Boolean,
     onClick: () -> Unit,
-    onMoveUp: (() -> Unit)? = null,
-    onMoveDown: (() -> Unit)? = null,
+    modifier: Modifier = Modifier,
     onRemove: (() -> Unit)? = null
 ) {
     val colors = KuroAppTheme.colors
-    val haptic = LocalHapticFeedback.current
+    val haptic = rememberKuroHaptics()
+    val scope = rememberCoroutineScope()
     var dragOffsetX by remember { mutableFloatStateOf(0f) }
+    var thresholdArmed by remember { mutableStateOf(false) }
+    val collapseProgress = remember { Animatable(1f) }
+    val latestOnRemove by rememberUpdatedState(onRemove)
 
     val animatedSwipeX by animateFloatAsState(
         targetValue = dragOffsetX,
@@ -260,9 +393,28 @@ private fun QueueItemRow(
         label = "queue_item_swipe"
     )
 
+    /* LANE-B: removal collapses the row with a stiff spring; items below glide up*/
+    /* via Modifier.animateItem placement, then the ViewModel removal commits.*/
+    val triggerRemove: () -> Unit = {
+        if (collapseProgress.value == 1f) {
+            haptic.rigid()
+            scope.launch {
+                collapseProgress.animateTo(0f, animationSpec = KuroMotion.snapSpring())
+                latestOnRemove?.invoke()
+            }
+        }
+    }
+
     Box(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
+            .graphicsLayer {
+                val progress = collapseProgress.value
+                alpha = progress
+                val scale = 0.75f + 0.25f * progress
+                scaleX = scale
+                scaleY = scale
+            }
             .clip(RoundedCornerShape(10.dp))
     ) {
         if (!isCurrent && onRemove != null && abs(animatedSwipeX) > 10f) {
@@ -294,22 +446,30 @@ private fun QueueItemRow(
                 .clickable { onClick() }
                 .then(
                     if (!isCurrent && onRemove != null) {
-                        val latestOnRemove by androidx.compose.runtime.rememberUpdatedState(onRemove)
                         Modifier.pointerInput(track.id) {
                             detectHorizontalDragGestures(
                                 onDragStart = { dragOffsetX = 0f },
                                 onDragEnd = {
                                     if (abs(dragOffsetX) > 95f) {
-                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                        dragOffsetX = 0f
-                                        latestOnRemove()
-                                    } else {
-                                        dragOffsetX = 0f
+                                        triggerRemove()
                                     }
+                                    dragOffsetX = 0f
+                                    thresholdArmed = false
                                 },
-                                onDragCancel = { dragOffsetX = 0f },
+                                onDragCancel = {
+                                    dragOffsetX = 0f
+                                    thresholdArmed = false
+                                },
                                 onHorizontalDrag = { change, dragAmount ->
-                                    dragOffsetX = (dragOffsetX + dragAmount).coerceIn(-180f, 180f)
+                                    val next = (dragOffsetX + dragAmount).coerceIn(-180f, 180f)
+                                    /* Threshold haptic fires exactly once per crossing.*/
+                                    if (!thresholdArmed && abs(next) > 95f) {
+                                        thresholdArmed = true
+                                        haptic.threshold()
+                                    } else if (thresholdArmed && abs(next) <= 95f) {
+                                        thresholdArmed = false
+                                    }
+                                    dragOffsetX = next
                                     change.consume()
                                 }
                             )
@@ -362,35 +522,18 @@ private fun QueueItemRow(
                 )
             } else {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    if (onMoveUp != null) {
-                        IconButton(
-                            onClick = onMoveUp,
-                            modifier = Modifier.size(32.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.KeyboardArrowUp,
-                                contentDescription = "Move Up",
-                                tint = colors.textMuted,
-                                modifier = Modifier.size(20.dp)
-                            )
-                        }
-                    }
-                    if (onMoveDown != null) {
-                        IconButton(
-                            onClick = onMoveDown,
-                            modifier = Modifier.size(32.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.KeyboardArrowDown,
-                                contentDescription = "Move Down",
-                                tint = colors.textMuted,
-                                modifier = Modifier.size(20.dp)
-                            )
-                        }
-                    }
+                    /* Visual affordance: long-press anywhere on the row to lift & drag.*/
+                    Icon(
+                        imageVector = Icons.Default.DragIndicator,
+                        contentDescription = "Reorder",
+                        tint = colors.textMuted,
+                        modifier = Modifier
+                            .size(28.dp)
+                            .padding(end = 4.dp)
+                    )
                     if (onRemove != null) {
                         IconButton(
-                            onClick = onRemove,
+                            onClick = triggerRemove,
                             modifier = Modifier.size(32.dp)
                         ) {
                             Icon(

@@ -67,12 +67,6 @@ pub fn parse_automix_radio(json_str: &str, current_video_id: &str) -> Vec<Parsed
         }
     }
 
-    if queue_tab.is_none() {
-        if let Some(first_tab) = tabs.get(0) {
-            queue_tab = first_tab.pointer("/tabRenderer/content/musicQueueRenderer");
-        }
-    }
-
     let items = queue_tab
         .and_then(|q| q.pointer("/content/playlistPanelRenderer/contents"))
         .and_then(|c| c.as_array());
@@ -82,7 +76,7 @@ pub fn parse_automix_radio(json_str: &str, current_video_id: &str) -> Vec<Parsed
         None => return tracks,
     };
 
-    let mut seen_titles = HashSet::new();
+    let mut seen_keys = HashSet::new();
 
     for item in items {
         let unwrapped = item
@@ -107,20 +101,30 @@ pub fn parse_automix_radio(json_str: &str, current_video_id: &str) -> Vec<Parsed
             .and_then(|v| v.as_str())
             .unwrap_or("");
 
-        let cleaned_title = clean_title(raw_title);
-        let norm_title: String = cleaned_title
-            .to_lowercase()
-            .chars()
-            .filter(|c| c.is_alphanumeric())
-            .collect();
-        if !norm_title.is_empty() && !seen_titles.insert(norm_title) {
-            continue;
-        }
+        let cleaned_title = clean_title(raw_title).into_owned();
 
         let raw_artist = renderer
             .pointer("/longBylineText/runs/0/text")
             .and_then(|v| v.as_str())
             .unwrap_or("Unknown Artist");
+        let artist = raw_artist.replace(" - Topic", "").trim().to_string();
+
+        /* Dedup key = normalized (title, artist): two different songs sharing a
+           title but with different artists are no longer dropped (#5). */
+        let norm_title: String = cleaned_title
+            .to_lowercase()
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .collect();
+        let norm_artist: String = artist
+            .to_lowercase()
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .collect();
+        let key = (norm_title, norm_artist);
+        if !key.0.is_empty() && !seen_keys.insert(key) {
+            continue;
+        }
 
         let dur_str = renderer
             .pointer("/lengthText/runs/0/text")
@@ -140,7 +144,7 @@ pub fn parse_automix_radio(json_str: &str, current_video_id: &str) -> Vec<Parsed
         tracks.push(ParsedTrack {
             id: video_id.to_string(),
             title: cleaned_title,
-            artist: raw_artist.replace(" - Topic", "").trim().to_string(),
+            artist,
             url: format!("https://www.youtube.com/watch?v={}", video_id),
             thumbnail_url: upgrade_thumbnail(thumb_url),
             duration_seconds: dur_sec,
@@ -178,9 +182,13 @@ pub fn parse_ytm_search(json_str: &str) -> Vec<ParsedTrack> {
         for sec in sections {
             if let Some(card_shelf) = sec.get("musicCardShelfRenderer") {
                 for trk in parse_card_shelf(card_shelf) {
-                    if !trk.id.is_empty() && seen_ids.insert(trk.id.clone()) {
-                        tracks.push(trk);
+                    /* Check before insert to avoid cloning the id on the
+                       common already-seen path (#21). */
+                    if trk.id.is_empty() || seen_ids.contains(&trk.id) {
+                        continue;
                     }
+                    seen_ids.insert(trk.id.clone());
+                    tracks.push(trk);
                 }
             }
 
@@ -190,9 +198,11 @@ pub fn parse_ytm_search(json_str: &str) -> Vec<ParsedTrack> {
             {
                 for item in items {
                     if let Some(trk) = parse_responsive_item(item) {
-                        if !trk.id.is_empty() && seen_ids.insert(trk.id.clone()) {
-                            tracks.push(trk);
+                        if trk.id.is_empty() || seen_ids.contains(&trk.id) {
+                            continue;
                         }
+                        seen_ids.insert(trk.id.clone());
+                        tracks.push(trk);
                     }
                 }
             }
@@ -289,7 +299,7 @@ fn parse_card_shelf(card_shelf: &serde_json::Value) -> Vec<ParsedTrack> {
 
         out.push(ParsedTrack {
             id: video_id.to_string(),
-            title: clean_title(title),
+            title: clean_title(title).into_owned(),
             artist,
             url: format!("https://www.youtube.com/watch?v={}", video_id),
             thumbnail_url: upgrade_thumbnail(thumb_url),
@@ -342,7 +352,7 @@ fn parse_responsive_item(item: &serde_json::Value) -> Option<ParsedTrack> {
 
     Some(ParsedTrack {
         id: video_id,
-        title: clean_title(title),
+        title: clean_title(title).into_owned(),
         artist,
         url: String::new(),
         thumbnail_url: upgrade_thumbnail(thumb_url),
@@ -529,17 +539,29 @@ fn parse_duration_to_seconds(duration_str: &str) -> i64 {
     if trimmed.is_empty() || !trimmed.contains(':') {
         return 0;
     }
-    let parts: Vec<&str> = trimmed.split(':').collect();
-    if parts.len() != 2 && parts.len() != 3 {
+
+    /* Iterate split without collecting a Vec<&str> per call (#13). */
+    let mut parts: [&str; 3] = ["", "", ""];
+    let mut count = 0usize;
+    for part in trimmed.split(':') {
+        if count >= 3 {
+            return 0;
+        }
+        parts[count] = part;
+        count += 1;
+    }
+    if count != 2 && count != 3 {
         return 0;
     }
-    if !parts.iter().enumerate().all(|(idx, p)| {
+
+    for (idx, p) in parts[..count].iter().enumerate() {
         let max_len = if idx == 0 { 3 } else { 2 };
-        !p.is_empty() && p.len() <= max_len && p.bytes().all(|b| b.is_ascii_digit())
-    }) {
-        return 0;
+        if p.is_empty() || p.len() > max_len || !p.bytes().all(|b| b.is_ascii_digit()) {
+            return 0;
+        }
     }
-    match parts.len() {
+
+    match count {
         2 => {
             let m: i64 = parts[0].parse().unwrap_or(0);
             let s: i64 = parts[1].parse().unwrap_or(0);
@@ -562,28 +584,48 @@ fn upgrade_thumbnail(raw: &str) -> String {
         return String::new();
     }
     let mut u = raw.trim().to_string();
-    if u.starts_with("//") {
-        u = format!("https:{}", u);
+
+    /* Fast path: nothing to do. */
+    if !u.starts_with("//")
+        && !u.contains("googleusercontent.com")
+        && !u.contains("ytimg.com")
+    {
+        return u;
     }
+
+    if u.starts_with("//") {
+        let mut prefixed = String::with_capacity(u.len() + 8);
+        prefixed.push_str("https:");
+        prefixed.push_str(&u);
+        u = prefixed;
+    }
+
     if u.contains("googleusercontent.com") {
-        let (path_part, query_part) = match u.find('?') {
-            Some(idx) => (&u[..idx], &u[idx..]),
-            None => (u.as_str(), ""),
-        };
-        let resized = if path_part.contains('=') {
-            let base = path_part.split('=').next().unwrap_or(path_part);
-            format!("{}=w1080-h1080-l90-rj", base)
-        } else {
-            format!("{}=w1080-h1080-l90-rj", path_part)
-        };
-        return format!("{}{}", resized, query_part);
+        /* Build with one allocation: copy the base (path without "=size"
+           suffix) then append the new size and query (#14). */
+        let query_idx = u.find('?').unwrap_or(u.len());
+        let eq_idx = u[..query_idx].find('=');
+        let size_start = eq_idx.unwrap_or(query_idx);
+        let mut rebuilt = String::with_capacity(size_start + 24 + (query_idx - size_start));
+        rebuilt.push_str(&u[..size_start]);
+        rebuilt.push_str("=w1080-h1080-l90-rj");
+        rebuilt.push_str(&u[query_idx..]);
+        return rebuilt;
     }
     if u.contains("ytimg.com") {
-        return u
-            .replace("/default.jpg", "/hqdefault.jpg")
-            .replace("/default.webp", "/hqdefault.webp")
-            .replace("/mqdefault.jpg", "/hqdefault.jpg")
-            .replace("/mqdefault.webp", "/hqdefault.webp");
+        /* Pattern swap without chaining replace() (each allocates a full copy). */
+        if u.contains("/default.webp") {
+            return u.replace("/default.webp", "/hqdefault.webp");
+        }
+        if u.contains("/mqdefault.webp") {
+            return u.replace("/mqdefault.webp", "/hqdefault.webp");
+        }
+        if u.contains("/default.jpg") {
+            return u.replace("/default.jpg", "/hqdefault.jpg");
+        }
+        if u.contains("/mqdefault.jpg") {
+            return u.replace("/mqdefault.jpg", "/hqdefault.jpg");
+        }
     }
     u
 }

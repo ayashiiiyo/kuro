@@ -3,6 +3,7 @@ package com.ayashii.kuro.ui.screens
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -59,7 +60,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.pulltorefresh.PullToRefreshContainer
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -73,8 +74,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
@@ -108,6 +109,7 @@ import com.ayashii.kuro.ui.components.QueueBottomSheet
 import com.ayashii.kuro.ui.components.SettingsDialog
 import com.ayashii.kuro.ui.components.TrackItem
 import com.ayashii.kuro.ui.components.TrackOptionsBottomSheet
+import com.ayashii.kuro.ui.components.rememberReducedMotion
 import com.ayashii.kuro.ui.theme.KuroAppTheme
 import com.ayashii.kuro.ui.motion.KuroFlowEngine.kuroElasticPress
 import com.ayashii.kuro.ui.theme.KuroMotion
@@ -116,6 +118,21 @@ import com.ayashii.kuro.ui.theme.PureWhite
 import com.ayashii.kuro.ui.theme.Typography
 import com.ayashii.kuro.ui.theme.rememberDynamicDominantColor
 import com.ayashii.kuro.viewmodel.MusicViewModel
+
+/**
+ * Play-next di level UI: VM belum punya API "playNext", jadi track ditambahkan ke
+ * antrean lalu dipindahkan tepat setelah lagu yang sedang diputar. Aman dipanggil
+ * dari UI lane (PlayerQueueManager synchronized).
+ */
+internal fun playNextFromUi(track: Track, viewModel: MusicViewModel) {
+    viewModel.addToQueue(track)
+    val queue = viewModel.queueState.value
+    val currentIndex = viewModel.getCurrentQueueIndex()
+    val addedIndex = queue.indexOfFirst { it.id == track.id }
+    if (addedIndex > currentIndex + 1) {
+        viewModel.moveQueueItem(addedIndex, currentIndex + 1)
+    }
+}
 
 /**
  * Prevents inner horizontal shelves (Quick Picks, Mix cards, Carousels) from leaking
@@ -188,7 +205,7 @@ fun HomeScreen(
     val currentAccount by viewModel.authState.collectAsState()
     val favorites by viewModel.favorites.collectAsState()
     val recentlyPlayed by viewModel.recentlyPlayed.collectAsState()
-    val favoriteIds by remember(favorites) { derivedStateOf { favorites.mapTo(HashSet()) { it.id } } }
+    val favoriteIds = remember(favorites) { favorites.mapTo(HashSet()) { it.id } }
 
     var showProfileMenu by rememberSaveable { mutableStateOf(false) }
     var showLoginWebView by rememberSaveable { mutableStateOf(false) }
@@ -200,16 +217,21 @@ fun HomeScreen(
 
     val haptic = LocalHapticFeedback.current
     var selectedGenre by rememberSaveable { mutableStateOf("Semua") }
-    val genreChips = listOf(
-        "Semua" to stringResource(R.string.home_genre_all),
-        "Energize" to stringResource(R.string.home_genre_energize),
-        "Relax" to stringResource(R.string.home_genre_relax),
-        "Workout" to stringResource(R.string.home_genre_workout),
-        "Focus" to stringResource(R.string.home_genre_focus),
-        "Feel good" to stringResource(R.string.home_genre_feel_good),
-        "Sad" to stringResource(R.string.home_genre_sad),
-        "Romance" to stringResource(R.string.home_genre_romance)
-    )
+    /* Stable chip list: genre keys are static, only labels resolve from resources.*/
+    /* remember() avoids building a new List (and invalidating remember(visibleMoodChips))*/
+    /* on every recomposition.*/
+    val genreChips = remember {
+        listOf(
+            "Semua" to R.string.home_genre_all,
+            "Energize" to R.string.home_genre_energize,
+            "Relax" to R.string.home_genre_relax,
+            "Workout" to R.string.home_genre_workout,
+            "Focus" to R.string.home_genre_focus,
+            "Feel good" to R.string.home_genre_feel_good,
+            "Sad" to R.string.home_genre_sad,
+            "Romance" to R.string.home_genre_romance
+        )
+    }
     val genreRowState = rememberLazyListState()
     val mainListState = rememberLazyListState()
     val genreListState = rememberLazyListState()
@@ -291,7 +313,8 @@ fun HomeScreen(
                     .fillMaxWidth()
                     .nestedScroll(shelfNestedScroll)
             ) {
-                items(visibleMoodChips, key = { it.first }) { (genreKey, genreLabel) ->
+                items(visibleMoodChips, key = { it.first }) { (genreKey, genreLabelRes) ->
+                    val genreLabel = stringResource(genreLabelRes)
                     val isResetChip = genreKey == "Semua"
                     val isSelected = !isResetChip && selectedGenre == genreKey
                     val chipBg = when {
@@ -349,33 +372,36 @@ fun HomeScreen(
                 }
             }
 
-            LaunchedEffect(pullRefreshState.isRefreshing) {
-                if (pullRefreshState.isRefreshing) {
-                    if (selectedGenre == "Semua") {
-                        viewModel.refreshHome()
-                    } else {
-                        viewModel.loadGenreTracks(selectedGenre)
-                    }
-                }
-            }
             LaunchedEffect(isRefreshingHome, isLoadingGenre) {
                 if (!isRefreshingHome && !isLoadingGenre && pullRefreshState.isRefreshing) {
                     pullRefreshState.endRefresh()
                 }
             }
 
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .clipToBounds()
-                    .nestedScroll(pullRefreshState.nestedScrollConnection)
+            /* material3 1.3.0: PullToRefreshContainer dihapus -> PullToRefreshBox.*/
+            /* isRefreshing dikendalikan state VM agar spinner bertahan sampai*/
+            /* data selesai; progress drag dibaca internal container di draw time.*/
+            PullToRefreshBox(
+                isRefreshing = isRefreshingHome || isLoadingGenre,
+                onRefresh = {
+                    if (selectedGenre == "Semua") {
+                        viewModel.refreshHome()
+                    } else {
+                        viewModel.loadGenreTracks(selectedGenre)
+                    }
+                },
+                state = pullRefreshState,
+                containerColor = colors.card,
+                contentColor = colors.textPrimary,
+                modifier = Modifier.fillMaxSize()
             ) {
                 AnimatedContent(
                     targetState = selectedGenre,
+                    /* Fade-only transition: composing two full HomeShelvesColumns (with*/
+                    /* slide/enter+exit both active) during a genre switch is very costly.*/
                     transitionSpec = {
-                        (fadeIn(tween(240, easing = KuroMotion.EmphasizedDecelerate)) +
-                            slideInVertically(animationSpec = tween(240, easing = KuroMotion.EmphasizedDecelerate)) { it / 20 })
-                            .togetherWith(fadeOut(tween(160, easing = KuroMotion.EmphasizedAccelerate)))
+                        fadeIn(tween(240, easing = KuroMotion.EmphasizedDecelerate)) togetherWith
+                            fadeOut(tween(160, easing = KuroMotion.EmphasizedAccelerate))
                     },
                     label = "home_genre_transition",
                     modifier = Modifier.fillMaxSize()
@@ -385,7 +411,8 @@ fun HomeScreen(
                             "FEmusic_new_releases" -> "New releases"
                             "FEmusic_charts" -> "Charts"
                             "FEmusic_moods_and_genres" -> "Moods & genres"
-                            else -> genreChips.firstOrNull { it.first == activeGenre }?.second ?: activeGenre
+                            else -> genreChips.firstOrNull { it.first == activeGenre }
+                                ?.let { stringResource(it.second) } ?: activeGenre
                         }
                         if (isLoadingGenre && genreSections.isEmpty() && genreTracks.isEmpty()) {
                             HomeMonochromeSkeleton()
@@ -398,6 +425,8 @@ fun HomeScreen(
                                 onItemTap = onSmartItemTap,
                                 onPlayImmediately = { item, tracks -> viewModel.playHomeItem(item, tracks) },
                                 onMoreClick = { trackForOptions = it },
+                                onPlayNext = { playNextFromUi(it, viewModel) },
+                                onAddQueue = { viewModel.addToQueue(it) },
                                 onSelectExplore = { browseKey ->
                                     selectedGenre = browseKey
                                     viewModel.loadGenreTracks(browseKey)
@@ -429,7 +458,8 @@ fun HomeScreen(
                                         onClick = { onSmartItemTap(track, genreTracks) },
                                         onFavoriteClick = { viewModel.toggleFavorite(track) },
                                         onMoreClick = { trackForOptions = track },
-                                        onSwipeAddToQueue = { viewModel.addToQueue(track) }
+                                        onPlayNext = { playNextFromUi(track, viewModel) },
+                                        onAddQueue = { viewModel.addToQueue(track) }
                                     )
                                 }
                                 item { Spacer(modifier = Modifier.height(130.dp)) }
@@ -461,6 +491,8 @@ fun HomeScreen(
                             onItemTap = onSmartItemTap,
                             onPlayImmediately = { item, tracks -> viewModel.playHomeItem(item, tracks) },
                             onMoreClick = { trackForOptions = it },
+                            onPlayNext = { playNextFromUi(it, viewModel) },
+                            onAddQueue = { viewModel.addToQueue(it) },
                             onSelectExplore = { browseKey ->
                                 selectedGenre = browseKey
                                 viewModel.loadGenreTracks(browseKey)
@@ -478,15 +510,6 @@ fun HomeScreen(
                             )
                         }
                     }
-                }
-
-                if (pullRefreshState.progress > 0f || pullRefreshState.isRefreshing) {
-                    PullToRefreshContainer(
-                        state = pullRefreshState,
-                        modifier = Modifier.align(Alignment.TopCenter),
-                        containerColor = colors.card,
-                        contentColor = colors.textPrimary
-                    )
                 }
             }
         }
@@ -665,6 +688,50 @@ fun HomeScreen(
     }
 }
 
+/**
+ * Entrance stagger untuk shelf Home: fade + slide 10dp, delay 24ms per urutan
+ * shelf. HANYA dijalankan sekali per sesi proses (flag rememberSaveable
+ * "animatedOnce"); setelah itu konten tampil langsung tanpa stagger sehingga
+ * reorder/kembali navigasi tidak menganimasi ulang. Reduced motion: fade pendek
+ * saja, tanpa slide.
+ */
+@Composable
+private fun ShelfStaggerEntrance(
+    order: Int,
+    content: @Composable () -> Unit
+) {
+    val reducedMotion = rememberReducedMotion()
+    var animatedOnce by rememberSaveable { mutableStateOf(false) }
+    val playEntrance = !animatedOnce && !reducedMotion
+
+    val progress = remember { Animatable(if (playEntrance) 0f else 1f) }
+    LaunchedEffect(Unit) {
+        if (playEntrance) {
+            progress.animateTo(
+                1f,
+                tween(
+                    durationMillis = 280,
+                    delayMillis = (order * 24).coerceAtMost(240),
+                    easing = KuroMotion.EmphasizedDecelerate
+                )
+            )
+            animatedOnce = true
+        } else if (progress.value < 1f) {
+            progress.snapTo(1f)
+        }
+    }
+
+    Box(
+        modifier = Modifier.graphicsLayer {
+            val p = progress.value
+            alpha = if (playEntrance || progress.value < 1f) p else 1f
+            translationX = if (playEntrance) (1f - p) * 10.dp.toPx() else 0f
+        }
+    ) {
+        content()
+    }
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun HomeShelvesColumn(
@@ -675,6 +742,8 @@ private fun HomeShelvesColumn(
     onItemTap: (Track, List<Track>) -> Unit,
     onPlayImmediately: (Track, List<Track>) -> Unit,
     onMoreClick: (Track) -> Unit,
+    onPlayNext: (Track) -> Unit = {},
+    onAddQueue: (Track) -> Unit = {},
     onSelectExplore: (String) -> Unit
 ) {
     val haptic = LocalHapticFeedback.current
@@ -685,12 +754,14 @@ private fun HomeShelvesColumn(
     ) {
         sections.forEachIndexed { idx, section ->
             if (section.tracks.isEmpty()) return@forEachIndexed
+            /* Compute per-section values lazily only where used: resolveEffectiveLayout and*/
+            /* chunked/filter run for each section on every builder pass otherwise.*/
             val layoutType = resolveEffectiveLayout(section, idx)
-            val strapline = section.subtitle.ifBlank {
-                if (layoutType == HomeSectionType.COMPACT_COLUMNS && idx == 0) "START RADIO FROM A SONG" else ""
-            }
 
             item(key = "sec_header_${idx}_${section.title}") {
+                val strapline = section.subtitle.ifBlank {
+                    if (layoutType == HomeSectionType.COMPACT_COLUMNS && idx == 0) "START RADIO FROM A SONG" else ""
+                }
                 val playableSongs = section.tracks.filter { !it.isCollection && !it.isArtistProfile }
                 if (layoutType == HomeSectionType.SIMILAR_TO) {
                     SimilarToSectionHeader(
@@ -744,33 +815,37 @@ private fun HomeShelvesColumn(
 
             when (layoutType) {
                 HomeSectionType.COMPACT_COLUMNS -> {
-                    val cols = section.tracks.chunked(4)
                     item(key = "sec_compact_${idx}_${section.title}") {
+                        val cols = remember(section.tracks) { section.tracks.chunked(4) }
                         val rowState = rememberLazyListState()
                         val snapFling = rememberSnapFlingBehavior(lazyListState = rowState)
-                        LazyRow(
-                            state = rowState,
-                            flingBehavior = snapFling,
-                            contentPadding = PaddingValues(horizontal = 16.dp),
-                            horizontalArrangement = Arrangement.spacedBy(14.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .nestedScroll(shelfNestedScroll)
-                        ) {
-                            items(cols.size, key = { c -> "col_${idx}_$c" }) { colIdx ->
-                                val colTracks = cols[colIdx]
-                                Column(modifier = Modifier.width(300.dp)) {
-                                    colTracks.forEach { track ->
-                                        HomeCompactTrackRow(
-                                            track = track,
-                                            isPlaying = currentTrackId == track.id,
-                                            onClick = { onItemTap(track, section.tracks) },
-                                            onLongClick = {
-                                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                onMoreClick(track)
-                                            },
-                                            onMoreClick = { onMoreClick(track) }
-                                        )
+                        ShelfStaggerEntrance(order = idx) {
+                            LazyRow(
+                                state = rowState,
+                                flingBehavior = snapFling,
+                                contentPadding = PaddingValues(horizontal = 16.dp),
+                                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .nestedScroll(shelfNestedScroll)
+                            ) {
+                                items(cols.size, key = { c -> "col_${idx}_$c" }) { colIdx ->
+                                    val colTracks = cols[colIdx]
+                                    Column(modifier = Modifier.width(300.dp)) {
+                                        colTracks.forEach { track ->
+                                            HomeCompactTrackRow(
+                                                track = track,
+                                                isPlaying = currentTrackId == track.id,
+                                                onClick = { onItemTap(track, section.tracks) },
+                                                onLongClick = {
+                                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                    onMoreClick(track)
+                                                },
+                                                onMoreClick = { onMoreClick(track) },
+                                                onPlayNext = { onPlayNext(track) },
+                                                onAddQueue = { onAddQueue(track) }
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -780,35 +855,36 @@ private fun HomeShelvesColumn(
 
                 HomeSectionType.SPEED_DIAL -> {
                     item(key = "sec_speed_${idx}_${section.title}") {
-                        val pages = section.tracks.chunked(9)
+                        val pages = remember(section.tracks) { section.tracks.chunked(9) }
                         val rowState = rememberLazyListState()
                         val snapFling = rememberSnapFlingBehavior(lazyListState = rowState)
                         val activePageIdx by remember {
                             derivedStateOf { rowState.firstVisibleItemIndex.coerceIn(0, (pages.size - 1).coerceAtLeast(0)) }
                         }
-                        Column(modifier = Modifier.fillMaxWidth()) {
-                            LazyRow(
-                                state = rowState,
-                                flingBehavior = snapFling,
-                                contentPadding = PaddingValues(horizontal = 16.dp),
-                                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .nestedScroll(shelfNestedScroll)
-                            ) {
-                                items(pages.size, key = { p -> "sd_${idx}_$p" }) { pIdx ->
-                                    SpeedDialGridPage(
-                                        tracks = pages[pIdx],
-                                        currentTrackId = currentTrackId,
-                                        isFirstPage = pIdx == 0,
-                                        onTrackClick = { t -> onItemTap(t, section.tracks) },
-                                        onLongClick = { t ->
-                                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                            onMoreClick(t)
-                                        }
-                                    )
+                        ShelfStaggerEntrance(order = idx) {
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                LazyRow(
+                                    state = rowState,
+                                    flingBehavior = snapFling,
+                                    contentPadding = PaddingValues(horizontal = 16.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .nestedScroll(shelfNestedScroll)
+                                ) {
+                                    items(pages.size, key = { p -> "sd_${idx}_$p" }) { pIdx ->
+                                        SpeedDialGridPage(
+                                            tracks = pages[pIdx],
+                                            currentTrackId = currentTrackId,
+                                            isFirstPage = pIdx == 0,
+                                            onTrackClick = { t -> onItemTap(t, section.tracks) },
+                                            onLongClick = { t ->
+                                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                onMoreClick(t)
+                                            }
+                                        )
+                                    }
                                 }
-                            }
                             if (pages.size > 1) {
                                 Spacer(modifier = Modifier.height(10.dp))
                                 Row(
@@ -836,6 +912,7 @@ private fun HomeShelvesColumn(
                                         )
                                     }
                                 }
+                                }
                             }
                         }
                     }
@@ -843,23 +920,25 @@ private fun HomeShelvesColumn(
 
                 HomeSectionType.WIDE_CARDS -> {
                     item(key = "sec_wide_${idx}_${section.title}") {
-                        LazyRow(
-                            contentPadding = PaddingValues(horizontal = 16.dp),
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .nestedScroll(shelfNestedScroll)
-                        ) {
-                            items(section.tracks, key = { "wide_${idx}_${it.id}" }) { track ->
-                                WideVideoMusicCard(
-                                    track = track,
-                                    isPlaying = currentTrackId == track.id,
-                                    onClick = { onItemTap(track, section.tracks) },
-                                    onLongClick = {
-                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                        onMoreClick(track)
-                                    }
-                                )
+                        ShelfStaggerEntrance(order = idx) {
+                            LazyRow(
+                                contentPadding = PaddingValues(horizontal = 16.dp),
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .nestedScroll(shelfNestedScroll)
+                            ) {
+                                items(section.tracks, key = { "wide_${idx}_${it.id}" }) { track ->
+                                    WideVideoMusicCard(
+                                        track = track,
+                                        isPlaying = currentTrackId == track.id,
+                                        onClick = { onItemTap(track, section.tracks) },
+                                        onLongClick = {
+                                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            onMoreClick(track)
+                                        }
+                                    )
+                                }
                             }
                         }
                     }
@@ -867,24 +946,26 @@ private fun HomeShelvesColumn(
 
                 else -> {
                     item(key = "sec_carousel_${idx}_${section.title}") {
-                        LazyRow(
-                            contentPadding = PaddingValues(horizontal = 16.dp),
-                            horizontalArrangement = Arrangement.spacedBy(14.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .nestedScroll(shelfNestedScroll)
-                        ) {
-                            items(section.tracks, key = { "sq_${idx}_${it.id}" }) { track ->
-                                YtmMusicCard(
-                                    track = track,
-                                    isPlaying = currentTrackId == track.id,
-                                    onClick = { onItemTap(track, section.tracks) },
-                                    onPlayBadgeClick = { onPlayImmediately(track, section.tracks) },
-                                    onLongClick = {
-                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                        onMoreClick(track)
-                                    }
-                                )
+                        ShelfStaggerEntrance(order = idx) {
+                            LazyRow(
+                                contentPadding = PaddingValues(horizontal = 16.dp),
+                                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .nestedScroll(shelfNestedScroll)
+                            ) {
+                                items(section.tracks, key = { "sq_${idx}_${it.id}" }) { track ->
+                                    YtmMusicCard(
+                                        track = track,
+                                        isPlaying = currentTrackId == track.id,
+                                        onClick = { onItemTap(track, section.tracks) },
+                                        onPlayBadgeClick = { onPlayImmediately(track, section.tracks) },
+                                        onLongClick = {
+                                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            onMoreClick(track)
+                                        }
+                                    )
+                                }
                             }
                         }
                     }
@@ -1610,7 +1691,9 @@ private fun HomeCompactTrackRow(
     isPlaying: Boolean = false,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
-    onMoreClick: () -> Unit
+    onMoreClick: () -> Unit,
+    onPlayNext: (() -> Unit)? = null,
+    onAddQueue: (() -> Unit)? = null
 ) {
     val colors = KuroAppTheme.colors
     val rowInteraction = remember { MutableInteractionSource() }

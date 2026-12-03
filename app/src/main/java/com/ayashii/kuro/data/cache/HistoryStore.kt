@@ -29,13 +29,18 @@ class HistoryStore private constructor(context: Context) {
     private var lastRecordedAt: Long = 0L
 
     init {
+        /* load() is cheap: prefs are in-memory after first read, and HistoryStore is*/
+        /* constructed lazily on first use (often from an IO path). Kept synchronous to*/
+        /* avoid exposing an empty StateFlow to an immediate first reader.*/
         load()
     }
 
     @Synchronized
     fun recordTrackPlayed(track: Track) {
         val now = System.currentTimeMillis()
-        if (track.id == lastRecordedId && (now - lastRecordedAt) < 20_000L) return
+        /* Short window (3s): long enough to dedupe rapid double-fires of the same*/
+        /* track, short enough to still record short tracks (<20s) that are replayed.*/
+        if (track.id == lastRecordedId && (now - lastRecordedAt) < 3_000L) return
         lastRecordedId = track.id
         lastRecordedAt = now
 
@@ -52,6 +57,10 @@ class HistoryStore private constructor(context: Context) {
         saveListAsync(KEY_SEARCH_RECENTS, nextSearch)
     }
 
+    /**
+     * Name kept for API compatibility (MusicViewModel.removeFromRecents calls this);
+     * it only touches the search-recents store, which is the store this class owns.
+     */
     @Synchronized
     fun removeFromRecents(trackId: String) {
         val updated = _searchRecents.value.filterNot { it.id == trackId }

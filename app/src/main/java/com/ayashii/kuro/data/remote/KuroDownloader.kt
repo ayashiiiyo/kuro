@@ -1,6 +1,7 @@
 package com.ayashii.kuro.data.remote
 
 import android.content.Context
+import android.os.Looper
 import okhttp3.Cache
 import okhttp3.ConnectionPool
 import okhttp3.OkHttpClient
@@ -13,7 +14,15 @@ import java.util.concurrent.TimeUnit
 
 class KuroDownloader private constructor(context: Context? = null) : Downloader() {
 
+    /* Throttle guard for cache eviction (see clearHttpCache below).*/
+    @Volatile
+    private var lastCacheClearMs: Long = 0L
+
     fun clearHttpCache() {
+        val now = android.os.SystemClock.elapsedRealtime()
+        /* Skip when invoked repeatedly in a short burst (e.g. multi-cache clear).*/
+        if (now - lastCacheClearMs < 2_000L) return
+        lastCacheClearMs = now
         runCatching { client.cache?.evictAll() }
     }
 
@@ -27,6 +36,13 @@ class KuroDownloader private constructor(context: Context? = null) : Downloader(
         .build()
 
     override fun execute(request: Request): Response {
+        /* execute() is a blocking network call; surface misuse on the main thread*/
+        /* loudly instead of silently ANRing the app.*/
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            throw IllegalStateException(
+                "KuroDownloader.execute() called on the main thread — run it on a background dispatcher."
+            )
+        }
         val httpMethod = request.httpMethod()
         val url = request.url()
         val headers = request.headers()

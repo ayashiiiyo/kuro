@@ -31,6 +31,7 @@ import androidx.media3.datasource.okhttp.OkHttpDataSource
 import okhttp3.ConnectionPool
 import okhttp3.OkHttpClient
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
@@ -301,8 +302,9 @@ class PlaybackService : MediaSessionService() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val repository = MusicRepository.getInstance()
 
-    @Volatile
-    private var restoringSession = false
+    /* Atomic guard for session restore: compareAndSet prevents the two entry paths*/
+    /* (forwardingPlayer.play() and CUSTOM_ACTION_PLAY_CURRENT) from both resolving+playing.*/
+    private val restoringSessionGuard = AtomicBoolean(false)
     private var streamSimpleCache: SimpleCache? = null
     private var pauseTimeoutJob: Job? = null
     private var servicePlayJob: Job? = null
@@ -346,6 +348,8 @@ class PlaybackService : MediaSessionService() {
             .addInterceptor { chain ->
                 val orig = chain.request()
                 val urlStr = orig.url.toString()
+                /* NOTE: keep this UA mapping in sync with*/
+                /* OfflineMusicManager.resolveStreamUserAgent() (same client/versions).*/
                 val matchedUa = when {
                     urlStr.contains("c=IOS", ignoreCase = true) ->
                         "com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iOS 18_1 like Mac OS X;)"
@@ -619,7 +623,15 @@ class PlaybackService : MediaSessionService() {
                 ): ListenableFuture<SessionResult> {
                     when (customCommand.customAction) {
                         CUSTOM_ACTION_PLAY_CURRENT -> {
-                            PlayerQueueManager.currentTrack.value?.let { playTrack(it) }
+                            /* Same atomic guard as restoreLastSessionAndPlay to avoid*/
+                            /* double resolve+play while a session restore is in flight.*/
+                            if (restoringSessionGuard.compareAndSet(false, true)) {
+                                try {
+                                    PlayerQueueManager.currentTrack.value?.let { playTrack(it) }
+                                } finally {
+                                    restoringSessionGuard.set(false)
+                                }
+                            }
                         }
                         CUSTOM_ACTION_FAVORITE -> {
                             toggleCurrentTrackFavoriteFromNotification()
@@ -644,13 +656,21 @@ class PlaybackService : MediaSessionService() {
         updateNotificationCustomLayout()
 
         serviceScope.launch {
-            PlayerQueueManager.repeatMode.collect {
-                updateNotificationCustomLayout()
+            try {
+                PlayerQueueManager.repeatMode.collect {
+                    updateNotificationCustomLayout()
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "repeatMode collector failed: ${e.message}")
             }
         }
         serviceScope.launch {
-            PlayerQueueManager.currentTrack.collect {
-                updateNotificationCustomLayout()
+            try {
+                PlayerQueueManager.currentTrack.collect {
+                    updateNotificationCustomLayout()
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "currentTrack collector failed: ${e.message}")
             }
         }
         try {
@@ -818,7 +838,11 @@ class PlaybackService : MediaSessionService() {
         val isDoubleTap = (now - lastPreviousTapWallMs) <= 3500L
         lastPreviousTapWallMs = now
 
-        if (!isDoubleTap && activePlayer.currentPosition > 3500L) {
+        /* Combine wall-clock double-tap detection with the actual playback position:*/
+        /* if the user is already well into the track, a single press restarts it and a*/
+        /* second press (within the window) goes to previous. Near the start, always*/
+        /* treat the press as "previous".*/
+        if (!isDoubleTap && activePlayer.currentPosition > 3000L) {
             activePlayer.seekTo(0L)
             syncNotificationAndWidgets()
             return
@@ -1007,7 +1031,15 @@ class PlaybackService : MediaSessionService() {
                         if (nextIdx in updatedQueue.indices) {
                             val nextTrack = updatedQueue[nextIdx]
                             if (!offlineMgr.isDownloaded(nextTrack.id)) {
-                                repository.getAudioStreamUrl(nextTrack.url, quality)
+                                /* Prefetch warm-up: getAudioStreamUrl stores the resolved URL in the*/
+                                /* repository's streamUrlCache (keyed "$url#$quality#$subQuality"),*/
+                                /* so the upcoming next-track resolve hits the cache.*/
+                                /* Stale guard: skip when the user already skipped to another track*/
+                                /* (thread-safe StateFlow read instead of cross-thread player access).*/
+                                val stillCurrentId = PlayerQueueManager.currentTrack.value?.id
+                                if (stillCurrentId == track.id) {
+                                    repository.getAudioStreamUrl(nextTrack.url, quality)
+                                }
                             }
                         }
                     } catch (_: Exception) {}
@@ -1037,8 +1069,10 @@ class PlaybackService : MediaSessionService() {
     }
 
     private fun restoreLastSessionAndPlay() {
-        if (restoringSession) return
-        restoringSession = true
+        /* Atomic check-and-set: both restoreLastSessionAndPlay() and*/
+        /* ACTION_PLAY_CURRENT (when mediaItemCount == 0) can race here; the*/
+        /* compareAndSet guard below lets only one path resolve+play.*/
+        if (!restoringSessionGuard.compareAndSet(false, true)) return
         serviceScope.launch {
             try {
                 val rawTrack = loadPersistedTrack(this@PlaybackService) ?: return@launch
@@ -1078,7 +1112,7 @@ class PlaybackService : MediaSessionService() {
             } catch (e: Exception) {
                 Log.e(TAG, "Unable to restore last session: ${e.message}")
             } finally {
-                restoringSession = false
+                restoringSessionGuard.set(false)
             }
         }
     }
@@ -1091,7 +1125,17 @@ class PlaybackService : MediaSessionService() {
         super.onStartCommand(intent, flags, startId)
         when (intent?.action) {
             ACTION_PLAY_PAUSE -> player?.let { if (it.playWhenReady) it.pause() else it.play() }
-            ACTION_PLAY_CURRENT -> PlayerQueueManager.currentTrack.value?.let { playTrack(it) }
+            ACTION_PLAY_CURRENT -> {
+                /* Guard with the same atomic flag as session restore to avoid a*/
+                /* double resolve+play when both paths fire together.*/
+                if (restoringSessionGuard.compareAndSet(false, true)) {
+                    try {
+                        PlayerQueueManager.currentTrack.value?.let { playTrack(it) }
+                    } finally {
+                        restoringSessionGuard.set(false)
+                    }
+                }
+            }
             ACTION_NEXT -> player?.seekToNext()
             ACTION_PREV -> player?.seekToPrevious()
         }

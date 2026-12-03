@@ -45,9 +45,12 @@ class UpdateManager private constructor(private val context: Context) {
         private const val TAG = "KuroUpdateManager"
         private const val PREFS_NAME = "kuro_update_prefs"
         private const val KEY_LAST_CHECK_TIME = "last_check_timestamp"
-        private const val MIN_CHECK_INTERVAL_MS = 15 * 60 * 1000L
+        /* 6h: avoid burning the GitHub API rate limit on periodic polls; cached*/
+        /* results are still surfaced between checks.*/
+        private const val MIN_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000L
         private const val NOTIFICATION_CHANNEL_UPDATE = "kuro_app_update_channel"
         private const val NOTIFICATION_ID_UPDATE = 2002
+        private const val GITHUB_RELEASES_API_URL = "https://api.github.com/repos/ayashiiiyo/kuro/releases/latest"
 
         @Volatile
         private var instance: UpdateManager? = null
@@ -105,7 +108,7 @@ class UpdateManager private constructor(private val context: Context) {
         try {
             prefs.edit().putLong(KEY_LAST_CHECK_TIME, now).apply()
             val request = Request.Builder()
-                .url("https://api.github.com/repos/ayashiiiyo/kuro/releases/latest")
+                .url(GITHUB_RELEASES_API_URL)
                 .header("Accept", "application/vnd.github+json")
                 .header("User-Agent", "Kuro-Android-App")
                 .build()
@@ -225,6 +228,9 @@ class UpdateManager private constructor(private val context: Context) {
         }
 
         val downloadIdRef = java.util.concurrent.atomic.AtomicLong(-1L)
+        /* Tracks whether onComplete is currently registered so every failure path*/
+        /* can unregister it exactly once in a guard block.*/
+        val receiverRegistered = java.util.concurrent.atomic.AtomicBoolean(false)
         val onComplete = object : BroadcastReceiver() {
             override fun onReceive(ctxt: Context, intent: Intent) {
                 val expectedId = downloadIdRef.get()
@@ -251,6 +257,7 @@ class UpdateManager private constructor(private val context: Context) {
                     try {
                         context.unregisterReceiver(this)
                     } catch (_: Exception) {}
+                    receiverRegistered.set(false)
                     if (activeDownloadReceiver === this) {
                         activeDownloadReceiver = null
                     }
@@ -272,17 +279,22 @@ class UpdateManager private constructor(private val context: Context) {
                 IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE),
                 androidx.core.content.ContextCompat.RECEIVER_EXPORTED
             )
+            receiverRegistered.set(true)
         } catch (e: Exception) {
             Log.e(TAG, "Unable to register download receiver: ${e.message}")
+            receiverRegistered.set(false)
         }
 
         val downloadId = try {
             downloadManager.enqueue(request)
         } catch (e: Exception) {
             Log.e(TAG, "Unable to enqueue update download: ${e.message}")
-            try {
-                context.unregisterReceiver(onComplete)
-            } catch (_: Exception) {}
+            /* Failure path: the receiver will never fire, release it now.*/
+            if (receiverRegistered.getAndSet(false)) {
+                try {
+                    context.unregisterReceiver(onComplete)
+                } catch (_: Exception) {}
+            }
             if (activeDownloadReceiver === onComplete) {
                 activeDownloadReceiver = null
             }

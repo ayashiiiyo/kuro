@@ -21,8 +21,59 @@ object UiStateCache {
     private const val MAX_SECTIONS = 12
     private const val MAX_TRACKS_PER_SECTION = 20
     private const val MAX_TRENDING = 40
+    /* Minimum interval between disk writes when events arrive in bursts.*/
+    private const val MIN_SAVE_INTERVAL_MS = 2_000L
+
+    private val saveLock = Any()
+    private var lastSavedAtMs: Long = 0L
+    /* Serialized pending save: null when no save is queued.*/
+    private var pendingSave: UiSnapshot? = null
+    private var flushThread: Thread? = null
 
     fun saveSnapshot(context: Context, snapshot: UiSnapshot) {
+        val enqueued: Boolean
+        synchronized(saveLock) {
+            /* Throttle: skip writing when a snapshot was persisted very recently and*/
+            /* nothing newer is queued; otherwise coalesce into a single pending save.*/
+            val now = System.currentTimeMillis()
+            if (pendingSave == null && now - lastSavedAtMs < MIN_SAVE_INTERVAL_MS) {
+                pendingSave = snapshot
+                enqueueFlushLocked(context)
+                enqueued = false
+            } else {
+                enqueued = true
+            }
+        }
+        if (enqueued) {
+            writeSnapshotNow(context, snapshot)
+            synchronized(saveLock) {
+                lastSavedAtMs = System.currentTimeMillis()
+                pendingSave = null
+            }
+        }
+    }
+
+    private fun enqueueFlushLocked(context: Context) {
+        if (flushThread?.isAlive == true) return
+        val wakeAtMs = lastSavedAtMs + MIN_SAVE_INTERVAL_MS
+        flushThread = Thread {
+            try {
+                val waitMs = wakeAtMs - System.currentTimeMillis()
+                if (waitMs > 0) Thread.sleep(waitMs)
+                val pending = synchronized(saveLock) {
+                    val p = pendingSave
+                    pendingSave = null
+                    p
+                } ?: return@Thread
+                writeSnapshotNow(context, pending)
+                synchronized(saveLock) { lastSavedAtMs = System.currentTimeMillis() }
+            } catch (_: InterruptedException) {
+            } catch (_: Exception) {
+            }
+        }.also { it.isDaemon = true; it.start() }
+    }
+
+    private fun writeSnapshotNow(context: Context, snapshot: UiSnapshot) {
         runCatching {
             val root = JSONObject().apply {
                 put("lastPage", snapshot.lastPage)

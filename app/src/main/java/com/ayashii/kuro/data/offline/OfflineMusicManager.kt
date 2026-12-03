@@ -62,6 +62,8 @@ class OfflineMusicManager private constructor(private val context: Context) {
     fun getLocalAudioInfo(trackId: String): Pair<String, String>? {
         val entry = _offlineTracks.value.firstOrNull { it.track.id == trackId } ?: return null
         val uriStr = entry.localUri
+        /* Fast path: check existence via the filesystem first; only open an*/
+        /* AssetFileDescriptor for content URIs where no cheaper check exists.*/
         val exists = if (uriStr.startsWith("content://")) {
             runCatching {
                 context.contentResolver.openAssetFileDescriptor(Uri.parse(uriStr), "r")?.use { true } ?: false
@@ -93,6 +95,8 @@ class OfflineMusicManager private constructor(private val context: Context) {
     }
 
     private fun resolveStreamUserAgent(streamUrl: String): String {
+        /* NOTE: keep this UA mapping in sync with the stream interceptor in*/
+        /* PlaybackService.onCreate (same client/versions for googlevideo URLs).*/
         return when {
             streamUrl.contains("c=IOS") ->
                 "com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)"
@@ -125,12 +129,18 @@ class OfflineMusicManager private constructor(private val context: Context) {
                 .build()
             HttpClientProvider.client.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@runCatching null
-                val bytes = resp.body?.bytes() ?: return@runCatching null
-                if (bytes.isEmpty()) return@runCatching null
-                tempFile.writeBytes(bytes)
+                val body = resp.body ?: return@runCatching null
+                /* Stream to disk instead of loading the whole image into RAM.*/
+                val bytesWritten = body.byteStream().use { input ->
+                    tempFile.outputStream().use { out -> input.copyTo(out) }
+                }
+                if (bytesWritten <= 0L) {
+                    tempFile.delete()
+                    return@runCatching null
+                }
                 if (thumbFile.exists()) thumbFile.delete()
                 if (!tempFile.renameTo(thumbFile)) {
-                    thumbFile.writeBytes(bytes)
+                    tempFile.copyTo(thumbFile, overwrite = true)
                     tempFile.delete()
                 }
                 Uri.fromFile(thumbFile).toString()

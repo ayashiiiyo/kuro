@@ -23,21 +23,39 @@ struct DeepLResponse {
 
 /** Builds JSON payload for DeepL Mobile batch translation request across supported languages. */
 pub fn build_payload(texts: &[String], target_lang: &str) -> String {
-    let trimmed = target_lang.trim().to_lowercase();
+    let trimmed = target_lang.trim();
+    /* DeepL expects uppercase codes ("ID", "JA"); "in" is the Java locale alias for Indonesian. */
     let normalized_lang = if trimmed.is_empty() {
-        "id"
-    } else if trimmed == "in" {
-        "id"
+        /* No target language: echo request without translating (DeepL default source handling). */
+        ""
+    } else if trimmed.eq_ignore_ascii_case("in") {
+        "ID"
     } else {
-        trimmed.as_str()
+        /* Uppercase ASCII codes ("ID", "JA", "EN", "PT-BR") without a per-call
+           String allocation; fixed buffer covers codes up to 5 chars. */
+        if trimmed.len() <= 5 && trimmed.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+            let mut buf = [0u8; 5];
+            buf[..trimmed.len()].copy_from_slice(trimmed.as_bytes());
+            for b in buf[..trimmed.len()].iter_mut() {
+                b.make_ascii_uppercase();
+            }
+            std::str::from_utf8(&buf[..trimmed.len()]).unwrap_or("")
+        } else {
+            ""
+        }
     };
+
+    if normalized_lang.is_empty() {
+        /* Unknown/missing target: pass the texts through untouched. */
+        return serde_json::to_string(texts).unwrap_or_else(|_| "[]".to_string());
+    }
 
     let req = DeepLRequest {
         text: texts,
         target_lang: normalized_lang,
     };
 
-    serde_json::to_string(&req).unwrap_or_else(|_| "{\"text\":[],\"target_lang\":\"id\"}".to_string())
+    serde_json::to_string(&req).unwrap_or_else(|_| "{\"text\":[],\"target_lang\":\"ID\"}".to_string())
 }
 
 /** Parses DeepL API response JSON and extracts translated strings. */
@@ -66,12 +84,17 @@ mod tests {
     fn test_build_payload() {
         let lines = vec!["Hello".to_string(), "World".to_string()];
         let json = build_payload(&lines, "id");
-        assert!(json.contains("\"target_lang\":\"id\""));
+        assert!(json.contains("\"target_lang\":\"ID\""));
         assert!(json.contains("Hello"));
         assert!(json.contains("World"));
 
         let json_ja = build_payload(&lines, "JA");
-        assert!(json_ja.contains("\"target_lang\":\"ja\""));
+        assert!(json_ja.contains("\"target_lang\":\"JA\""));
+
+        /* Empty target: no translation requested, texts pass through. */
+        let json_empty = build_payload(&lines, "");
+        assert!(!json_empty.contains("target_lang"));
+        assert!(json_empty.contains("Hello"));
     }
 
     #[test]

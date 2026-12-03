@@ -14,9 +14,5 @@ jni = "0.21"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 
-[profile.release]
-opt-level = "z"
-lto = true
-codegen-units = 1
-strip = true
-panic = "abort"
+# NOTE: [profile.*] must live in the workspace root Cargo.toml; profiles in
+# member manifests are ignored by Cargo. See /Cargo.toml.

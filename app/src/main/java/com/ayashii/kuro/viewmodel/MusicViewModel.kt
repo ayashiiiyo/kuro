@@ -33,11 +33,11 @@ import com.ayashii.kuro.data.remote.MusicRepository
 import com.ayashii.kuro.service.PlaybackService
 import com.ayashii.kuro.widget.WIDGET_FAVORITES_CHANGED
 import com.ayashii.kuro.widget.WIDGET_SOURCE_URL_KEY
-import com.ayashii.kuro.widget.persist
 import com.ayashii.kuro.widget.updateKuroWidgets
 import com.google.common.util.concurrent.ListenableFuture
 import com.google.common.util.concurrent.MoreExecutors
 import java.util.Collections
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -71,9 +71,6 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _bufferedPosition = MutableStateFlow(0L)
     val bufferedPosition = _bufferedPosition.asStateFlow()
-
-    private val _restoredPage = MutableStateFlow(0)
-    val restoredPage = _restoredPage.asStateFlow()
 
     private val _duration = MutableStateFlow(0L)
     val duration = _duration.asStateFlow()
@@ -279,13 +276,21 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             var remaining = minutes
             while (remaining > 0) {
                 delay(60_000L)
+                /* If playback positively stopped, the timer is moot; release it silently.*/
+                if (mediaController?.isPlaying == false) {
+                    _sleepTimerMinutes.value = null
+                    return@launch
+                }
                 remaining -= 1
-                _sleepTimerMinutes.value = if (remaining > 0) remaining else null
+                if (remaining > 0) {
+                    _sleepTimerMinutes.value = remaining
+                } else {
+                    _sleepTimerMinutes.value = null
+                    _sleepTimerEndOfTrack.value = false
+                    mediaController?.pause()
+                    _isPlaying.value = false
+                }
             }
-            _sleepTimerMinutes.value = null
-            _sleepTimerEndOfTrack.value = false
-            mediaController?.pause()
-            _isPlaying.value = false
         }
     }
 
@@ -299,7 +304,13 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     val queueState: StateFlow<List<Track>> = queueManager.queueState
 
+    /** Observable queue position — drives the FullPlayerSheet artwork pager sync. */
+    val queueIndexState: StateFlow<Int> = queueManager.currentIndex
+
+    /* TODO(UI lane): prefer observing queueManager.currentIndex (StateFlow<Int>) over polling this.*/
     fun getCurrentQueueIndex(): Int = queueManager.currentIndex.value
+
+    /* LANE-B: uses the existing `queueIndexState` (lane A) for reactive queue index reads.*/
 
     fun addToQueue(track: Track) {
         queueManager.addToQueue(track)
@@ -320,6 +331,17 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun moveQueueItem(fromIndex: Int, toIndex: Int): Boolean = queueManager.moveQueueItem(fromIndex, toIndex)
+
+    /* LANE-B: undo support for swipe-remove in QueueBottomSheet. Composes existing*/
+    /* queueManager APIs (addToQueue appends at the end, then moveQueueItem relocates*/
+    /* and remaps currentIndex) — PlayerQueueManager itself is outside this lane's scope.*/
+    /* Restores at the original queue slot so "UNDO" returns the exact previous order.*/
+    fun restoreQueueItem(index: Int, track: Track): Boolean {
+        queueManager.addToQueue(track)
+        val appendedIndex = queueManager.queueState.value.size - 1
+        if (appendedIndex < 0) return false
+        return appendedIndex == index || queueManager.moveQueueItem(appendedIndex, index)
+    }
 
     fun clearUpcomingQueue() {
         queueManager.clearUpcomingQueue()
@@ -390,11 +412,61 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         }.getOrDefault(true)
     }
 
+    private val widgetPersistInFlight = AtomicBoolean(false)
+
     private fun syncWidgetState() {
         val controller = mediaController ?: return
         if (!hasActiveWidgets()) return
-        persist(getApplication(), controller)
-        viewModelScope.launch(Dispatchers.IO) { updateKuroWidgets(getApplication()) }
+        /* Snapshot player state on the main thread (media3 objects are main-only),*/
+        /* then serialize + write prefs off the main thread. Throttled so overlapping*/
+        /* player callbacks don't queue duplicate JSON parse/persist work.*/
+        if (!widgetPersistInFlight.compareAndSet(false, true)) return
+        val item = controller.currentMediaItem
+        val metadata = item?.mediaMetadata
+        val track = if (item != null && metadata != null) {
+            Track(
+                id = item.mediaId,
+                url = metadata.extras?.getString(WIDGET_SOURCE_URL_KEY)
+                    ?: item.localConfiguration?.uri?.toString().orEmpty(),
+                title = metadata.title?.toString().orEmpty(),
+                artist = metadata.artist?.toString().orEmpty(),
+                thumbnailUrl = metadata.artworkUri?.toString().orEmpty(),
+                durationSeconds = controller.duration.takeIf { it > 0 }?.div(1000L) ?: 0L,
+                isFavorite = _favorites.value.any { it.id == item.mediaId }
+            )
+        } else null
+        val playing = controller.playWhenReady
+        val position = controller.currentPosition.coerceAtLeast(0L)
+        val duration = controller.duration.coerceAtLeast(0L)
+        val repeatMode = queueManager.repeatMode.value
+        val appContext = getApplication<Application>().applicationContext
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val prefs = appContext.getSharedPreferences("kuro_widget_state", Context.MODE_PRIVATE)
+                if (track != null) {
+                    val obj = JSONObject().apply {
+                        put("id", track.id)
+                        put("url", track.url)
+                        put("title", track.title)
+                        put("artist", track.artist)
+                        put("thumbnailUrl", track.thumbnailUrl)
+                        put("durationSeconds", track.durationSeconds)
+                        put("isFavorite", track.isFavorite)
+                    }
+                    prefs.edit().putString("track", obj.toString()).apply()
+                }
+                prefs.edit().putBoolean("playing", playing)
+                    .putLong("position", position)
+                    .putLong("duration", duration)
+                    .putInt("repeat_mode", repeatMode)
+                    .apply()
+                updateKuroWidgets(appContext)
+            } catch (e: Exception) {
+                Log.e("KuroVM", "Widget persist error: ${e.message}")
+            } finally {
+                widgetPersistInFlight.set(false)
+            }
+        }
     }
 
     fun retranslateActiveLyrics(
@@ -483,6 +555,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 } else if (trk != null) {
                     val isFav = _favorites.value.any { it.id == trk.id }
                     val syncedTrk = if (trk.isFavorite != isFav) trk.copy(isFavorite = isFav) else trk
+                    if (_currentTrack.value == syncedTrk) return@collect
                     val changedId = _currentTrack.value?.id != syncedTrk.id
                     _currentTrack.value = syncedTrk
                     if (changedId) {
@@ -815,7 +888,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                     syncWidgetState()
                 }
 
-                delay(if (_isPlayerExpanded.value) 100L else 500L)
+                delay(if (_isPlayerExpanded.value) 250L else 500L)
             }
         }
     }
@@ -1135,12 +1208,14 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 val ytmShelves = repository.getHomeShelves()
                 val baseSongs = ytmShelves.flatMap { it.tracks }
                 val seed = selectRotatingHomeSeed(baseSongs)
-                val initialPersonalized = personalizeHomeShelves(
-                    shelves = ytmShelves,
-                    rotateTop = false,
-                    freshQuickPickTracks = emptyList(),
-                    seedTrack = seed
-                )
+                val initialPersonalized = withContext(Dispatchers.Default) {
+                    personalizeHomeShelves(
+                        shelves = ytmShelves,
+                        rotateTop = false,
+                        freshQuickPickTracks = emptyList(),
+                        seedTrack = seed
+                    )
+                }
                 if (initialPersonalized.isNotEmpty()) {
                     _homeSections.value = initialPersonalized
                 }
@@ -1410,20 +1485,25 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             _isPostingComment.value = true
             try {
                 val currentParams = _trackComments.value.createCommentParams
+                /* Optimistic: surface the comment immediately, roll back if the server rejects it.*/
+                val acc = authState.value
+                val newComment = YtmComment(
+                    id = "local_${System.currentTimeMillis()}",
+                    authorName = acc?.name?.ifBlank { "You" } ?: "You",
+                    authorAvatarUrl = acc?.avatarUrl.orEmpty(),
+                    publishedTimeText = "Just now",
+                    text = text,
+                    likeCountText = "0"
+                )
+                val before = _trackComments.value
+                _trackComments.value = before.copy(
+                    comments = listOf(newComment) + before.comments
+                )
                 val ok = repository.postTrackComment(cur.id, currentParams, text)
-                if (ok) {
-                    val acc = authState.value
-                    val newComment = YtmComment(
-                        id = "local_${System.currentTimeMillis()}",
-                        authorName = acc?.name?.ifBlank { "You" } ?: "You",
-                        authorAvatarUrl = acc?.avatarUrl.orEmpty(),
-                        publishedTimeText = "Just now",
-                        text = text,
-                        likeCountText = "0"
-                    )
-                    val curResult = _trackComments.value
-                    _trackComments.value = curResult.copy(
-                        comments = listOf(newComment) + curResult.comments
+                if (!ok) {
+                    val current = _trackComments.value
+                    _trackComments.value = current.copy(
+                        comments = current.comments.filterNot { it.id == newComment.id }
                     )
                 }
                 onComplete(ok)
@@ -1537,6 +1617,17 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         mediaController?.seekTo(target)
     }
 
+    /** Relative seek used by the double-tap ±10s artwork gesture (see FullPlayerSheet). */
+    fun seekBy(deltaMs: Long) {
+        val duration = _duration.value
+        val target = if (duration > 0) {
+            (_playbackPosition.value + deltaMs).coerceIn(0L, duration)
+        } else {
+            (_playbackPosition.value + deltaMs).coerceAtLeast(0L)
+        }
+        seekTo(target)
+    }
+
     fun getPositionMs(): Long = _playbackPosition.value
 
     private var lastSkipPreviousTapWallMs = 0L
@@ -1597,11 +1688,9 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         }
         _favorites.value = currentFavs
         saveStoredFavorites(currentFavs) {
-            try {
-                getApplication<Application>().sendBroadcast(
-                    Intent(WIDGET_FAVORITES_CHANGED).setPackage(getApplication<Application>().packageName)
-                )
-            } catch (_: Exception) {}
+            /* No self-broadcast here: the VM already has the updated list in memory and*/
+            /* PlaybackService refreshes its notification via the currentTrack collector.*/
+            /* The widget's own toggle path still sends WIDGET_FAVORITES_CHANGED itself.*/
             syncWidgetState()
         }
 
@@ -1694,8 +1783,6 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     fun onAppForegrounded() {
         viewModelScope.launch(Dispatchers.IO) {
             val snapshot = UiStateCache.loadSnapshot(getApplication())
-            // Always lock entry page to Home (page 0)
-            _restoredPage.value = 0
             if (snapshot != null) {
                 if (_homeSections.value.isEmpty() && snapshot.homeSections.isNotEmpty()) {
                     _homeSections.value = snapshot.homeSections

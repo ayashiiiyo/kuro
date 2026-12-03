@@ -15,7 +15,12 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.AnimatedVisibilityScope
+import androidx.compose.animation.ExperimentalSharedTransitionApi
+import androidx.compose.animation.SharedTransitionLayout
+import androidx.compose.animation.SharedTransitionScope
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -24,6 +29,7 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -59,6 +65,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -93,6 +100,7 @@ import com.ayashii.kuro.ui.screens.LibraryScreen
 import com.ayashii.kuro.ui.screens.SearchScreen
 import com.ayashii.kuro.ui.screens.VibeScreen
 import com.ayashii.kuro.ui.theme.KuroAppTheme
+import com.ayashii.kuro.ui.theme.KuroMotion as ThemeKuroMotion
 import com.ayashii.kuro.ui.theme.KuroTheme
 import com.ayashii.kuro.viewmodel.MusicViewModel
 import kotlinx.coroutines.launch
@@ -211,11 +219,11 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
+@OptIn(ExperimentalFoundationApi::class, ExperimentalSharedTransitionApi::class)
 @Composable
 fun MainAppScreen(viewModel: MusicViewModel, onPageChanged: (Int) -> Unit = {}) {
     val navItems = Screen.bottomNavItems
-    // Always lock initial entry to Home (page 0)
+    /* Always lock initial entry to Home (page 0)*/
     val pagerState = rememberPagerState(initialPage = 0, pageCount = { navItems.size })
     LaunchedEffect(pagerState.currentPage) {
         onPageChanged(pagerState.currentPage)
@@ -231,7 +239,22 @@ fun MainAppScreen(viewModel: MusicViewModel, onPageChanged: (Int) -> Unit = {}) 
 
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
-    var availableUpdate by remember { mutableStateOf<UpdateInfo?>(null) }
+    /* UpdateInfo is not Parcelable, so persist its plain fields across config changes*/
+    /* and rebuild the object after restoration.*/
+    var savedUpdateVersion by rememberSaveable { mutableStateOf("") }
+    var savedUpdateNotes by rememberSaveable { mutableStateOf("") }
+    var savedUpdateUrl by rememberSaveable { mutableStateOf("") }
+    var savedUpdateApkName by rememberSaveable { mutableStateOf("") }
+    val availableUpdate = if (savedUpdateVersion.isNotBlank()) {
+        remember(savedUpdateVersion, savedUpdateNotes, savedUpdateUrl, savedUpdateApkName) {
+            UpdateInfo(
+                versionName = savedUpdateVersion,
+                releaseNotes = savedUpdateNotes,
+                downloadUrl = savedUpdateUrl,
+                apkFileName = savedUpdateApkName
+            )
+        }
+    } else null
     var navSwipeOffsetX by remember { mutableFloatStateOf(0f) }
 
     val navigateToPage: (Int) -> Unit = { targetPage ->
@@ -247,11 +270,14 @@ fun MainAppScreen(viewModel: MusicViewModel, onPageChanged: (Int) -> Unit = {}) 
     }
 
     LaunchedEffect(Unit) {
-        if (!UpdateManager.hasCheckedThisSession) {
+        if (!UpdateManager.hasCheckedThisSession && savedUpdateVersion.isBlank()) {
             UpdateManager.hasCheckedThisSession = true
             val update = UpdateManager.getInstance(context).checkForUpdate(force = false)
             if (update != null) {
-                availableUpdate = update
+                savedUpdateVersion = update.versionName
+                savedUpdateNotes = update.releaseNotes
+                savedUpdateUrl = update.downloadUrl
+                savedUpdateApkName = update.apkFileName
             }
         }
     }
@@ -259,6 +285,15 @@ fun MainAppScreen(viewModel: MusicViewModel, onPageChanged: (Int) -> Unit = {}) 
     val colors = KuroAppTheme.colors
 
     Box(modifier = Modifier.fillMaxSize().background(colors.background)) {
+        /**
+         * Declared before the player layer below so LIFO back dispatch always
+         * lets later-composed handlers (FullPlayerSheet / FullScreenLyricsSheet)
+         * win first; this one only collapses the expanded player when it is
+         * still the last enabled handler standing (bare backdrop states).
+         */
+        BackHandler(enabled = isExpanded) {
+            viewModel.expandPlayer(false)
+        }
         Scaffold(
             containerColor = colors.background,
             contentWindowInsets = WindowInsets(0, 0, 0, 0),
@@ -311,7 +346,7 @@ fun MainAppScreen(viewModel: MusicViewModel, onPageChanged: (Int) -> Unit = {}) 
                             Color.Black.copy(alpha = 0.07f)
                         }
 
-                        // ColorOS 17-style Floating Island sliding active pill
+                        /* ColorOS 17-style Floating Island sliding active pill*/
                         Box(
                             modifier = Modifier
                                 .width(tabWidthDp)
@@ -397,16 +432,24 @@ fun MainAppScreen(viewModel: MusicViewModel, onPageChanged: (Int) -> Unit = {}) 
             ) {
                 HorizontalPager(
                     state = pagerState,
-                    beyondBoundsPageCount = 1,
                     modifier = Modifier.fillMaxSize()
                 ) { page ->
                     val pageOffsetProvider = {
                         (pagerState.currentPage - page) + pagerState.currentPageOffsetFraction
                     }
+                    /* pagerMotionBlurTransition drives the artwork/navigation page
+                       morph through the KuroMotion facade on every page. */
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
                             .kuroFlowPagerTransition(pageOffsetProvider = pageOffsetProvider)
+                            .let { base ->
+                                with(ThemeKuroMotion) {
+                                    base.pagerMotionBlurTransition(
+                                        pageOffsetProvider = pageOffsetProvider
+                                    )
+                                }
+                            }
                     ) {
                         when (page) {
                             0 -> HomeScreen(
@@ -447,8 +490,7 @@ fun MainAppScreen(viewModel: MusicViewModel, onPageChanged: (Int) -> Unit = {}) 
                         animationSpec = KuroFlowEngine.snappySpring(),
                         targetOffsetY = { it }
                     ) + fadeOut(tween(150))
-                ) {
-                    currentTrack?.let { activeTrack ->
+                ) {                    currentTrack?.let { activeTrack ->
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -470,39 +512,98 @@ fun MainAppScreen(viewModel: MusicViewModel, onPageChanged: (Int) -> Unit = {}) 
             navigateToPage(0)
         }
 
-        AnimatedVisibility(
-            visible = isExpanded && currentTrack != null,
-            enter = slideInVertically(
-                animationSpec = KuroFlowEngine.sheetSpring(),
-                initialOffsetY = { it }
-            ) + scaleIn(
-                initialScale = 0.95f,
-                animationSpec = KuroFlowEngine.sheetSpring()
-            ) + fadeIn(animationSpec = tween(180, easing = KuroFlowEngine.EmphasizedDecelerate)),
-            exit = slideOutVertically(
-                animationSpec = KuroFlowEngine.snappySpring(),
-                targetOffsetY = { it }
-            ) + scaleOut(
-                targetScale = 0.96f,
-                animationSpec = tween(180, easing = KuroFlowEngine.EmphasizedAccelerate)
-            ) + fadeOut(animationSpec = tween(150, easing = KuroFlowEngine.EmphasizedAccelerate))
-        ) {
-            currentTrack?.let { track ->
-                FullPlayerSheet(
-                    track = track,
-                    viewModel = viewModel,
-                    isPlaying = isPlaying,
-                    isLoading = isLoadingTrack,
-                    isShuffle = isShuffle,
-                    repeatMode = repeatMode,
-                    onPlayPauseClick = { viewModel.togglePlayPause() },
-                    onSkipNextClick = { viewModel.skipNext() },
-                    onSkipPreviousClick = { viewModel.skipPrevious() },
-                    onShuffleClick = { viewModel.toggleShuffle() },
-                    onRepeatClick = { viewModel.toggleRepeat() },
-                    onFavoriteClick = { viewModel.toggleFavorite(track) },
-                    onDismiss = { viewModel.expandPlayer(false) }
-                )
+        /**
+         * HERO MORPH: MiniPlayer and FullPlayerSheet live in ONE continuous
+         * SharedTransitionLayout + AnimatedContent transition (Compose 1.7
+         * ExperimentalSharedTransitionApi). Both surfaces register sharedBounds
+         * ("player-surface") and the artwork registers sharedElement
+         * ("art-<id>"), so expanding/collapsing animates as a single morph
+         * instead of two independent enter/exit animations.
+         * FullPlayerSheet is a custom in-composition sheet (not ModalBottomSheet
+         * and not a Dialog), which keeps it a legal shared-element host.
+         */
+        SharedTransitionLayout(modifier = Modifier.fillMaxSize()) {
+            AnimatedContent(
+                targetState = isExpanded,
+                transitionSpec = {
+                    (fadeIn(animationSpec = tween(220, easing = ThemeKuroMotion.emphasized)) +
+                        scaleIn(
+                            initialScale = 0.94f,
+                            animationSpec = ThemeKuroMotion.spatialSpring(),
+                            transformOrigin = androidx.compose.ui.graphics.TransformOrigin(
+                                pivotFractionX = 0.5f,
+                                pivotFractionY = 1f
+                            )
+                        ))
+                        .togetherWith(
+                            fadeOut(animationSpec = tween(160, easing = ThemeKuroMotion.emphasized)) +
+                                scaleOut(
+                                    targetScale = 0.96f,
+                                    animationSpec = ThemeKuroMotion.spatialSpring(),
+                                    transformOrigin = androidx.compose.ui.graphics.TransformOrigin(
+                                        pivotFractionX = 0.5f,
+                                        pivotFractionY = 1f
+                                    )
+                                )
+                        )
+                },
+                label = "player_hero_morph"
+            ) { expanded ->
+                if (expanded) {
+                    currentTrack?.let { track ->
+                        FullPlayerSheet(
+                            track = track,
+                            viewModel = viewModel,
+                            isPlaying = isPlaying,
+                            isLoading = isLoadingTrack,
+                            isShuffle = isShuffle,
+                            repeatMode = repeatMode,
+                            sharedTransitionScope = this@SharedTransitionLayout,
+                            animatedVisibilityScope = this@AnimatedContent,
+                            onPlayPauseClick = { viewModel.togglePlayPause() },
+                            onSkipNextClick = { viewModel.skipNext() },
+                            onSkipPreviousClick = { viewModel.skipPrevious() },
+                            onShuffleClick = { viewModel.toggleShuffle() },
+                            onRepeatClick = { viewModel.toggleRepeat() },
+                            onFavoriteClick = { viewModel.toggleFavorite(track) },
+                            onDismiss = { viewModel.expandPlayer(false) }
+                        )
+                    }
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize(),
+                        contentAlignment = Alignment.BottomCenter
+                    ) {
+                        AnimatedVisibility(
+                            visible = currentTrack != null,
+                            enter = slideInVertically(
+                                animationSpec = KuroFlowEngine.fluidSpring(),
+                                initialOffsetY = { it }
+                            ) + fadeIn(tween(200, easing = KuroFlowEngine.EmphasizedDecelerate)),
+                            exit = slideOutVertically(
+                                animationSpec = KuroFlowEngine.snappySpring(),
+                                targetOffsetY = { it }
+                            ) + fadeOut(tween(150, easing = KuroFlowEngine.EmphasizedAccelerate))
+                        ) {
+                            currentTrack?.let { activeTrack ->
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                ) {
+                                    MiniPlayerContainer(
+                                        viewModel = viewModel,
+                                        track = activeTrack,
+                                        isPlaying = isPlaying,
+                                        isLoading = isLoadingTrack,
+                                        sharedTransitionScope = this@SharedTransitionLayout,
+                                        animatedVisibilityScope = this@AnimatedContent
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -519,38 +620,58 @@ fun MainAppScreen(viewModel: MusicViewModel, onPageChanged: (Int) -> Unit = {}) 
             }
         }
 
-        BackHandler(enabled = isExpanded) {
-            viewModel.expandPlayer(false)
-        }
+        /**
+         * Back while the player sheet is expanded is handled by FullPlayerSheet's own
+         * BackHandlers (composed inside the AnimatedVisibility above). Keeping a
+         * competing enabled BackHandler here would win the LIFO dispatch and swallow
+         * Back meant for the fullscreen lyrics layer.
+         */
 
         availableUpdate?.let { updateInfo ->
             UpdateDialog(
                 updateInfo = updateInfo,
                 onDownloadClick = {
-                    availableUpdate = null
+                    savedUpdateVersion = ""
+                    savedUpdateNotes = ""
+                    savedUpdateUrl = ""
+                    savedUpdateApkName = ""
                     UpdateManager.getInstance(context).startDownloadAndInstall(updateInfo)
                 },
                 onDismiss = {
-                    availableUpdate = null
+                    savedUpdateVersion = ""
+                    savedUpdateNotes = ""
+                    savedUpdateUrl = ""
+                    savedUpdateApkName = ""
                 }
             )
         }
     }
 }
 
+@OptIn(ExperimentalSharedTransitionApi::class)
 @Composable
 fun MiniPlayerContainer(
     viewModel: MusicViewModel,
     track: Track,
     isPlaying: Boolean,
     isLoading: Boolean,
+    sharedTransitionScope: SharedTransitionScope,
+    animatedVisibilityScope: AnimatedVisibilityScope,
     modifier: Modifier = Modifier
 ) {
+    /* Reactive position State: recomposes this container on every playback tick so the*/
+    /* MiniPlayer progress bar redraws (drawBehind alone never invalidates itself).*/
+    val playbackPosition by viewModel.playbackPosition.collectAsState()
     MiniPlayer(
         track = track,
         isPlaying = isPlaying,
         isLoading = isLoading,
         progressProvider = { viewModel.getProgress() },
+        progress = if (viewModel.duration.value > 0) {
+            (playbackPosition.toFloat() / viewModel.duration.value.toFloat()).coerceIn(0f, 1f)
+        } else {
+            playbackPosition / 1000f % 1f
+        },
         onPlayPauseClick = { viewModel.togglePlayPause() },
         onSkipNextClick = { viewModel.skipNext() },
         onSkipPreviousClick = { viewModel.skipPrevious() },
@@ -562,6 +683,8 @@ fun MiniPlayerContainer(
             }
         },
         onClick = { viewModel.expandPlayer(true) },
+        sharedTransitionScope = sharedTransitionScope,
+        animatedVisibilityScope = animatedVisibilityScope,
         modifier = modifier
     )
 }

@@ -39,6 +39,8 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -78,7 +80,6 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -116,6 +117,7 @@ import com.ayashii.kuro.ui.components.ProfileMenuSheet
 import com.ayashii.kuro.ui.components.QueueBottomSheet
 import com.ayashii.kuro.ui.components.SettingsDialog
 import com.ayashii.kuro.ui.components.TrackOptionsBottomSheet
+import com.ayashii.kuro.ui.components.rememberReducedMotion
 import com.ayashii.kuro.ui.theme.KuroAppTheme
 import com.ayashii.kuro.ui.theme.KuroMotion
 import com.ayashii.kuro.ui.theme.KuroMotion.cascadeSection
@@ -160,7 +162,7 @@ fun SearchScreen(
     val searchRecents by viewModel.searchRecents.collectAsState()
     val currentAccount by viewModel.authState.collectAsState()
     val favorites by viewModel.favorites.collectAsState()
-    val favoriteIds by remember(favorites) { derivedStateOf { favorites.mapTo(HashSet()) { it.id } } }
+    val favoriteIds = remember(favorites) { favorites.mapTo(HashSet()) { it.id } }
 
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
@@ -548,7 +550,8 @@ fun SearchScreen(
                             contentPadding = PaddingValues(top = 4.dp, bottom = 156.dp)
                         ) {
                             if (suggestions.isNotEmpty()) {
-                                items(suggestions) { suggestion ->
+                                /* Stable keys keep suggestion rows identity across updates*/
+                                items(suggestions, key = { it.ifBlank { "#${it.hashCode()}" } }) { suggestion ->
                                     Row(
                                         modifier = Modifier
                                             .fillMaxWidth()
@@ -639,11 +642,24 @@ fun SearchScreen(
                                 items(listResults, key = { it.id }, contentType = { "search_track" }) { track ->
                                     val isCurrent = currentTrack?.id == track.id
                                     val thumbShape = if (track.isArtistProfile) CircleShape else RoundedCornerShape(6.dp)
+                                    val rowInteractionSource = remember { MutableInteractionSource() }
+                                    val isPressed by rowInteractionSource.collectIsPressedAsState()
+                                    val pressScale by animateFloatAsState(
+                                        targetValue = if (isPressed && !rememberReducedMotion()) 0.97f else 1f,
+                                        animationSpec = KuroMotion.appleSnappySpring(),
+                                        label = "search_row_press"
+                                    )
 
                                     Row(
                                         modifier = Modifier
                                             .fillMaxWidth()
+                                            .graphicsLayer {
+                                                scaleX = pressScale
+                                                scaleY = pressScale
+                                            }
                                             .combinedClickable(
+                                                interactionSource = rowInteractionSource,
+                                                indication = androidx.compose.material.ripple.rememberRipple(bounded = true),
                                                 onClick = {
                                                     focusManager.clearFocus()
                                                     keyboardController?.hide()

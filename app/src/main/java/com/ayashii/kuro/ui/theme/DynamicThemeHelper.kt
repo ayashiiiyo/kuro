@@ -17,6 +17,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.core.graphics.drawable.toBitmap
 import androidx.palette.graphics.Palette
 import coil.imageLoader
+import coil.request.CachePolicy
 import coil.request.ImageRequest
 import coil.request.SuccessResult
 import kotlinx.coroutines.Dispatchers
@@ -43,10 +44,13 @@ object DynamicThemeHelper {
 
         try {
             val loader = context.imageLoader
+            /* Color extraction only: tiny decode, and skip the shared image memory cache*/
+            /* so a full-quality artwork request is never evicted by these 32x32 probes.*/
             val request = ImageRequest.Builder(context)
                 .data(imageUrl)
                 .size(32, 32)
                 .allowHardware(false)
+                .memoryCachePolicy(CachePolicy.DISABLED)
                 .build()
 
             val result = loader.execute(request)
@@ -86,7 +90,9 @@ fun rememberDynamicDominantColor(
     defaultColor: Color = DarkCard
 ): Color {
     val context = LocalContext.current
-    var dominantColor by remember {
+    /* Keyed on imageUrl so a fast track skip never shows the previous artwork's color*/
+    /* for a frame before the new color resolves.*/
+    var dominantColor by remember(imageUrl) {
         mutableStateOf(DynamicThemeHelper.getCachedColor(imageUrl) ?: defaultColor)
     }
 

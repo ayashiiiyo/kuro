@@ -238,7 +238,9 @@ class SettingsManager private constructor(private val context: Context) {
     }
 
     private fun loadAudioSubQuality(): AudioSubQuality {
-        val q = loadAudioQuality()
+        /* Read the quality once: loadAudioQuality() is also invoked for _audioQuality*/
+        /* in the constructor; reading it again here was a double prefs round-trip.*/
+        val q = _audioQuality.value
         val defaultSub = AudioSubQuality.defaultFor(q)
         val name = prefs.getString(KEY_AUDIO_SUB_QUALITY, defaultSub.name) ?: defaultSub.name
         return try {
@@ -446,6 +448,12 @@ class SettingsManager private constructor(private val context: Context) {
     }
 
     fun clearCache(): Boolean {
+        /* Synchronous variant kept for compatibility. Prefer clearCacheAsync() from*/
+        /* callers: this performs disk I/O (listFiles/deleteRecursively) and Coil cache*/
+        /* clearing and should not run on the main thread.*/
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            android.util.Log.w("SettingsManager", "clearCache() called on main thread; prefer clearCacheAsync()")
+        }
         return try {
             val cacheDirs = listOf(
                 File(context.cacheDir, "lyrics_cache_v8"),

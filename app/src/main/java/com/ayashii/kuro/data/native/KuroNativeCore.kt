@@ -56,16 +56,35 @@ object KuroNativeCore {
     }
 
     fun isDuplicateOrVariantTrack(a: Track, b: Track): Boolean {
-        if (a.id == b.id) return true
-        val titleA = normalizeSongTitleKey(a.title)
-        val titleB = normalizeSongTitleKey(b.title)
-        if (titleA.isEmpty() || titleB.isEmpty()) return false
-        if (titleA == titleB) return true
-        val artistA = normalizeSongTitleKey(a.artist)
-        val artistB = normalizeSongTitleKey(b.artist)
-        if (artistA.isEmpty() || artistA != artistB) return false
-        val shorter = if (titleA.length <= titleB.length) titleA else titleB
-        val longer = if (titleA.length <= titleB.length) titleB else titleA
+        return isDuplicateOrVariantTrack(
+            a.id,
+            normalizeSongTitleKey(a.title),
+            normalizeSongTitleKey(a.artist),
+            b.id,
+            normalizeSongTitleKey(b.title),
+            normalizeSongTitleKey(b.artist)
+        )
+    }
+
+    /**
+     * Precomputed variant of [isDuplicateOrVariantTrack] (#24): callers in an
+     * O(n^2) loop normalize each track once instead of four times per
+     * comparison. Keys must be produced by [normalizeSongTitleKey].
+     */
+    fun isDuplicateOrVariantTrack(
+        idA: String,
+        titleKeyA: String,
+        artistKeyA: String,
+        idB: String,
+        titleKeyB: String,
+        artistKeyB: String
+    ): Boolean {
+        if (idA == idB) return true
+        if (titleKeyA.isEmpty() || titleKeyB.isEmpty()) return false
+        if (titleKeyA == titleKeyB) return true
+        if (artistKeyA.isEmpty() || artistKeyA != artistKeyB) return false
+        val shorter = if (titleKeyA.length <= titleKeyB.length) titleKeyA else titleKeyB
+        val longer = if (titleKeyA.length <= titleKeyB.length) titleKeyB else titleKeyA
         return longer.startsWith(shorter) && longer.length - shorter.length <= 12
     }
 
@@ -80,9 +99,32 @@ object KuroNativeCore {
         topArtists: List<String>
     ): List<Track> {
         if (candidates.size <= 1) return candidates
-        val deduplicated = ArrayList<Track>(candidates.size)
+        /* Normalize each candidate once up front (#23): dedup is O(n^2) on
+           comparisons but no longer re-normalizes 4 strings per pair. */
+        val titleKeys = ArrayList<String>(candidates.size)
+        val artistKeys = ArrayList<String>(candidates.size)
         for (track in candidates) {
-            if (deduplicated.none { isDuplicateOrVariantTrack(track, it) }) {
+            titleKeys.add(normalizeSongTitleKey(track.title))
+            artistKeys.add(normalizeSongTitleKey(track.artist))
+        }
+        /* Keyed by identity position: candidates can contain equal tracks, so
+           indexOf() would be ambiguous. */
+        val keptIndices = ArrayList<Int>(candidates.size)
+        val deduplicated = ArrayList<Track>(candidates.size)
+        for ((idx, track) in candidates.withIndex()) {
+            var duplicate = false
+            for (keptIdx in keptIndices) {
+                if (isDuplicateOrVariantTrack(
+                        track.id, titleKeys[idx], artistKeys[idx],
+                        candidates[keptIdx].id, titleKeys[keptIdx], artistKeys[keptIdx]
+                    )
+                ) {
+                    duplicate = true
+                    break
+                }
+            }
+            if (!duplicate) {
+                keptIndices.add(idx)
                 deduplicated.add(track)
             }
         }
@@ -114,36 +156,17 @@ object KuroNativeCore {
 
     fun parseAutomix(rawJson: String, currentVideoId: String): List<Track>? {
         if (!isLoaded || rawJson.isBlank()) return null
-        try {
-            val packed = parseAutomixTracksPacked(rawJson, currentVideoId)
-            val fastList = unpackTracks(packed)
-            if (fastList != null) return fastList
-        } catch (_: Throwable) {}
-
         return try {
-            val out = parseAutomixTracks(rawJson, currentVideoId)
-            val arr = JSONArray(out)
-            if (arr.length() == 0) return null
-
-            val list = mutableListOf<Track>()
-            for (i in 0 until arr.length()) {
-                val obj = arr.getJSONObject(i)
-                val vid = obj.optString("id")
-                if (vid.isBlank()) continue
-                list.add(
-                    Track(
-                        id = vid,
-                        url = obj.optString("url", "https://www.youtube.com/watch?v=$vid"),
-                        title = obj.optString("title"),
-                        artist = obj.optString("artist"),
-                        thumbnailUrl = obj.optString("thumbnailUrl"),
-                        durationSeconds = obj.optLong("durationSeconds", 0L)
-                    )
-                )
-            }
-            if (list.isNotEmpty()) list else null
+            val packed = parseAutomixTracksPacked(rawJson, currentVideoId)
+            /* Both native entries wrap the same parse_automix_radio() call:
+               parseAutomixTracks only re-serializes it to JSON. A blank packed
+               result therefore means the JSON path would be empty too, so the
+               redundant second native parse is dropped (#8: max 1 native parse
+               per JSON per Kotlin call). */
+            unpackTracks(packed)
         } catch (e: Throwable) {
-            Log.e(TAG, "Native parseAutomix failed: ${e.message}")
+            /* Log once with the exception type, keep the null fallback (#9). */
+            Log.e(TAG, "Native parseAutomix failed (${e.javaClass.simpleName}): ${e.message}")
             null
         }
     }
@@ -265,19 +288,20 @@ object KuroNativeCore {
                         }
                     }
                 }
-            } catch (_: Throwable) {}
-        }
-
-        val jsonResult = if (isLoaded) {
-            try {
-                parseLiriqoLyrics(rawJson, durationMs)
-            } catch (_: Throwable) {
-                fallbackParseLiriqo(rawJson, durationMs)
+                /* Blank/line-less packed result: fall through to the Kotlin
+                   fallback below instead of re-parsing the same JSON with the
+                   second native parser (#8: max 1 native parse per call).
+                   parseLiriqoLyrics (JSON path) only re-serializes the same
+                   native parse into JSON, so it cannot yield lyrics the packed
+                   path missed — the redundant native call is dropped. */
+            } catch (e: Throwable) {
+                Log.w(TAG, "Native parseLiriqoLyricsPacked failed (${e.javaClass.simpleName}): ${e.message}")
             }
-        } else {
-            fallbackParseLiriqo(rawJson, durationMs)
         }
 
+        /* Empty native result is treated like a failure: the Kotlin fallback
+           still gets a chance (#2). */
+        val jsonResult = fallbackParseLiriqo(rawJson, durationMs)
         if (jsonResult.isBlank()) return null
         return try {
             val root = JSONObject(jsonResult)

@@ -7,7 +7,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.util.ArrayDeque
 import java.util.ArrayList
-import java.util.Random
 
 interface IPlayerQueueManager {
     val queueState: StateFlow<List<Track>>
@@ -41,6 +40,8 @@ object PlayerQueueManager : IPlayerQueueManager {
     private val queue = ArrayList<Track>()
     private val playbackHistory = ArrayDeque<Int>()
     private val shuffleDeck = ArrayList<Int>()
+    /* Shared random source for shuffle (guarded by `lock` at all call sites).*/
+    private val rng = java.security.SecureRandom()
     @Volatile
     var sleepTimerEndOfTrack: Boolean = false
 
@@ -63,6 +64,19 @@ object PlayerQueueManager : IPlayerQueueManager {
     override val consecutiveErrors: StateFlow<Int> = _consecutiveErrors.asStateFlow()
 
     fun getInstance(): PlayerQueueManager = this
+
+    /**
+     * Consistent multi-field snapshot (queue + index + current track) read under
+     * `lock`, for callers that need the three values to correspond to the same
+     * mutation. Individual StateFlow reads elsewhere remain atomic per-field
+     * (StateFlow.value is a single atomic write), but are NOT consistent across
+     * fields — use this method when cross-field consistency matters.
+     */
+    fun snapshotQueueConsistent(): Triple<List<Track>, Int, Track?> {
+        synchronized(lock) {
+            return Triple(_queueState.value, _currentIndex.value, _currentTrack.value)
+        }
+    }
 
     fun consumeSleepTimerEndOfTrack(): Boolean {
         synchronized(lock) {
@@ -181,7 +195,9 @@ object PlayerQueueManager : IPlayerQueueManager {
                 if (shuffleDeck.isEmpty()) {
                     shuffleDeck.add(newIndex)
                 } else {
-                    val randomPos = Random().nextInt(shuffleDeck.size + 1)
+                    /* Shared rng: a per-call Random() can produce correlated sequences*/
+                    /* when constructed at nearly identical times.*/
+                    val randomPos = rng.nextInt(shuffleDeck.size + 1)
                     shuffleDeck.add(randomPos, newIndex)
                 }
             }
@@ -211,11 +227,11 @@ object PlayerQueueManager : IPlayerQueueManager {
             }
             val remappedHistory = playbackHistory.filter { it != index }.map { if (it > index) it - 1 else it }
             playbackHistory.clear()
-            playbackHistory.addAll(remappedHistory)
+            playbackHistory.addAll(remappedHistory.compactValidIndices())
 
             val remappedDeck = shuffleDeck.filter { it != index }.map { if (it > index) it - 1 else it }
             shuffleDeck.clear()
-            shuffleDeck.addAll(remappedDeck)
+            shuffleDeck.addAll(remappedDeck.compactValidIndices())
 
             _queueState.value = queue.toList()
             return true
@@ -237,11 +253,11 @@ object PlayerQueueManager : IPlayerQueueManager {
 
             val remappedHistory = playbackHistory.map { remapIndex(it, fromIndex, toIndex) }
             playbackHistory.clear()
-            playbackHistory.addAll(remappedHistory)
+            playbackHistory.addAll(remappedHistory.compactValidIndices())
 
             val remappedDeck = shuffleDeck.map { remapIndex(it, fromIndex, toIndex) }
             shuffleDeck.clear()
-            shuffleDeck.addAll(remappedDeck)
+            shuffleDeck.addAll(remappedDeck.compactValidIndices())
 
             _queueState.value = queue.toList()
             return true
@@ -450,7 +466,6 @@ object PlayerQueueManager : IPlayerQueueManager {
                 deck.add(i)
             }
         }
-        val rng = Random()
         for (i in deck.size - 1 downTo 1) {
             val j = rng.nextInt(i + 1)
             val temp = deck[i]
@@ -467,5 +482,20 @@ object PlayerQueueManager : IPlayerQueueManager {
             from > to && index in to until from -> index + 1
             else -> index
         }
+    }
+
+    /**
+     * Drops stale indices (>= current queue size, < -1) and consecutive duplicates
+     * from a remapped history/deck so reads never encounter dead entries.
+     * Must be called while holding `lock` (call sites already do).
+     */
+    private fun List<Int>.compactValidIndices(): List<Int> {
+        val out = ArrayList<Int>(size)
+        for (idx in this) {
+            if (idx < 0 || idx >= queue.size) continue
+            if (out.isNotEmpty() && out.last() == idx) continue
+            out.add(idx)
+        }
+        return out
     }
 }

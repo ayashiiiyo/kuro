@@ -109,18 +109,21 @@ jobs:
           VERSION_NAME: ${{ steps.apk.outputs.version }}
         run: |
           cat > RELEASE_NOTES.md <<'EOF'
-          ## Kuro v4.0.0 — KuroFlow Motion Engine & Fullscreen UI
+          ## Kuro v4.0.1 — Performance & Premium Motion Overhaul
 
-          - **KuroFlow Motion Engine**:
-            - New shared motion module (`KuroFlowEngine`) with elastic press feedback, flow pager transitions and GPU-only `graphicsLayer` animations.
-          - **Fullscreen / Edge-to-Edge UI**:
-            - Edge-to-edge layout with transparent system bars (`enableEdgeToEdge`, `WindowCompat.setDecorFitsSystemWindows`), updated themes for fullscreen rendering.
-          - **Player Experience**:
-            - Reworked fullscreen player (`MainActivity`) and animated mini player; track rows redesigned with press/motion feedback (`MiniPlayer`, `TrackItem`).
-          - **Screens & Theme**:
-            - Home, Library, Search and Vibe screens aligned to the new motion system; simplified theme (`Theme.kt`) and removed legacy `KuroMotion` helpers.
-          - **ViewModel**:
-            - Cleaned up `MusicViewModel` state/queue paths to match the new UI motion flows.
+          - **Native Core**:
+            - Rust core now LTO-optimized with the release profile fixed; thumbnail and Innertube parsing paths hardened.
+          - **Correctness & Playback**:
+            - 60+ correctness and performance fixes across playback, queue, lyrics and downloads.
+            - History dedup window shortened so short tracks are recorded reliably.
+          - **Premium Motion**:
+            - Compose 1.7.1 + Kotlin 2.0.20.
+            - Shared-element player morph: mini player and fullscreen player animate as one continuous surface.
+            - Interactive artwork pager with motion-blur page transitions and neighbor peek.
+            - 3-state lyrics view with spring auto-scroll that respects user gestures.
+            - Queue drag-reorder with undo, swipe actions with haptics, double-tap seek with side indicator, breathing artwork.
+          - **Accessibility**:
+            - Reduced-motion support across all screens.
           - Published signed release, per-ABI, and debug APKs.
           EOF
           gh release delete "$RELEASE_TAG" --yes --cleanup-tag 2>/dev/null || true
@@ -129,7 +132,7 @@ jobs:
             "${{ steps.apk.outputs.arm64_path }}" \
             "${{ steps.apk.outputs.arm32_path }}" \
             "${{ steps.apk.outputs.debug_path }}" \
-            --title "Kuro $RELEASE_TAG (KuroFlow Motion Engine & Fullscreen UI)" \
+            --title "Kuro $RELEASE_TAG (Performance & Premium Motion Overhaul)" \
             --notes-file RELEASE_NOTES.md \
             --latest
 

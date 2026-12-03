@@ -66,7 +66,6 @@ import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -118,7 +117,7 @@ fun LibraryScreen(
     val isPlayerExpanded by viewModel.isPlayerExpanded.collectAsState()
     val currentTrack by viewModel.currentTrack.collectAsState()
     val currentAccount by viewModel.authState.collectAsState()
-    val favoriteIds by remember(favorites) { derivedStateOf { favorites.mapTo(HashSet()) { it.id } } }
+    val favoriteIds = remember(favorites) { favorites.mapTo(HashSet()) { it.id } }
 
     var selectedTab by rememberSaveable { mutableStateOf(0) }
     var sortAlphabetical by rememberSaveable { mutableStateOf(false) }
@@ -317,7 +316,6 @@ fun LibraryScreen(
 
                         HorizontalPager(
                             state = libPagerState,
-                            beyondBoundsPageCount = 1,
                             modifier = Modifier.fillMaxSize()
                         ) { tab ->
                             Box(
@@ -479,7 +477,8 @@ fun LibraryScreen(
                                                         onClick = { viewModel.playTrack(track, favorites) },
                                                         onFavoriteClick = { viewModel.toggleFavorite(track) },
                                                         onMoreClick = { trackForOptions = track },
-                                                        onSwipeAddToQueue = { viewModel.addToQueue(track) }
+                                                        onPlayNext = { playNextFromUi(track, viewModel) },
+                                                        onAddQueue = { viewModel.addToQueue(track) }
                                                     )
                                                 }
                                                 item {
@@ -547,7 +546,8 @@ fun LibraryScreen(
                                                         onClick = { viewModel.playWatchLater(startTrack = track) },
                                                         onFavoriteClick = { viewModel.toggleFavorite(track) },
                                                         onMoreClick = { trackForOptions = track },
-                                                        onSwipeAddToQueue = { viewModel.addToQueue(track) }
+                                                        onPlayNext = { playNextFromUi(track, viewModel) },
+                                                        onAddQueue = { viewModel.addToQueue(track) }
                                                     )
                                                 }
                                                 item {
@@ -580,7 +580,8 @@ fun LibraryScreen(
                                                         onClick = { viewModel.playTrack(item.track, offlineQueue) },
                                                         onFavoriteClick = { viewModel.toggleFavorite(item.track) },
                                                         onMoreClick = { trackForOptions = item.track },
-                                                        onSwipeAddToQueue = { viewModel.addToQueue(item.track) }
+                                                        onPlayNext = { playNextFromUi(item.track, viewModel) },
+                                                        onAddQueue = { viewModel.addToQueue(item.track) }
                                                     )
                                                 }
                                                 item {
@@ -1020,7 +1021,8 @@ fun PlaylistDetailView(
                         onClick = { viewModel.playPlaylist(playlist, startTrack = track) },
                         onFavoriteClick = { viewModel.toggleFavorite(track) },
                         onMoreClick = { onMoreClick(track) },
-                        onSwipeAddToQueue = { viewModel.addToQueue(track) }
+                        onPlayNext = { playNextFromUi(track, viewModel) },
+                        onAddQueue = { viewModel.addToQueue(track) }
                     )
                 }
             }

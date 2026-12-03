@@ -1,9 +1,14 @@
 package com.ayashii.kuro.ui.components
 
+import android.provider.Settings
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -16,6 +21,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -32,17 +38,18 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PlaylistAdd
+import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.outlined.FavoriteBorder
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -53,24 +60,53 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
-import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.ayashii.kuro.data.model.Track
 import com.ayashii.kuro.ui.motion.KuroFlowEngine
-import com.ayashii.kuro.ui.motion.KuroFlowEngine.kuroElasticPress
+import com.ayashii.kuro.ui.motion.KuroMotion
+import com.ayashii.kuro.ui.motion.rememberKuroHaptics
 import com.ayashii.kuro.ui.theme.KuroAppTheme
 import com.ayashii.kuro.ui.theme.Typography
+import kotlinx.coroutines.launch
 import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.min
 import kotlin.math.sin
+
+/** Aksi swipe pada [TrackItem]: kanan = play next, kiri = add to queue. */
+private enum class TrackSwipeSide { PLAY_NEXT, ADD_QUEUE }
+
+/**
+ * Setelan sistem "remove animations" aktif (ANIMATOR_DURATION_SCALE atau
+ * TRANSITION_ANIMATION_SCALE == 0). Dibaca sekali per composable; dipakai untuk
+ * mematikan stagger/press-bounce dan memakai fade pendek sebagai gantinya.
+ */
+@Composable
+internal fun rememberReducedMotion(): Boolean {
+    val context = LocalContext.current
+    return remember {
+        try {
+            val resolver = context.contentResolver
+            val animatorScale = Settings.Global.getFloat(
+                resolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f
+            )
+            val transitionScale = Settings.Global.getFloat(
+                resolver, Settings.Global.TRANSITION_ANIMATION_SCALE, 1f
+            )
+            animatorScale == 0f || transitionScale == 0f
+        } catch (_: Throwable) {
+            false
+        }
+    }
+}
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -81,19 +117,43 @@ fun TrackItem(
     onClick: () -> Unit,
     onFavoriteClick: () -> Unit,
     onMoreClick: (() -> Unit)? = null,
+    onPlayNext: (() -> Unit)? = null,
+    onAddQueue: (() -> Unit)? = null,
     onSwipeAddToQueue: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val colors = KuroAppTheme.colors
     val haptic = LocalHapticFeedback.current
+    val kuroHaptics = rememberKuroHaptics()
     val context = LocalContext.current
+    val reducedMotion = rememberReducedMotion()
+
     val rowInteractionSource = remember { MutableInteractionSource() }
-    var swipeOffsetX by remember(track.id) { mutableFloatStateOf(0f) }
-    val animatedSwipeX by animateFloatAsState(
-        targetValue = swipeOffsetX,
-        animationSpec = KuroFlowEngine.elasticSpring(),
-        label = "track_swipe_x"
+    val isPressed by rowInteractionSource.collectIsPressedAsState()
+    /* Press-scale 0.97 (reduced motion: tanpa bounce, transisi pendek saja).*/
+    val pressScale by animateFloatAsState(
+        targetValue = if (isPressed && !reducedMotion) 0.97f else 1f,
+        animationSpec = if (reducedMotion) tween(90) else KuroMotion.fastSpring(),
+        label = "track_press_scale"
     )
+
+    val queueCallback = onAddQueue ?: onSwipeAddToQueue
+    val swipeEnabled = onPlayNext != null || queueCallback != null
+
+    val scope = rememberCoroutineScope()
+    val swipeAnim = remember(track.id) { Animatable(0f) }
+    var rawDragX by remember(track.id) { mutableFloatStateOf(0f) }
+    var isDragging by remember(track.id) { mutableStateOf(false) }
+    var armedSide by remember(track.id) { mutableStateOf<TrackSwipeSide?>(null) }
+    var rowWidthPx by remember { mutableIntStateOf(0) }
+
+    val density = LocalDensity.current
+    val minThresholdPx = with(density) { 48.dp.toPx() }
+    val maxThresholdPx = with(density) { 96.dp.toPx() }
+    val thresholdPx = min(rowWidthPx * 0.30f, maxThresholdPx).coerceAtLeast(minThresholdPx)
+
+    val displayX = if (isDragging) rawDragX else swipeAnim.value
+
     val imageModel = remember(track.id, track.thumbnailUrl) {
         ImageRequest.Builder(context)
             .data(track.thumbnailUrlForDisplay(160))
@@ -105,59 +165,151 @@ fun TrackItem(
         modifier = modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(12.dp))
+            .onSizeChanged { rowWidthPx = it.width }
     ) {
-        if (onSwipeAddToQueue != null && animatedSwipeX > 8f) {
-            val badgeProgress = (animatedSwipeX / 96f).coerceIn(0f, 1f)
-            Box(
-                modifier = Modifier
-                    .matchParentSize()
-                    .background(colors.accent.copy(alpha = 0.14f * badgeProgress))
-                    .padding(horizontal = 18.dp),
-                contentAlignment = Alignment.CenterStart
-            ) {
-                Icon(
-                    imageVector = Icons.Default.PlaylistAdd,
-                    contentDescription = "Add to Queue",
-                    tint = colors.accent,
+        /* Preview aksi mengikuti jari di sisi arah swipe (kanan = play next di kiri*/
+        /* baris, kiri = add to queue di kanan baris). Ikon membesar & solid saat*/
+        /* "armed" melewati ambang.*/
+        if (swipeEnabled && abs(displayX) > 8f) {
+            val progress = (abs(displayX) / thresholdPx).coerceIn(0f, 1f)
+            val isRightSwipe = displayX > 0f
+            val sideAvailable = if (isRightSwipe) onPlayNext != null else queueCallback != null
+            if (sideAvailable) {
+                val isArmed = armedSide != null &&
+                    ((armedSide == TrackSwipeSide.PLAY_NEXT) == isRightSwipe)
+                Box(
                     modifier = Modifier
-                        .size(22.dp)
-                        .graphicsLayer {
-                            val s = 0.7f + (badgeProgress * 0.4f)
-                            scaleX = s
-                            scaleY = s
-                            alpha = badgeProgress
-                        }
-                )
+                        .matchParentSize()
+                        .background(
+                            colors.accent.copy(
+                                alpha = (if (isArmed) 0.24f else 0.14f) * progress
+                            )
+                        )
+                        .padding(horizontal = 18.dp),
+                    contentAlignment = if (isRightSwipe) Alignment.CenterStart else Alignment.CenterEnd
+                ) {
+                    Icon(
+                        imageVector = if (isRightSwipe) Icons.Default.SkipNext else Icons.Default.PlaylistAdd,
+                        contentDescription = if (isRightSwipe) "Play Next" else "Add to Queue",
+                        tint = colors.accent,
+                        modifier = Modifier
+                            .size(22.dp)
+                            .graphicsLayer {
+                                val s = if (isArmed) 1.14f else 0.7f + (progress * 0.4f)
+                                scaleX = s
+                                scaleY = s
+                                alpha = if (isArmed) 1f else progress
+                            }
+                    )
+                }
             }
         }
 
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .kuroElasticPress(rowInteractionSource, pressedScale = 0.975f)
                 .graphicsLayer {
-                    translationX = animatedSwipeX * 0.55f
+                    scaleX = pressScale
+                    scaleY = pressScale
+                    translationX = displayX * 0.55f
                 }
                 .clip(RoundedCornerShape(12.dp))
                 .background(if (isPlaying) colors.card else Color.Transparent)
                 .then(
-                    if (onSwipeAddToQueue != null) {
+                    if (swipeEnabled) {
                         Modifier.pointerInput(track.id) {
+                            /* Ambang dihitung ulang per gesture: ~30% lebar baris,*/
+                            /* dibatasi 48-96dp.*/
+                            var gestureThreshold = minThresholdPx
                             detectHorizontalDragGestures(
-                                onDragStart = { swipeOffsetX = 0f },
-                                onDragEnd = {
-                                    if (swipeOffsetX > 96f) {
-                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        onSwipeAddToQueue()
-                                    }
-                                    swipeOffsetX = 0f
+                                onDragStart = {
+                                    gestureThreshold = min(size.width * 0.30f, maxThresholdPx)
+                                        .coerceAtLeast(minThresholdPx)
+                                    armedSide = null
+                                    rawDragX = 0f
+                                    isDragging = true
+                                    swipeAnim.stop()
                                 },
-                                onDragCancel = { swipeOffsetX = 0f },
-                                onHorizontalDrag = { change, dragAmount ->
-                                    if (dragAmount > 0f || swipeOffsetX > 0f) {
-                                        swipeOffsetX = (swipeOffsetX + dragAmount).coerceIn(0f, 150f)
-                                        change.consume()
+                                onDragEnd = {
+                                    val committed = armedSide
+                                    armedSide = null
+                                    val startX = rawDragX
+                                    rawDragX = 0f
+                                    if (committed != null) {
+                                        kuroHaptics.soft()
+                                        when (committed) {
+                                            TrackSwipeSide.PLAY_NEXT -> onPlayNext?.invoke()
+                                            TrackSwipeSide.ADD_QUEUE -> queueCallback?.invoke()
+                                        }
                                     }
+                                    scope.launch {
+                                        /* Snap dulu ke posisi terakhir sebelum lepaskan*/
+                                        /* flag drag agar row tidak melompat satu frame.*/
+                                        swipeAnim.snapTo(startX)
+                                        isDragging = false
+                                        if (reducedMotion) {
+                                            swipeAnim.snapTo(0f)
+                                        } else {
+                                            swipeAnim.animateTo(0f, KuroMotion.snapSpring())
+                                        }
+                                    }
+                                },
+                                onDragCancel = {
+                                    armedSide = null
+                                    val startX = rawDragX
+                                    rawDragX = 0f
+                                    scope.launch {
+                                        swipeAnim.snapTo(startX)
+                                        isDragging = false
+                                        if (reducedMotion) {
+                                            swipeAnim.snapTo(0f)
+                                        } else {
+                                            swipeAnim.animateTo(0f, KuroMotion.snapSpring())
+                                        }
+                                    }
+                                },
+                                onHorizontalDrag = { change, dragAmount ->
+                                    val allowRight = onPlayNext != null
+                                    val allowLeft = queueCallback != null
+                                    var next = rawDragX + dragAmount
+                                    /* Arah tanpa callback tidak di-drag (dibiarkan ke*/
+                                    /* pager); gerakan hanya dikonsumsi saat benar-benar*/
+                                    /* diterapkan sehingga scroll vertikal & pager*/
+                                    /* horizontal tetap hidup.*/
+                                    var applied = false
+                                    if (next > 0f && allowRight) {
+                                        next = next.coerceAtMost(160f)
+                                        applied = true
+                                    } else if (next < 0f && allowLeft) {
+                                        next = next.coerceAtLeast(-160f)
+                                        applied = true
+                                    } else {
+                                        next = 0f
+                                    }
+                                    rawDragX = next
+
+                                    val distance = abs(next)
+                                    val side = if (next > 0f) {
+                                        TrackSwipeSide.PLAY_NEXT
+                                    } else {
+                                        TrackSwipeSide.ADD_QUEUE
+                                    }
+                                    val crossed = distance >= gestureThreshold && when (side) {
+                                        TrackSwipeSide.PLAY_NEXT -> allowRight
+                                        TrackSwipeSide.ADD_QUEUE -> allowLeft
+                                    }
+                                    val current = armedSide
+                                    when {
+                                        crossed && current != side -> {
+                                            armedSide = side
+                                            kuroHaptics.threshold()
+                                        }
+                                        !crossed && current != null -> {
+                                            armedSide = null
+                                            kuroHaptics.tick()
+                                        }
+                                    }
+                                    if (applied) change.consume()
                                 }
                             )
                         }
@@ -173,8 +325,8 @@ fun TrackItem(
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                         if (onMoreClick != null) {
                             onMoreClick()
-                        } else if (onSwipeAddToQueue != null) {
-                            onSwipeAddToQueue()
+                        } else if (queueCallback != null) {
+                            queueCallback()
                         } else {
                             onFavoriteClick()
                         }
@@ -248,6 +400,8 @@ fun TrackItem(
 
             Spacer(modifier = Modifier.width(8.dp))
 
+            /* Durasi memakai labelSmall (sudah FontFamily.Monospace) agar angka*/
+            /* tidak goyang saat berubah.*/
             Text(
                 text = track.formattedDuration,
                 style = Typography.labelSmall,
@@ -318,30 +472,19 @@ fun TrackItem(
 @Composable
 fun EqualizerAnimation() {
     val colors = KuroAppTheme.colors
-    val lifecycle = LocalLifecycleOwner.current.lifecycle
-    var isForeground by remember(lifecycle) {
-        mutableStateOf(lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
-    }
-    val phase = remember { Animatable(0f) }
 
-    DisposableEffect(lifecycle) {
-        val observer = LifecycleEventObserver { _, event ->
-            isForeground = event.targetState.isAtLeast(Lifecycle.State.STARTED)
-        }
-        lifecycle.addObserver(observer)
-        onDispose { lifecycle.removeObserver(observer) }
-    }
-
-    LaunchedEffect(isForeground) {
-        if (isForeground) {
-            while (true) {
-                phase.animateTo(1f, animationSpec = tween(durationMillis = 900))
-                phase.snapTo(0f)
-            }
-        } else {
-            phase.snapTo(0f)
-        }
-    }
+    /* Infinite transitions stop automatically when this composable leaves composition*/
+    /* (it is only composed while the row is actually "playing"), so no manual*/
+    /* Activity-lifecycle observer or while(true) coroutine is needed.*/
+    val phase by rememberInfiniteTransition(label = "equalizer_phase").animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 900),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "equalizer_phase_value"
+    )
 
     Row(
         horizontalArrangement = Arrangement.spacedBy(2.dp),
@@ -353,7 +496,7 @@ fun EqualizerAnimation() {
                 .width(3.dp)
                 .height(18.dp)
                 .graphicsLayer {
-                    scaleY = 0.2f + phase.value * 0.7f
+                    scaleY = 0.2f + phase * 0.7f
                     transformOrigin = TransformOrigin(0.5f, 1f)
                 }
                 .background(colors.accent, RoundedCornerShape(1.dp))
@@ -363,7 +506,7 @@ fun EqualizerAnimation() {
                 .width(3.dp)
                 .height(18.dp)
                 .graphicsLayer {
-                    scaleY = 0.9f - phase.value * 0.6f
+                    scaleY = 0.9f - phase * 0.6f
                     transformOrigin = TransformOrigin(0.5f, 1f)
                 }
                 .background(colors.accent, RoundedCornerShape(1.dp))
@@ -373,7 +516,7 @@ fun EqualizerAnimation() {
                 .width(3.dp)
                 .height(18.dp)
                 .graphicsLayer {
-                    scaleY = 0.4f + abs(sin(phase.value * PI)).toFloat() * 0.6f
+                    scaleY = 0.4f + abs(sin(phase * PI)).toFloat() * 0.6f
                     transformOrigin = TransformOrigin(0.5f, 1f)
                 }
                 .background(colors.accent, RoundedCornerShape(1.dp))

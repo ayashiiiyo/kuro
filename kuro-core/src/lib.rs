@@ -4,28 +4,21 @@ pub mod recommendation;
 pub mod sanitizer;
 pub mod translator;
 
-use jni::objects::{JClass, JString};
+use jni::objects::{JObject, JString};
 use jni::sys::jstring;
 use jni::JNIEnv;
 
 /** JNI bridge matching package: com.ayashii.kuro.data.native.KuroNativeCore */
 
-fn clear_pending_exception(env: &mut JNIEnv) {
-    if env.exception_check().unwrap_or(false) {
-        let _ = env.exception_clear();
-    }
-}
-
 fn to_jstring(env: &mut JNIEnv, s: &str) -> jstring {
-    clear_pending_exception(env);
     match env.new_string(s) {
         Ok(js) => js.into_raw(),
         Err(_) => {
-            clear_pending_exception(env);
-            match env.new_string("") {
-                Ok(empty) => empty.into_raw(),
-                Err(_) => std::ptr::null_mut(),
-            }
+            /* Allocation failed (e.g. OOM): the JVM now holds a pending*/
+            /* exception. Clearing it would swallow a legitimate error and*/
+            /* masking it with "" hides the failure, so return null and let*/
+            /* the JVM raise it. Success paths always return a valid jstring.*/
+            std::ptr::null_mut()
         }
     }
 }
@@ -33,7 +26,7 @@ fn to_jstring(env: &mut JNIEnv, s: &str) -> jstring {
 #[no_mangle]
 pub extern "system" fn Java_com_ayashii_kuro_data_native_KuroNativeCore_cleanTrackTitle(
     mut env: JNIEnv,
-    _class: JClass,
+    _class: JObject,
     raw_title: JString,
 ) -> jstring {
     let input: String = match env.get_string(&raw_title) {
@@ -48,7 +41,7 @@ pub extern "system" fn Java_com_ayashii_kuro_data_native_KuroNativeCore_cleanTra
 #[no_mangle]
 pub extern "system" fn Java_com_ayashii_kuro_data_native_KuroNativeCore_rankCandidates(
     mut env: JNIEnv,
-    _class: JClass,
+    _class: JObject,
     candidates_json: JString,
     profile_json: JString,
 ) -> jstring {
@@ -64,12 +57,12 @@ pub extern "system" fn Java_com_ayashii_kuro_data_native_KuroNativeCore_rankCand
 
     let candidates: Vec<recommendation::CandidateTrack> = match serde_json::from_str(&cand_str) {
         Ok(c) => c,
-        Err(_) => return to_jstring(&mut env, &cand_str),
+        Err(_) => return to_jstring(&mut env, "[]"),
     };
 
     let profile: recommendation::TasteProfile = match serde_json::from_str(&prof_str) {
         Ok(p) => p,
-        Err(_) => return to_jstring(&mut env, &cand_str),
+        Err(_) => return to_jstring(&mut env, "[]"),
     };
 
     let ranked = recommendation::rank_candidates(candidates, &profile);
@@ -80,7 +73,7 @@ pub extern "system" fn Java_com_ayashii_kuro_data_native_KuroNativeCore_rankCand
 #[no_mangle]
 pub extern "system" fn Java_com_ayashii_kuro_data_native_KuroNativeCore_parseAutomixTracks(
     mut env: JNIEnv,
-    _class: JClass,
+    _class: JObject,
     raw_json: JString,
     current_video_id: JString,
 ) -> jstring {
@@ -102,7 +95,7 @@ pub extern "system" fn Java_com_ayashii_kuro_data_native_KuroNativeCore_parseAut
 #[no_mangle]
 pub extern "system" fn Java_com_ayashii_kuro_data_native_KuroNativeCore_buildDeepLPayload(
     mut env: JNIEnv,
-    _class: JClass,
+    _class: JObject,
     lines_json: JString,
     target_lang: JString,
 ) -> jstring {
@@ -128,7 +121,7 @@ pub extern "system" fn Java_com_ayashii_kuro_data_native_KuroNativeCore_buildDee
 #[no_mangle]
 pub extern "system" fn Java_com_ayashii_kuro_data_native_KuroNativeCore_parseDeepLTranslations(
     mut env: JNIEnv,
-    _class: JClass,
+    _class: JObject,
     response_json: JString,
 ) -> jstring {
     let resp_str: String = match env.get_string(&response_json) {
@@ -144,7 +137,7 @@ pub extern "system" fn Java_com_ayashii_kuro_data_native_KuroNativeCore_parseDee
 #[no_mangle]
 pub extern "system" fn Java_com_ayashii_kuro_data_native_KuroNativeCore_parseLiriqoLyrics(
     mut env: JNIEnv,
-    _class: JClass,
+    _class: JObject,
     raw_json: JString,
     duration_ms: jni::sys::jlong,
 ) -> jstring {
@@ -164,7 +157,7 @@ pub extern "system" fn Java_com_ayashii_kuro_data_native_KuroNativeCore_parseLir
 #[no_mangle]
 pub extern "system" fn Java_com_ayashii_kuro_data_native_KuroNativeCore_parseAutomixTracksPacked(
     mut env: JNIEnv,
-    _class: JClass,
+    _class: JObject,
     raw_json: JString,
     current_video_id: JString,
 ) -> jstring {
@@ -186,7 +179,7 @@ pub extern "system" fn Java_com_ayashii_kuro_data_native_KuroNativeCore_parseAut
 #[no_mangle]
 pub extern "system" fn Java_com_ayashii_kuro_data_native_KuroNativeCore_parseYtmSearchPacked(
     mut env: JNIEnv,
-    _class: JClass,
+    _class: JObject,
     raw_json: JString,
 ) -> jstring {
     let json_str: String = match env.get_string(&raw_json) {
@@ -202,7 +195,7 @@ pub extern "system" fn Java_com_ayashii_kuro_data_native_KuroNativeCore_parseYtm
 #[no_mangle]
 pub extern "system" fn Java_com_ayashii_kuro_data_native_KuroNativeCore_parseLiriqoLyricsPacked(
     mut env: JNIEnv,
-    _class: JClass,
+    _class: JObject,
     raw_json: JString,
     duration_ms: jni::sys::jlong,
 ) -> jstring {

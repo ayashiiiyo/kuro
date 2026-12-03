@@ -105,30 +105,64 @@ fn provider_rank(provider: &str) -> usize {
         .unwrap_or(99)
 }
 
-fn unwrap_netease_json_line(text: &str) -> Option<(Option<i64>, String)> {
+fn unwrap_netease_json_line(text: &str) -> Option<(Option<i64>, Option<String>)> {
     let t = text.trim();
     if !t.starts_with('{') || !t.ends_with('}') {
         return None;
     }
-    if let Ok(parsed) = serde_json::from_str::<NetEaseJsonLine>(t) {
-        if let Some(tokens) = parsed.c {
-            let joined: String = tokens.into_iter().map(|tok| tok.tx).collect();
-            return Some((parsed.t, joined.trim().to_string()));
+    /* Parse the JSON exactly once and hand the result to the caller; earlier
+       code re-parsed the same string on every subsequent check. */
+    let parsed: Option<NetEaseJsonLine> = serde_json::from_str::<NetEaseJsonLine>(t).ok();
+    match parsed {
+        Some(p) if p.c.is_some() => {
+            let joined: String = p
+                .c
+                .unwrap_or_default()
+                .into_iter()
+                .map(|tok| tok.tx)
+                .collect();
+            Some((p.t, Some(joined.trim().to_string())))
         }
+        /* JSON-shaped but not a NetEase token line: no unwrap possible. */
+        _ => Some((None, None)),
     }
-    Some((None, String::new()))
 }
 
-fn is_junk_line(text: &str) -> bool {
-    let t = text.trim();
+fn starts_with_ignore_ascii_case(hay: &str, prefix: &str) -> bool {
+    hay.len() >= prefix.len()
+        && hay.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+}
+
+fn contains_ignore_ascii_case(hay: &str, needle: &str) -> bool {
+    let h = hay.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() || h.len() < n.len() {
+        return false;
+    }
+    /* ASCII-only fold: UTF-8 continuation bytes (>= 0x80) never equal an ASCII
+       needle byte, so byte-level scanning cannot match mid-character. */
+    let first = n[0].to_ascii_lowercase();
+    let mut i = 0;
+    while i <= h.len() - n.len() {
+        if h[i].to_ascii_lowercase() == first {
+            let mut j = 1;
+            while j < n.len() && h[i + j].to_ascii_lowercase() == n[j].to_ascii_lowercase() {
+                j += 1;
+            }
+            if j == n.len() {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/* Junk heuristics on already-trimmed, already-unwrapped text. Runs without
+   allocating (no to_lowercase copy per lyric line). */
+fn is_junk_text(t: &str) -> bool {
     if t.is_empty() {
         return true;
-    }
-    if let Some((_, unwrapped)) = unwrap_netease_json_line(t) {
-        if unwrapped.is_empty() {
-            return true;
-        }
-        return is_junk_line(&unwrapped);
     }
     if (t.starts_with('{') && t.ends_with('}'))
         || t.contains("\"tx\":")
@@ -136,59 +170,59 @@ fn is_junk_line(text: &str) -> bool {
     {
         return true;
     }
-    let lower = t.to_lowercase();
-    if lower.starts_with("——") || lower.starts_with("···") {
+    if t.starts_with("——") || t.starts_with("···") {
         return true;
     }
-    if lower.contains("纯音乐")
-        || lower.contains("请欣赏")
-        || lower.contains("无歌词")
-        || lower.contains("純音樂")
-        || lower.contains("instrumental")
-        || lower.contains("translation provided")
-        || lower.contains("版权所有")
-        || lower.contains("lirik tidak tersedia")
+    /* CJK markers are case-stable: match directly, no allocation. */
+    if t.contains("纯音乐")
+        || t.contains("请欣赏")
+        || t.contains("无歌词")
+        || t.contains("純音樂")
+        || t.contains("版权所有")
+        || contains_ignore_ascii_case(t, "instrumental")
+        || contains_ignore_ascii_case(t, "translation provided")
+        || contains_ignore_ascii_case(t, "lirik tidak tersedia")
     {
         return true;
     }
-    if lower.starts_with("written by")
-        || lower.starts_with("produced by")
-        || lower.starts_with("composed by")
-        || lower.starts_with("arranged by")
-        || lower.starts_with("lyrics by")
-        || lower.starts_with("lyricist")
-        || lower.starts_with("composer")
-        || lower.starts_with("arranger")
-        || lower.starts_with("penulis lirik")
-        || lower.starts_with("komposer")
-        || lower.starts_with("aransemen")
-        || lower.starts_with("produser")
-        || lower.starts_with("作词")
-        || lower.starts_with("作詞")
-        || lower.starts_with("作曲")
-        || lower.starts_with("编曲")
-        || lower.starts_with("編曲")
-        || lower.starts_with("词曲")
-        || lower.starts_with("制作人")
-        || lower.starts_with("製作人")
-        || lower.starts_with("和声")
-        || lower.starts_with("混音")
-        || lower.starts_with("母带")
-        || lower.starts_with("录音")
-        || lower.starts_with("吉他")
-        || lower.starts_with("贝斯")
-        || lower.starts_with("鼓")
-        || lower.starts_with("弦乐")
-        || lower.starts_with("演唱")
-        || lower.starts_with("原唱")
-        || lower.starts_with("出品")
-        || lower.starts_with("发行")
-        || lower.starts_with("词:")
-        || lower.starts_with("词：")
-        || lower.starts_with("曲:")
-        || lower.starts_with("曲：")
-        || lower.starts_with("编:")
-        || lower.starts_with("编：")
+    if starts_with_ignore_ascii_case(t, "written by")
+        || starts_with_ignore_ascii_case(t, "produced by")
+        || starts_with_ignore_ascii_case(t, "composed by")
+        || starts_with_ignore_ascii_case(t, "arranged by")
+        || starts_with_ignore_ascii_case(t, "lyrics by")
+        || starts_with_ignore_ascii_case(t, "lyricist")
+        || starts_with_ignore_ascii_case(t, "composer")
+        || starts_with_ignore_ascii_case(t, "arranger")
+        || starts_with_ignore_ascii_case(t, "penulis lirik")
+        || starts_with_ignore_ascii_case(t, "komposer")
+        || starts_with_ignore_ascii_case(t, "aransemen")
+        || starts_with_ignore_ascii_case(t, "produser")
+        || t.starts_with("作词")
+        || t.starts_with("作詞")
+        || t.starts_with("作曲")
+        || t.starts_with("编曲")
+        || t.starts_with("編曲")
+        || t.starts_with("词曲")
+        || t.starts_with("制作人")
+        || t.starts_with("製作人")
+        || t.starts_with("和声")
+        || t.starts_with("混音")
+        || t.starts_with("母带")
+        || t.starts_with("录音")
+        || t.starts_with("吉他")
+        || t.starts_with("贝斯")
+        || t.starts_with("鼓")
+        || t.starts_with("弦乐")
+        || t.starts_with("演唱")
+        || t.starts_with("原唱")
+        || t.starts_with("出品")
+        || t.starts_with("发行")
+        || t.starts_with("词:")
+        || t.starts_with("词：")
+        || t.starts_with("曲:")
+        || t.starts_with("曲：")
+        || t.starts_with("编:")
+        || t.starts_with("编：")
     {
         return true;
     }
@@ -200,16 +234,33 @@ fn sanitize_lyric_line_text(raw: &str) -> Option<(Option<i64>, String)> {
     if trimmed.is_empty() {
         return None;
     }
-    if let Some((json_time, unwrapped)) = unwrap_netease_json_line(trimmed) {
-        if unwrapped.is_empty() || is_junk_line(&unwrapped) {
-            return None;
+    match unwrap_netease_json_line(trimmed) {
+        /* Not JSON-shaped: plain lyric text. */
+        None => {
+            if is_junk_text(trimmed) {
+                None
+            } else {
+                Some((None, trimmed.to_string()))
+            }
         }
-        return Some((json_time, unwrapped));
+        Some((json_time, unwrapped)) => match unwrapped {
+            Some(text) => {
+                if text.is_empty() || is_junk_text(text.trim()) {
+                    None
+                } else {
+                    Some((json_time, text))
+                }
+            }
+            /* JSON-shaped but not a NetEase token line: fall back to junk check. */
+            None => {
+                if is_junk_text(trimmed) {
+                    None
+                } else {
+                    Some((json_time, trimmed.to_string()))
+                }
+            }
+        },
     }
-    if is_junk_line(trimmed) {
-        return None;
-    }
-    Some((None, trimmed.to_string()))
 }
 
 pub fn parse_liriqo_response(json_str: &str, duration_ms: i64) -> Option<NormalizedLyrics> {
@@ -326,8 +377,8 @@ fn parse_lrc_lines(lrc: &str, duration_ms: i64) -> Vec<NormalizedLyricLine> {
 
     for raw_line in lrc.lines() {
         let trimmed = raw_line.trim();
-        let lower = trimmed.to_ascii_lowercase();
-        if lower.starts_with("[offset:") && lower.ends_with(']') {
+        /* ASCII-case-insensitive prefix checks without a lowercase copy. */
+        if starts_with_ignore_ascii_case(trimmed, "[offset:") && trimmed.ends_with(']') {
             let val = trimmed[8..trimmed.len() - 1].trim();
             if let Ok(parsed) = val.parse::<i64>() {
                 offset_ms = parsed;
@@ -335,10 +386,10 @@ fn parse_lrc_lines(lrc: &str, duration_ms: i64) -> Vec<NormalizedLyricLine> {
             continue;
         }
         if trimmed.is_empty()
-            || lower.starts_with("[ti:")
-            || lower.starts_with("[ar:")
-            || lower.starts_with("[al:")
-            || lower.starts_with("[by:")
+            || starts_with_ignore_ascii_case(trimmed, "[ti:")
+            || starts_with_ignore_ascii_case(trimmed, "[ar:")
+            || starts_with_ignore_ascii_case(trimmed, "[al:")
+            || starts_with_ignore_ascii_case(trimmed, "[by:")
         {
             continue;
         }
@@ -375,18 +426,27 @@ fn parse_lrc_lines(lrc: &str, duration_ms: i64) -> Vec<NormalizedLyricLine> {
         }
 
         let raw_text = rest.trim();
-        let (_, clean_text) = match sanitize_lyric_line_text(raw_text) {
+        let (_, mut clean_text) = match sanitize_lyric_line_text(raw_text) {
             Some(pair) => pair,
             None => continue,
         };
 
-        for time_ms in timestamps {
-            if duration_ms > 0 && time_ms > duration_ms + 10_000 {
-                continue;
-            }
+        /* Clone per timestamp is unavoidable for duplicates, but the last kept
+           line can own the String outright (#20). */
+        let kept: Vec<i64> = timestamps
+            .into_iter()
+            .filter(|&t| duration_ms <= 0 || t <= duration_ms + 10_000)
+            .collect();
+        let last_idx = kept.len().saturating_sub(1);
+        for (i, time_ms) in kept.into_iter().enumerate() {
+            let text = if i == last_idx {
+                std::mem::take(&mut clean_text)
+            } else {
+                clean_text.clone()
+            };
             lines.push(NormalizedLyricLine {
                 time_ms,
-                text: clean_text.clone(),
+                text,
                 end_time_ms: None,
             });
         }
@@ -395,39 +455,64 @@ fn parse_lrc_lines(lrc: &str, duration_ms: i64) -> Vec<NormalizedLyricLine> {
 }
 
 fn parse_lrc_timestamp(tag: &str) -> Option<i64> {
-    let parts: Vec<&str> = tag.split(':').collect();
-    if parts.len() < 2 || parts.len() > 3 {
-        return None;
-    }
-    let minutes: i64 = parts[0].trim().parse().ok()?;
-    if minutes < 0 {
+    /* Iterate split without collecting a Vec per timestamp (#22). */
+    let mut it = tag.split(':');
+    let first = it.next()?;
+    let second = it.next()?;
+    let third = it.next();
+    if it.next().is_some() {
         return None;
     }
 
-    let (sec, frac) = if parts.len() == 3 {
-        let s: i64 = parts[1].trim().parse().ok()?;
-        let frac_str = parts[2].trim();
-        let f = parse_frac_ms(frac_str)?;
-        (s, f)
-    } else {
-        let sec_parts: Vec<&str> = parts[1].split('.').collect();
-        if sec_parts.len() == 2 {
-            let s: i64 = sec_parts[0].trim().parse().ok()?;
-            let f = parse_frac_ms(sec_parts[1].trim())?;
-            (s, f)
-        } else {
-            let s: i64 = parts[1].trim().parse().ok()?;
-            (s, 0)
+    let lead: i64 = first.trim().parse().ok()?;
+    if lead < 0 {
+        return None;
+    }
+
+    /* Parse one "[ss]" or "[ss.frac]" field: digits-only seconds plus an
+       optional fractional part (ASCII digits enforced, so no negatives). */
+    fn sec_field(field: &str) -> Option<(i64, i64)> {
+        let f = field.trim();
+        match f.split_once('.') {
+            Some((s, frac)) => {
+                if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                Some((s.parse().ok()?, parse_frac_ms(frac.trim())?))
+            }
+            None => {
+                if f.is_empty() || !f.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                Some((f.parse().ok()?, 0))
+            }
+        }
+    }
+
+    let (total_sec, frac) = match third {
+        /* Three parts = [h:m:s] or [h:m:s.frac]: handle hours explicitly
+           instead of misreading the middle field as seconds (#19). */
+        Some(third) => {
+            let m_field = second.trim();
+            if m_field.is_empty() || !m_field.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let m: i64 = m_field.parse().ok()?;
+            if m >= 60 {
+                return None;
+            }
+            let (s, f) = sec_field(third)?;
+            let base = lead.checked_mul(3600)?.checked_add(m.checked_mul(60)?)?;
+            (base.checked_add(s)?, f)
+        }
+        /* Two parts = [m:ss] or [m:ss.frac]. */
+        None => {
+            let (s, f) = sec_field(second)?;
+            (lead.checked_mul(60)?.checked_add(s)?, f)
         }
     };
 
-    if sec < 0 {
-        return None;
-    }
-    minutes
-        .checked_mul(60_000)?
-        .checked_add(sec.checked_mul(1_000)?)?
-        .checked_add(frac)
+    total_sec.checked_mul(1_000)?.checked_add(frac)
 }
 
 fn parse_frac_ms(frac_str: &str) -> Option<i64> {
@@ -438,11 +523,19 @@ fn parse_frac_ms(frac_str: &str) -> Option<i64> {
     if v < 0 {
         return None;
     }
-    match frac_str.len() {
-        1 => v.checked_mul(100),
-        2 => v.checked_mul(10),
-        3 => Some(v),
-        _ => Some(0),
+    /* Scale fractional digits to milliseconds: "5" -> 500ms, "50" -> 500ms,
+       "500" -> 500ms; >3 digits keep scaling ("0500" -> 500ms) instead of
+       collapsing to 0 (#18). */
+    let digits = frac_str.len() as u32;
+    if digits <= 3 {
+        match digits {
+            1 => v.checked_mul(100),
+            2 => v.checked_mul(10),
+            _ => Some(v),
+        }
+    } else {
+        let ten_pow = 10i64.checked_pow(digits - 3)?;
+        v.checked_div(ten_pow)
     }
 }
 

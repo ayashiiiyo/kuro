@@ -1,6 +1,8 @@
 package com.ayashii.kuro.ui.components
 
 import android.content.Intent
+import android.os.Build
+import android.os.SystemClock
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -15,6 +17,7 @@ import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -50,11 +53,15 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
@@ -64,6 +71,7 @@ import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
@@ -74,16 +82,28 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import coil.compose.AsyncImage
 import com.ayashii.kuro.R
 import com.ayashii.kuro.data.lyrics.LrcParser
 import com.ayashii.kuro.data.lyrics.LyricsData
 import com.ayashii.kuro.data.model.Track
 import com.ayashii.kuro.data.settings.SettingsManager
+import com.ayashii.kuro.ui.motion.KuroMotion
+import com.ayashii.kuro.ui.motion.rememberKuroHaptics
 import com.ayashii.kuro.ui.theme.KuroAppTheme
-import com.ayashii.kuro.ui.theme.KuroMotion
 import com.ayashii.kuro.ui.theme.Typography
 import com.ayashii.kuro.ui.theme.rememberDynamicDominantColor
 import com.ayashii.kuro.viewmodel.MusicViewModel
+import kotlinx.coroutines.delay
+
+/**
+ * Pause window for manual-scroll-wins: any user drag/fling on the lyrics list
+ * suspends auto-scroll for this long, then auto-scroll resumes smoothly.
+ */
+private const val MANUAL_SCROLL_PAUSE_MS = 4000L
+
+/** Vertical fraction of the viewport where the active lyric line lands. */
+private const val ACTIVE_LINE_LANDING_FRACTION = 0.40f
 
 @Composable
 fun FullScreenLyricsSheet(
@@ -98,6 +118,7 @@ fun FullScreenLyricsSheet(
 ) {
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
+    val haptics = rememberKuroHaptics()
     val colors = KuroAppTheme.colors
     val dominantColor = rememberDynamicDominantColor(track.thumbnailUrlForDisplay(768))
     val baseBg = colors.background
@@ -113,6 +134,9 @@ fun FullScreenLyricsSheet(
             1.0f to baseBg
         )
     }
+    /* RenderEffect blur only exists on API 31+; on older devices Modifier.blur is a*/
+    /* no-op, so the artwork layer falls back to low alpha (dim color wash).*/
+    val supportsRenderBlur = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
 
     val sanitizedLyrics = remember(lyricsData) {
         lyricsData?.let { data ->
@@ -127,7 +151,6 @@ fun FullScreenLyricsSheet(
     var showLangPickerDialog by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
     val isUserDragging by listState.interactionSource.collectIsDraggedAsState()
-    var userScrolledRecently by remember { mutableStateOf(false) }
     var dragOffsetY by remember { mutableFloatStateOf(0f) }
     var lastDragDeltaY by remember { mutableFloatStateOf(0f) }
     var isDraggingSheet by remember { mutableStateOf(false) }
@@ -138,6 +161,11 @@ fun FullScreenLyricsSheet(
         isDraggingSheet = false
         isDismissingSheet = false
     }
+
+    /* Tracks whether the parent asked this sheet to dismiss (exit animation may still*/
+    /* be running) so the position collector stops driving highlight/scroll work.*/
+    var isDismissRequested by remember { mutableStateOf(false) }
+    val latestOnDismiss by rememberUpdatedState(onDismiss)
 
     val settledDragY by animateFloatAsState(
         targetValue = dragOffsetY,
@@ -150,23 +178,59 @@ fun FullScreenLyricsSheet(
     val animatedDragY = if (isDraggingSheet || isDismissingSheet) dragOffsetY else settledDragY
 
     BackHandler {
-        onDismiss()
+        isDismissRequested = true
+        latestOnDismiss()
+    }
+
+    /* ── Manual-scroll-wins (LANE-B) ─────────────────────────────────────────────*/
+    /* Any user drag/fling on the list stamps a timestamp; auto-scroll is suspended*/
+    /* for MANUAL_SCROLL_PAUSE_MS, then resumes smoothly. snapshotFlow covers the*/
+    /* fling tail (isScrollInProgress), the drag collector covers touch-start even*/
+    /* when it interrupts a running auto-scroll animation.*/
+    var isAutoScrolling by remember { mutableStateOf(false) }
+    var userScrollSessionActive by remember { mutableStateOf(false) }
+    var lastUserScrollAtMs by remember { mutableLongStateOf(0L) }
+    var autoScrollResumeTick by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(listState) {
+        snapshotFlow { listState.isScrollInProgress }.collect { scrolling ->
+            if (scrolling) {
+                if (!isAutoScrolling) {
+                    userScrollSessionActive = true
+                    lastUserScrollAtMs = SystemClock.elapsedRealtime()
+                }
+            } else if (userScrollSessionActive) {
+                /* Scroll session (drag + fling) fully ended → restart the pause window.*/
+                userScrollSessionActive = false
+                lastUserScrollAtMs = SystemClock.elapsedRealtime()
+            }
+        }
     }
 
     LaunchedEffect(isUserDragging) {
         if (isUserDragging) {
-            userScrolledRecently = true
-        } else if (userScrolledRecently) {
-            kotlinx.coroutines.delay(3500)
-            userScrolledRecently = false
+            userScrollSessionActive = true
+            lastUserScrollAtMs = SystemClock.elapsedRealtime()
+        } else if (userScrollSessionActive) {
+            userScrollSessionActive = false
+            lastUserScrollAtMs = SystemClock.elapsedRealtime()
         }
+    }
+
+    /* Resume auto-scroll ~4 s after the user's last manual scroll, even if no new*/
+    /* line becomes active in the meantime (long instrumental gap).*/
+    LaunchedEffect(lastUserScrollAtMs) {
+        if (lastUserScrollAtMs == 0L) return@LaunchedEffect
+        delay(MANUAL_SCROLL_PAUSE_MS)
+        autoScrollResumeTick++
     }
 
     var activeIndex by remember(sanitizedLyrics) {
         mutableIntStateOf(sanitizedLyrics?.getCurrentLineIndex(viewModel.getPositionMs()) ?: -1)
     }
 
-    LaunchedEffect(sanitizedLyrics, viewModel) {
+    LaunchedEffect(sanitizedLyrics, viewModel, isDismissRequested) {
+        if (isDismissRequested) return@LaunchedEffect
         viewModel.playbackPosition.collect { posMs ->
             val nextIdx = sanitizedLyrics?.getCurrentLineIndex(posMs) ?: -1
             if (nextIdx != activeIndex) {
@@ -175,10 +239,29 @@ fun FullScreenLyricsSheet(
         }
     }
 
-    LaunchedEffect(activeIndex) {
-        if (activeIndex >= 0 && !userScrolledRecently && !listState.isScrollInProgress) {
-            val targetScroll = (activeIndex - 2).coerceAtLeast(0)
-            listState.animateScrollToItem(targetScroll)
+    /* ── Spring auto-scroll (LANE-B) ─────────────────────────────────────────────*/
+    /* Active line lands at ~40% from the top via asymmetric contentPadding (set on*/
+    /* the LazyColumn below). Long jumps are two-phase — an instant scrollToItem to*/
+    /* just before the target, then a short animateScrollToItem — because a direct*/
+    /* long-range animateScrollToItem is slow on long lists. Programmatic scrolling*/
+    /* never overrules an in-progress user scroll or the 4 s manual pause.*/
+    LaunchedEffect(activeIndex, autoScrollResumeTick, isDismissRequested) {
+        if (activeIndex < 0 || isDismissRequested) return@LaunchedEffect
+        if (!listState.isScrollInProgress) {
+            val userPaused = lastUserScrollAtMs != 0L &&
+                SystemClock.elapsedRealtime() - lastUserScrollAtMs < MANUAL_SCROLL_PAUSE_MS
+            if (userPaused) return@LaunchedEffect
+
+            isAutoScrolling = true
+            try {
+                val distance = activeIndex - listState.firstVisibleItemIndex
+                if (distance > 12 || distance < -4) {
+                    listState.scrollToItem((activeIndex - 4).coerceAtLeast(0))
+                }
+                listState.animateScrollToItem(activeIndex)
+            } finally {
+                isAutoScrolling = false
+            }
         }
     }
 
@@ -190,7 +273,7 @@ fun FullScreenLyricsSheet(
     val lyricsNestedScroll = remember(listState) {
         object : NestedScrollConnection {
             override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
-                if (source == NestedScrollSource.Drag && dragOffsetY > 0f) {
+                if (source == NestedScrollSource.UserInput && dragOffsetY > 0f) {
                     val nextOffset = (dragOffsetY + available.y).coerceAtLeast(0f)
                     val consumedY = nextOffset - dragOffsetY
                     dragOffsetY = nextOffset
@@ -202,7 +285,7 @@ fun FullScreenLyricsSheet(
             }
 
             override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
-                if (source == NestedScrollSource.Drag && available.y > 0f && isAtTop) {
+                if (source == NestedScrollSource.UserInput && available.y > 0f && isAtTop) {
                     isDraggingSheet = true
                     lastDragDeltaY = available.y
                     dragOffsetY = (dragOffsetY + available.y).coerceAtLeast(0f)
@@ -219,7 +302,8 @@ fun FullScreenLyricsSheet(
                     if (shouldDismiss) {
                         isDismissingSheet = true
                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        onDismiss()
+                        isDismissRequested = true
+                        latestOnDismiss()
                     } else {
                         dragOffsetY = 0f
                     }
@@ -240,7 +324,6 @@ fun FullScreenLyricsSheet(
                 alpha = 1f - (dismissProgress * 0.16f)
             }
             .background(baseBg)
-            .background(lyricsGradient)
             .nestedScroll(lyricsNestedScroll)
             .pointerInput(isAtTop) {
                 detectVerticalDragGestures(
@@ -255,7 +338,8 @@ fun FullScreenLyricsSheet(
                         if (shouldDismiss) {
                             isDismissingSheet = true
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            onDismiss()
+                            isDismissRequested = true
+                            latestOnDismiss()
                         } else {
                             dragOffsetY = 0f
                         }
@@ -275,6 +359,37 @@ fun FullScreenLyricsSheet(
                 )
             }
     ) {
+        /* ── Blurred artwork backdrop (LANE-B) ───────────────────────────────────*/
+        /* Blur lives on the BACKGROUND image only (never per lyric line). The layer*/
+        /* is scaled up so RenderEffect blur doesn't sample transparent edges; on*/
+        /* API < 31 (no RenderEffect) the low alpha keeps it a subtle color wash.*/
+        AsyncImage(
+            model = track.thumbnailUrlForDisplay(384),
+            contentDescription = null,
+            contentScale = ContentScale.Crop,
+            modifier = Modifier
+                .matchParentSize()
+                .graphicsLayer {
+                    scaleX = 1.25f
+                    scaleY = 1.25f
+                    alpha = if (supportsRenderBlur) 0.9f else 0.28f
+                }
+                .blur(28.dp)
+        )
+        /* Dark scrim to keep text contrast (dark background per spec).*/
+        Box(
+            modifier = Modifier
+                .matchParentSize()
+                .background(baseBg.copy(alpha = 0.55f))
+        )
+        /* Dominant-color gradient on top ties the backdrop to the theme.*/
+        Box(
+            modifier = Modifier
+                .matchParentSize()
+                .graphicsLayer { alpha = 0.78f }
+                .background(lyricsGradient)
+        )
+
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -297,7 +412,8 @@ fun FullScreenLyricsSheet(
                                 if (shouldDismiss) {
                                     isDismissingSheet = true
                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    onDismiss()
+                                    isDismissRequested = true
+                                    latestOnDismiss()
                                 } else {
                                     dragOffsetY = 0f
                                 }
@@ -401,11 +517,20 @@ fun FullScreenLyricsSheet(
                 }
             }
 
-            Box(
+            BoxWithConstraints(
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f)
             ) {
+                /* contentPadding top = 40% viewport - half a line block → the active*/
+                /* line lands at ~40% from the top after animateScrollToItem.*/
+                /* Bottom padding = full viewport so the LAST line can land there too.*/
+                val viewportHeight = maxHeight
+                val approxLineBlock = 44.dp
+                val lyricsTopPadding = (viewportHeight * ACTIVE_LINE_LANDING_FRACTION - approxLineBlock / 2f)
+                    .coerceAtLeast(24.dp)
+                val lyricsBottomPadding = viewportHeight
+
                 if (sanitizedLyrics == null || sanitizedLyrics.lines.isEmpty()) {
                     Box(
                         modifier = Modifier.fillMaxSize(),
@@ -421,35 +546,55 @@ fun FullScreenLyricsSheet(
                     LazyColumn(
                         state = listState,
                         modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(vertical = 24.dp),
+                        contentPadding = PaddingValues(
+                            top = lyricsTopPadding,
+                            bottom = lyricsBottomPadding
+                        ),
                         verticalArrangement = Arrangement.spacedBy(20.dp)
                     ) {
                         itemsIndexed(
                             items = sanitizedLyrics.lines,
                             key = { idx, item -> "${idx}_${item.timeMs}" }
                         ) { index, line ->
-                            val isActive = index == activeIndex
-                            val distance = kotlin.math.abs(index - activeIndex)
+                            /* ── 3-state line styling (LANE-B) ───────────────────*/
+                            /* ACTIVE / UPCOMING / PASSED, derived from signed*/
+                            /* distance to activeIndex. No per-line blur (expensive &*/
+                            /* janky) — only graphicsLayer alpha/scale, computed once*/
+                            /* per line per frame.*/
+                            val distance = index - activeIndex
+                            val isActive = distance == 0
                             val targetAlpha = when {
                                 isActive -> 1.0f
-                                distance == 1 -> 0.54f
-                                distance == 2 -> 0.34f
-                                else -> 0.20f
+                                distance > 0 -> 0.35f  /* upcoming*/
+                                else -> 0.25f          /* passed (dimmer + smaller)*/
                             }
+                            val targetScale = when {
+                                isActive -> 1.0f
+                                distance > 0 -> 0.85f
+                                else -> 0.78f
+                            }
+
+                            /* Effects (opacity/color) → tween, no overshoot.*/
                             val lineAlpha by animateFloatAsState(
                                 targetValue = targetAlpha,
-                                animationSpec = tween(220, easing = FastOutSlowInEasing),
+                                animationSpec = tween(240, easing = FastOutSlowInEasing),
                                 label = "lyrics_line_alpha"
+                            )
+                            /* Spatial (scale/offset) → spring.*/
+                            val lineScale by animateFloatAsState(
+                                targetValue = targetScale,
+                                animationSpec = KuroMotion.spatialSpring(),
+                                label = "lyrics_line_scale"
                             )
                             val lineOffsetX by animateFloatAsState(
                                 targetValue = if (isActive) 6f else 0f,
-                                animationSpec = KuroMotion.appleFluidSpring(),
+                                animationSpec = KuroMotion.spatialSpring(),
                                 label = "lyrics_line_offset_x"
                             )
 
                             val textColor by animateColorAsState(
                                 targetValue = if (isActive) colors.textPrimary else colors.textSecondary,
-                                animationSpec = tween(220, easing = FastOutSlowInEasing),
+                                animationSpec = tween(240, easing = FastOutSlowInEasing),
                                 label = "lyrics_color"
                             )
 
@@ -458,9 +603,13 @@ fun FullScreenLyricsSheet(
                                     .fillMaxWidth()
                                     .graphicsLayer {
                                         alpha = lineAlpha
+                                        scaleX = lineScale
+                                        scaleY = lineScale
                                         translationX = lineOffsetX
                                     }
                                     .clickable {
+                                        /* Tap-to-seek + selection tick.*/
+                                        haptics.tick()
                                         viewModel.seekTo(line.timeMs)
                                     }
                                     .padding(vertical = 4.dp)

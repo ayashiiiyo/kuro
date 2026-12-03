@@ -294,11 +294,15 @@ suite.assert_true(
     f"lyrics_insets={insets_in_lyrics}, player_insets={insets_in_player}"
 )
 
-ui09_check = "!listState.isScrollInProgress" in fullscreen_lyrics and "animateScrollToItem" in fullscreen_lyrics
+ui09_check = (
+    ("!listState.isScrollInProgress" in fullscreen_lyrics
+     or "snapshotFlow { listState.isScrollInProgress }" in fullscreen_lyrics)
+    and "animateScrollToItem" in fullscreen_lyrics
+)
 suite.assert_true(
     ui09_check,
     "UI-09",
-    "FullScreenLyricsSheet pauses auto-scroll during active user touch/scroll gesture",
+    "FullScreenLyricsSheet pauses auto-scroll during active user touch/scroll gesture (v4.0.1: snapshotFlow isScrollInProgress + explicit !isScrollInProgress guard)",
     "isScrollInProgress guard not found"
 )
 
@@ -725,7 +729,7 @@ fade01_check = (
 suite.assert_true(
     fade01_check,
     "FADE-01",
-    "Interactive HorizontalPager with Motion Blur and zero full-screen Offscreen framebuffer overhead on 32-bit GPUs",
+    "Interactive HorizontalPager (artwork/navigation pager) with pagerMotionBlurTransition from the KuroMotion facade and zero full-screen Offscreen framebuffer overhead on 32-bit GPUs (v4.0.1)",
     "Missing HorizontalPager or unexpected Offscreen compositing in MainActivity/HomeScreen/VibeScreen"
 )
 
@@ -811,7 +815,7 @@ suite.assert_true(
 gesture01_check = (
     "detectVerticalDragGestures" in full_lyrics
     and "detectDragGestures" in mini_player
-    and "artworkDragX" in full_player
+    and "HorizontalPager" in full_player
     and "showHeartBurst" in full_player
     and "combinedClickable" in track_item
     and "detectHorizontalDragGestures" in queue_sheet
@@ -821,7 +825,7 @@ gesture01_check = (
 suite.assert_true(
     gesture01_check,
     "GESTURE-01",
-    "Comprehensive touchscreen gestures: FullScreenLyrics swipe-down, MiniPlayer swipe-up/down, Artwork horizontal swipe & double-tap heart burst, holdable HorizontalPager tabs, and sub-screen swipe-back",
+    "Comprehensive touchscreen gestures: FullScreenLyrics swipe-down, MiniPlayer swipe-up/down, interactive artwork HorizontalPager (swipe left/right = prev/next track) & double-tap heart burst, holdable HorizontalPager tabs, and sub-screen swipe-back (v4.0.1: hand-rolled artworkDragX replaced by HorizontalPager)",
     "Missing one or more touchscreen gesture handlers"
 )
 
@@ -860,12 +864,12 @@ v3812_check = (
     and "artworkBreathingScale" not in full_player
     and "miniArtScale" not in mini_player
     and "bgRecedeScale" not in main_activity
-    and ("20000L" in taste_mgr or "20_000L" in taste_mgr)
+    and ("3_000L" in taste_mgr or "3000L" in taste_mgr)
 )
 suite.assert_true(
     v3812_check,
     "KURO-V3812-01",
-    "v3.8.12 fixes: NetEase JSON/instrumental lyrics filter, zero forced zoom, 32-bit scroll optimization, holdable HorizontalPager with motion blur, and zero-blink + to checkmark morph",
+    "v3.8.12/v4.0.1 fixes: NetEase JSON/instrumental lyrics filter, zero forced zoom, 32-bit scroll optimization, holdable HorizontalPager with motion blur, zero-blink + to checkmark morph, and 3s history dedup window (v4.0.1: short tracks are recorded; old 20s window intentionally retired)",
     "Missing one or more v3.8.12 remediation components"
 )
 

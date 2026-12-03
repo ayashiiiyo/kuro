@@ -1,10 +1,15 @@
 package com.ayashii.kuro.ui.components
 
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibilityScope
+import androidx.compose.animation.ExperimentalSharedTransitionApi
+import androidx.compose.animation.SharedTransitionScope
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
@@ -33,6 +38,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -56,10 +62,12 @@ import com.ayashii.kuro.R
 import com.ayashii.kuro.data.model.Track
 import com.ayashii.kuro.ui.motion.KuroFlowEngine
 import com.ayashii.kuro.ui.motion.KuroFlowEngine.kuroElasticPress
+import com.ayashii.kuro.ui.motion.KuroMotion
 import com.ayashii.kuro.ui.theme.KuroAppTheme
 import com.ayashii.kuro.ui.theme.Typography
 import kotlin.math.abs
 
+@OptIn(ExperimentalSharedTransitionApi::class)
 @Composable
 fun MiniPlayer(
     track: Track,
@@ -74,10 +82,15 @@ fun MiniPlayer(
     onAudioOutputClick: (() -> Unit)? = null,
     onSwipeDown: (() -> Unit)? = null,
     onClick: () -> Unit,
+    sharedTransitionScope: SharedTransitionScope? = null,
+    animatedVisibilityScope: AnimatedVisibilityScope? = null,
     modifier: Modifier = Modifier
 ) {
     val colors = KuroAppTheme.colors
     val haptic = LocalHapticFeedback.current
+    /* Latest isPlaying for gesture lambdas: pointerInput is keyed only on track.id (#19),*/
+    /* so the gesture must read the current play state without restarting on play/pause.*/
+    val latestIsPlaying by rememberUpdatedState(isPlaying)
     var dragOffsetX by remember { mutableFloatStateOf(0f) }
     var dragOffsetY by remember { mutableFloatStateOf(0f) }
     var lockedAxis by remember { mutableIntStateOf(0) }
@@ -99,12 +112,29 @@ fun MiniPlayer(
     val dynamicCornerDp = (liftProgress * 18f).dp
     val solidContainerColor = if (colors.isDark) Color(0xFF141414) else Color(0xFFF6F6F6)
 
+    /* HERO MORPH: sharedBounds on the whole mini surface. Shared-element modifiers*/
+    /* must come BEFORE size/clip/background so the bounds morph, then the visual*/
+    /* shape is applied on top (spec: "ukuran/clip SETELAH sharedElement").*/
+    val morphedModifier = if (sharedTransitionScope != null && animatedVisibilityScope != null) {
+        with(sharedTransitionScope) {
+            modifier
+                .sharedBounds(
+                    sharedContentState = rememberSharedContentState(key = "player-surface"),
+                    animatedVisibilityScope = animatedVisibilityScope,
+                    enter = androidx.compose.animation.fadeIn(KuroMotion.defaultEffects()),
+                    exit = androidx.compose.animation.fadeOut(KuroMotion.fastEffects())
+                )
+        }
+    } else {
+        modifier
+    }
+
     Column(
-        modifier = modifier
+        modifier = morphedModifier
             .fillMaxWidth()
             .kuroElasticPress(interactionSource, pressedScale = 0.985f)
             .graphicsLayer {
-                // Fluid ColorOS 17-style upward lift & rubber-band expansion when swiping up
+                /* Fluid ColorOS 17-style upward lift & rubber-band expansion when swiping up*/
                 translationY = (animatedOffsetY * 0.62f).coerceIn(-96f, 34f)
                 val liftScale = 1f + (liftProgress * 0.025f)
                 scaleX = liftScale
@@ -114,7 +144,7 @@ fun MiniPlayer(
             .clip(RoundedCornerShape(topStart = dynamicCornerDp, topEnd = dynamicCornerDp))
             .background(solidContainerColor)
             .clickable(interactionSource = interactionSource, indication = null) { onClick() }
-            .pointerInput(track.id, isPlaying) {
+            .pointerInput(track.id) {
                 detectDragGestures(
                     onDragStart = {
                         dragOffsetX = 0f
@@ -136,7 +166,7 @@ fun MiniPlayer(
                                 lockedAxis = 0
                                 if (onSwipeDown != null) {
                                     onSwipeDown()
-                                } else if (isPlaying) {
+                                } else if (latestIsPlaying) {
                                     onPlayPauseClick()
                                 }
                             } else {
@@ -221,10 +251,20 @@ fun MiniPlayer(
                     },
                     label = "mini_artwork"
                 ) { animatedTrack ->
+                    val artworkModifier = if (sharedTransitionScope != null && animatedVisibilityScope != null) {
+                        with(sharedTransitionScope) {
+                            Modifier.sharedElement(
+                                sharedContentState = rememberSharedContentState(key = "art-${animatedTrack.id}"),
+                                animatedVisibilityScope = animatedVisibilityScope
+                            )
+                        }
+                    } else {
+                        Modifier
+                    }
                     AsyncImage(
                         model = animatedTrack.thumbnailUrlForDisplay(160),
                         contentDescription = animatedTrack.title,
-                        modifier = Modifier
+                        modifier = artworkModifier
                             .size(44.dp)
                             .clip(RoundedCornerShape(8.dp))
                             .background(colors.card),
@@ -250,7 +290,20 @@ fun MiniPlayer(
                     },
                     label = "mini_metadata"
                 ) { animatedTrack ->
-                    Column {
+                    Column(
+                        modifier = if (sharedTransitionScope != null && animatedVisibilityScope != null) {
+                            with(sharedTransitionScope) {
+                                Modifier.sharedElement(
+                                    sharedContentState = rememberSharedContentState(
+                                        key = "meta-${animatedTrack.id}"
+                                    ),
+                                    animatedVisibilityScope = animatedVisibilityScope
+                                )
+                            }
+                        } else {
+                            Modifier
+                        }
+                    ) {
                         Text(
                             text = animatedTrack.title,
                             style = Typography.titleSmall.copy(fontSize = 14.sp),
@@ -303,16 +356,36 @@ fun MiniPlayer(
                     )
                 }
             } else {
+                /* PLAY/PAUSE BREATHING: artwork & surface contract slightly when*/
+                /* paused (1.0 -> 0.92 handled on artwork below); the icon itself*/
+                /* morphs play <-> pause inside the same button.*/
                 IconButton(
                     onClick = onPlayPauseClick,
                     modifier = Modifier.size(40.dp)
                 ) {
-                    Icon(
-                        painter = if (isPlaying) painterResource(R.drawable.ic_kuro_pause) else painterResource(R.drawable.ic_kuro_play),
-                        contentDescription = if (isPlaying) "Pause" else "Play",
-                        tint = colors.textPrimary,
-                        modifier = Modifier.size(24.dp)
-                    )
+                    AnimatedContent(
+                        targetState = isPlaying,
+                        transitionSpec = {
+                            (scaleIn(
+                                initialScale = 0.6f,
+                                animationSpec = KuroMotion.fastSpring()
+                            ) + fadeIn(KuroMotion.fastEffects()))
+                                .togetherWith(
+                                    scaleOut(
+                                        targetScale = 0.6f,
+                                        animationSpec = tween(150)
+                                    ) + fadeOut(KuroMotion.fastEffects())
+                                )
+                        },
+                        label = "mini_playpause_morph"
+                    ) { playing ->
+                        Icon(
+                            painter = if (playing) painterResource(R.drawable.ic_kuro_pause) else painterResource(R.drawable.ic_kuro_play),
+                            contentDescription = if (playing) "Pause" else "Play",
+                            tint = colors.textPrimary,
+                            modifier = Modifier.size(24.dp)
+                        )
+                    }
                 }
             }
         }

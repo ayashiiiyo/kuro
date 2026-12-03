@@ -6,6 +6,7 @@ import android.util.LruCache
 import com.ayashii.kuro.data.settings.LyricsLanguage
 import com.ayashii.kuro.data.settings.SettingsManager
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -23,13 +24,19 @@ class LyricsRepository(private val context: Context) {
     private val memCache = LruCache<String, LyricsData>(100)
     private val negativeCache = LruCache<String, Long>(200)
     private val NEGATIVE_CACHE_TTL = 7 * 24 * 60 * 60 * 1000L
+    /* Guard against OOM from corrupt/oversized cache files on readText().*/
+    private val MAX_DISK_CACHE_FILE_BYTES = 10L * 1024L * 1024L
     private val appContext = context.applicationContext
+    /* Single supervised IO scope owned by this repository (job handle kept above).*/
+    private val cleanupScope = kotlinx.coroutines.CoroutineScope(Dispatchers.IO + SupervisorJob())
     private val diskCacheDir = File(appContext.cacheDir, "lyrics_cache_v8").apply {
         mkdirs()
     }
 
     init {
-        kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
+        /* Retain the scope/job handle so background cleanup is observable and*/
+        /* cancellable, instead of an anonymous fire-and-forget scope.*/
+        cleanupScope.launch {
             try {
                 for (v in 4..7) {
                     val oldCache = File(appContext.cacheDir, "lyrics_cache_v$v")
@@ -83,14 +90,19 @@ class LyricsRepository(private val context: Context) {
 
         if (autoTranslate && langDiskFile.exists()) {
             try {
-                val cached = parseLyricsJson(langDiskFile.readText())
-                if (cached != null && cached.lines.any { !it.translation.isNullOrBlank() }) {
-                    synchronized(memCache) {
-                        memCache.put(cacheKey, cached)
-                    }
-                    return@withContext cached
-                } else {
+                if (langDiskFile.length() > MAX_DISK_CACHE_FILE_BYTES) {
+                    /* Corrupted/oversized cache entry: drop it instead of OOMing on read.*/
                     langDiskFile.delete()
+                } else {
+                    val cached = parseLyricsJson(langDiskFile.readText())
+                    if (cached != null && cached.lines.any { !it.translation.isNullOrBlank() }) {
+                        synchronized(memCache) {
+                            memCache.put(cacheKey, cached)
+                        }
+                        return@withContext cached
+                    } else {
+                        langDiskFile.delete()
+                    }
                 }
             } catch (e: Exception) {
                 Log.d("LyricsRepository", "Disk cache read error: ${e.message}")
@@ -99,29 +111,33 @@ class LyricsRepository(private val context: Context) {
 
         if (baseDiskFile.exists()) {
             try {
-                val cached = parseLyricsJson(baseDiskFile.readText())
-                if (cached != null) {
-                    if (!autoTranslate) {
-                        synchronized(memCache) { memCache.put(trackId, cached) }
-                        return@withContext cached
-                    }
-                    val translatedLines = translateLines(cached.lines, targetLang)
-                    val localized = cached.copy(lines = translatedLines)
-                    val hasTranslation = translatedLines.any { !it.translation.isNullOrBlank() }
-                    synchronized(memCache) {
-                        memCache.put(trackId, cached)
-                        if (hasTranslation) {
-                            memCache.put(cacheKey, localized)
-                        }
-                    }
-                    if (hasTranslation) {
-                        try {
-                            langDiskFile.writeText(serializeLyricsJson(localized))
-                        } catch (_: Exception) {}
-                    }
-                    return@withContext localized
-                } else {
+                if (baseDiskFile.length() > MAX_DISK_CACHE_FILE_BYTES) {
                     baseDiskFile.delete()
+                } else {
+                    val cached = parseLyricsJson(baseDiskFile.readText())
+                    if (cached != null) {
+                        if (!autoTranslate) {
+                            synchronized(memCache) { memCache.put(trackId, cached) }
+                            return@withContext cached
+                        }
+                        val translatedLines = translateLines(cached.lines, targetLang)
+                        val localized = cached.copy(lines = translatedLines)
+                        val hasTranslation = translatedLines.any { !it.translation.isNullOrBlank() }
+                        synchronized(memCache) {
+                            memCache.put(trackId, cached)
+                            if (hasTranslation) {
+                                memCache.put(cacheKey, localized)
+                            }
+                        }
+                        if (hasTranslation) {
+                            try {
+                                langDiskFile.writeText(serializeLyricsJson(localized))
+                            } catch (_: Exception) {}
+                        }
+                        return@withContext localized
+                    } else {
+                        baseDiskFile.delete()
+                    }
                 }
             } catch (e: Exception) {
                 Log.d("LyricsRepository", "Base disk cache read error: ${e.message}")
@@ -174,7 +190,11 @@ class LyricsRepository(private val context: Context) {
                 }
             }
         } else {
-            val liriqoVerifiedEmpty = liriqoResult is LyricsFetchResult.Empty || liriqoResult is LyricsFetchResult.Success
+            /* Only a verified-empty Liriqo response may be negative-cached. A*/
+            /* Success whose lines were rejected by isValidLyricsLines() may still*/
+            /* contain real lyrics (over-aggressive filtering) — do not cache it*/
+            /* as empty for 7 days.*/
+            val liriqoVerifiedEmpty = liriqoResult is LyricsFetchResult.Empty
             val hadNetworkError = liriqoResult is LyricsFetchResult.Error
 
             if (!hadNetworkError && liriqoVerifiedEmpty) {
@@ -322,6 +342,10 @@ class LyricsRepository(private val context: Context) {
         val langDiskFile = File(diskCacheDir, "${lyrics.trackId}_${targetLang.deeplCode}.json")
         if (langDiskFile.exists()) {
             try {
+                if (langDiskFile.length() > MAX_DISK_CACHE_FILE_BYTES) {
+                    langDiskFile.delete()
+                    return@withContext lyrics
+                }
                 val cached = parseLyricsJson(langDiskFile.readText())
                 if (cached != null && cached.lines.any { !it.translation.isNullOrBlank() }) {
                     synchronized(memCache) {
