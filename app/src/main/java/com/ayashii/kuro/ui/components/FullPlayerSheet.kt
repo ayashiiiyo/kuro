@@ -1696,7 +1696,7 @@ private fun ArtworkPagerSection(
     val initialPage = queueTracks.indexOfFirst { it.id == track.id }
         .takeIf { it >= 0 }
         ?: viewModel.getCurrentQueueIndex().coerceIn(0, pageCount - 1)
-    val pagerState = rememberPagerState(initialPage = initialPage)
+    val pagerState = rememberPagerState(initialPage = initialPage) { pageCount }
 
     /* External sync: skip via notification/queue changes must snap (no animation).*/
     LaunchedEffect(track.id, queueTracks) {
@@ -1815,7 +1815,7 @@ private fun ArtworkPagerSection(
                             ) {
                                 with(sharedTransitionScope) {
                                     Modifier.sharedElement(
-                                        sharedContentState = rememberSharedContentState(
+                                        state = rememberSharedContentState(
                                             key = "art-${pageTrack.id}"
                                         ),
                                         animatedVisibilityScope = animatedVisibilityScope

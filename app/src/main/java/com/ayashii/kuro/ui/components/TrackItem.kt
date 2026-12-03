@@ -228,7 +228,7 @@ fun TrackItem(
                                     armedSide = null
                                     rawDragX = 0f
                                     isDragging = true
-                                    swipeAnim.stop()
+                                    scope.launch { swipeAnim.stop() }
                                 },
                                 onDragEnd = {
                                     val committed = armedSide
@@ -319,7 +319,7 @@ fun TrackItem(
                 )
                 .combinedClickable(
                     interactionSource = rowInteractionSource,
-                    indication = androidx.compose.material.ripple.rememberRipple(bounded = true),
+                    indication = androidx.compose.material3.ripple(bounded = true),
                     onClick = { onClick() },
                     onLongClick = {
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -415,7 +415,7 @@ fun TrackItem(
                     .clip(CircleShape)
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
-                        indication = androidx.compose.material.ripple.rememberRipple(bounded = false, radius = 20.dp),
+                        indication = androidx.compose.material3.ripple(bounded = false, radius = 20.dp),
                         onClick = {
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             onFavoriteClick()
@@ -452,7 +452,7 @@ fun TrackItem(
                         .clip(CircleShape)
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },
-                            indication = androidx.compose.material.ripple.rememberRipple(bounded = false, radius = 18.dp),
+                            indication = androidx.compose.material3.ripple(bounded = false, radius = 18.dp),
                             onClick = onMoreClick
                         ),
                     contentAlignment = Alignment.Center

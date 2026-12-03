@@ -254,7 +254,7 @@ fun MiniPlayer(
                     val artworkModifier = if (sharedTransitionScope != null && animatedVisibilityScope != null) {
                         with(sharedTransitionScope) {
                             Modifier.sharedElement(
-                                sharedContentState = rememberSharedContentState(key = "art-${animatedTrack.id}"),
+                                state = rememberSharedContentState(key = "art-${animatedTrack.id}"),
                                 animatedVisibilityScope = animatedVisibilityScope
                             )
                         }
@@ -294,7 +294,7 @@ fun MiniPlayer(
                         modifier = if (sharedTransitionScope != null && animatedVisibilityScope != null) {
                             with(sharedTransitionScope) {
                                 Modifier.sharedElement(
-                                    sharedContentState = rememberSharedContentState(
+                                    state = rememberSharedContentState(
                                         key = "meta-${animatedTrack.id}"
                                     ),
                                     animatedVisibilityScope = animatedVisibilityScope

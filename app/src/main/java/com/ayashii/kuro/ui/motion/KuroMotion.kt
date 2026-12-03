@@ -24,27 +24,27 @@ object KuroMotion {
     /* ---------- Spatial springs ----------*/
 
     /** Permukaan besar: sheet, hero artwork, morph player. Tanpa bounce terlihat. */
-    fun <T> spatialSpring(): androidx.compose.animation.core.AnimationSpec<T> =
+    fun <T> spatialSpring(): androidx.compose.animation.core.SpringSpec<T> =
         spring(dampingRatio = 0.9f, stiffness = 380f)
 
     /** Elemen kecil: ikon, chip, indikator, press-scale. Responsif, boleh bounce tipis. */
-    fun <T> fastSpring(): androidx.compose.animation.core.AnimationSpec<T> =
+    fun <T> fastSpring(): androidx.compose.animation.core.SpringSpec<T> =
         spring(dampingRatio = 0.75f, stiffness = 700f)
 
     /** Spring tanpa overshoot: snap ke nilai akhir (detent, reorder drop). */
-    fun <T> snapSpring(): androidx.compose.animation.core.AnimationSpec<T> =
+    fun <T> snapSpring(): androidx.compose.animation.core.SpringSpec<T> =
         spring(dampingRatio = 1f, stiffness = 600f)
 
     /* ---------- Effects (tanpa overshoot) ----------*/
 
     /** Warna/alpha cepat: ikon toggle, highlight aktif. */
-    fun <T> fastEffects(): androidx.compose.animation.core.AnimationSpec<T> = tween(150)
+    fun <T> fastEffects(): androidx.compose.animation.core.TweenSpec<T> = tween(150)
 
     /** Warna/alpha default: crossfade ganti lagu, theming artwork. */
-    fun <T> defaultEffects(): androidx.compose.animation.core.AnimationSpec<T> = tween(200)
+    fun <T> defaultEffects(): androidx.compose.animation.core.TweenSpec<T> = tween(200)
 
     /** Warna/alpha lambat: background ambien, gradient fullscreen. */
-    fun <T> slowEffects(): androidx.compose.animation.core.AnimationSpec<T> = tween(300)
+    fun <T> slowEffects(): androidx.compose.animation.core.TweenSpec<T> = tween(300)
 
     /* ---------- Easing ----------*/
 

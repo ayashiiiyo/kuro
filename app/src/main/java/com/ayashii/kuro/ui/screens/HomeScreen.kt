@@ -372,15 +372,10 @@ fun HomeScreen(
                 }
             }
 
-            LaunchedEffect(isRefreshingHome, isLoadingGenre) {
-                if (!isRefreshingHome && !isLoadingGenre && pullRefreshState.isRefreshing) {
-                    pullRefreshState.endRefresh()
-                }
-            }
-
             /* material3 1.3.0: PullToRefreshContainer dihapus -> PullToRefreshBox.*/
             /* isRefreshing dikendalikan state VM agar spinner bertahan sampai*/
-            /* data selesai; progress drag dibaca internal container di draw time.*/
+            /* data selesai; state internal (isRefreshing/endRefresh) tidak ada lagi*/
+            /* di 1.3.0 - PullToRefreshBox menangani spinner dari param isRefreshing.*/
             PullToRefreshBox(
                 isRefreshing = isRefreshingHome || isLoadingGenre,
                 onRefresh = {
@@ -391,8 +386,6 @@ fun HomeScreen(
                     }
                 },
                 state = pullRefreshState,
-                containerColor = colors.card,
-                contentColor = colors.textPrimary,
                 modifier = Modifier.fillMaxSize()
             ) {
                 AnimatedContent(

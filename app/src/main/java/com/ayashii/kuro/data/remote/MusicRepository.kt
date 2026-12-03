@@ -2825,7 +2825,8 @@ class MusicRepository {
             )
 
             for (paramsToUse in candidateParams) {
-                for ((targetIdx, (origin, clientName, verAndId)) in targets.withIndex()) {
+                for ((targetIdx, target) in targets.withIndex()) {
+                    val (origin, clientName, verAndId) = target
                     if (targetIdx > 0) delay(300L) /* brief backoff between retry attempts*/
                     val (clientVer, clientIdNum) = verAndId
                     val payload = org.json.JSONObject().apply {

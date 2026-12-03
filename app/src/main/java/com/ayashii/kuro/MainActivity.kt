@@ -94,6 +94,7 @@ import com.ayashii.kuro.ui.components.UpdateDialog
 import com.ayashii.kuro.ui.motion.KuroFlowEngine
 import com.ayashii.kuro.ui.motion.KuroFlowEngine.kuroElasticPress
 import com.ayashii.kuro.ui.motion.KuroFlowEngine.kuroFlowPagerTransition
+import com.ayashii.kuro.ui.motion.KuroMotion as FlowMotion
 import com.ayashii.kuro.ui.navigation.Screen
 import com.ayashii.kuro.ui.screens.HomeScreen
 import com.ayashii.kuro.ui.screens.LibraryScreen
@@ -526,20 +527,20 @@ fun MainAppScreen(viewModel: MusicViewModel, onPageChanged: (Int) -> Unit = {}) 
             AnimatedContent(
                 targetState = isExpanded,
                 transitionSpec = {
-                    (fadeIn(animationSpec = tween(220, easing = ThemeKuroMotion.emphasized)) +
+                    (fadeIn(animationSpec = tween(220, easing = FlowMotion.emphasized)) +
                         scaleIn(
                             initialScale = 0.94f,
-                            animationSpec = ThemeKuroMotion.spatialSpring(),
+                            animationSpec = FlowMotion.spatialSpring(),
                             transformOrigin = androidx.compose.ui.graphics.TransformOrigin(
                                 pivotFractionX = 0.5f,
                                 pivotFractionY = 1f
                             )
                         ))
                         .togetherWith(
-                            fadeOut(animationSpec = tween(160, easing = ThemeKuroMotion.emphasized)) +
+                            fadeOut(animationSpec = tween(160, easing = FlowMotion.emphasized)) +
                                 scaleOut(
                                     targetScale = 0.96f,
-                                    animationSpec = ThemeKuroMotion.spatialSpring(),
+                                    animationSpec = FlowMotion.spatialSpring(),
                                     transformOrigin = androidx.compose.ui.graphics.TransformOrigin(
                                         pivotFractionX = 0.5f,
                                         pivotFractionY = 1f
@@ -655,8 +656,8 @@ fun MiniPlayerContainer(
     track: Track,
     isPlaying: Boolean,
     isLoading: Boolean,
-    sharedTransitionScope: SharedTransitionScope,
-    animatedVisibilityScope: AnimatedVisibilityScope,
+    sharedTransitionScope: SharedTransitionScope? = null,
+    animatedVisibilityScope: AnimatedVisibilityScope? = null,
     modifier: Modifier = Modifier
 ) {
     /* Reactive position State: recomposes this container on every playback tick so the*/

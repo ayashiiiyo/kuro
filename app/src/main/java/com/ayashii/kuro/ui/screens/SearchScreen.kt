@@ -659,7 +659,7 @@ fun SearchScreen(
                                             }
                                             .combinedClickable(
                                                 interactionSource = rowInteractionSource,
-                                                indication = androidx.compose.material.ripple.rememberRipple(bounded = true),
+                                                indication = androidx.compose.material3.ripple(bounded = true),
                                                 onClick = {
                                                     focusManager.clearFocus()
                                                     keyboardController?.hide()
