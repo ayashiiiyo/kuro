@@ -22,8 +22,11 @@ class HistoryStore private constructor(context: Context) {
     private val _recentlyPlayed = MutableStateFlow<List<Track>>(emptyList())
     val recentlyPlayed: StateFlow<List<Track>> = _recentlyPlayed.asStateFlow()
 
-    private val _searchRecents = MutableStateFlow<List<Track>>(emptyList())
-    val searchRecents: StateFlow<List<Track>> = _searchRecents.asStateFlow()
+    /* Search recents are plain query strings. The flow name stays `searchRecents`
+       so existing view-model plumbing keeps working, but the payload is a query
+       rather than a played track (played tracks live in recentlyPlayed above). */
+    private val _searchRecents = MutableStateFlow<List<String>>(emptyList())
+    val searchRecents: StateFlow<List<String>> = _searchRecents.asStateFlow()
 
     private var lastRecordedId: String? = null
     private var lastRecordedAt: Long = 0L
@@ -49,23 +52,30 @@ class HistoryStore private constructor(context: Context) {
         }.take(MAX_ITEMS)
         _recentlyPlayed.value = nextRecent
         saveListAsync(KEY_RECENTS, nextRecent)
+    }
 
-        val nextSearch = (_searchRecents.value.filterNot { it.id == track.id }).toMutableList().apply {
-            add(0, track)
-        }.take(MAX_ITEMS)
-        _searchRecents.value = nextSearch
-        saveListAsync(KEY_SEARCH_RECENTS, nextSearch)
+    @Synchronized
+    fun recordSearchQuery(query: String) {
+        val cleaned = query.trim()
+        if (cleaned.isEmpty()) return
+        val next = (_searchRecents.value.filterNot { it.equals(cleaned, ignoreCase = true) })
+            .toMutableList()
+            .apply { add(0, cleaned) }
+            .take(MAX_ITEMS)
+        _searchRecents.value = next
+        saveQueriesAsync(next)
     }
 
     /**
      * Name kept for API compatibility (MusicViewModel.removeFromRecents calls this);
-     * it only touches the search-recents store, which is the store this class owns.
+     * the argument is the recorded query string now that search recents only hold
+     * queries.
      */
     @Synchronized
     fun removeFromRecents(trackId: String) {
-        val updated = _searchRecents.value.filterNot { it.id == trackId }
+        val updated = _searchRecents.value.filterNot { it == trackId }
         _searchRecents.value = updated
-        saveListAsync(KEY_SEARCH_RECENTS, updated)
+        saveQueriesAsync(updated)
     }
 
     @Synchronized
@@ -96,13 +106,52 @@ class HistoryStore private constructor(context: Context) {
         }
     }
 
+    private fun saveQueriesAsync(queries: List<String>) {
+        val snapshot = ArrayList(queries)
+        scope.launch {
+            runCatching {
+                val arr = JSONArray()
+                for (q in snapshot) {
+                    arr.put(q)
+                }
+                prefs.edit().putString(KEY_SEARCH_RECENTS, arr.toString()).apply()
+            }
+        }
+    }
+
     private fun load() {
         runCatching {
             val recents = parseTracks(prefs.getString(KEY_RECENTS, "[]") ?: "[]")
             _recentlyPlayed.value = recents
             val searchRaw = prefs.getString(KEY_SEARCH_RECENTS, null)
-            _searchRecents.value = if (searchRaw != null) parseTracks(searchRaw) else recents
+            if (searchRaw != null) {
+                val parsed = parseSearchQueries(searchRaw)
+                _searchRecents.value = parsed
+                /* Rewrite the migrated layout (query strings) once so legacy track
+                   JSON payloads never round-trip again. */
+                saveQueriesAsync(parsed)
+            }
         }
+    }
+
+    /* Accepts the current string-array layout and the retired track-object layout;
+       object entries are read as their title so old installs keep a usable query
+       instead of crashing or showing nothing. */
+    private fun parseSearchQueries(raw: String): List<String> {
+        val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return emptyList()
+        val out = ArrayList<String>(arr.length())
+        for (i in 0 until arr.length()) {
+            val value = when (val item = arr.opt(i)) {
+                is String -> item
+                is JSONObject -> item.optString("title", "")
+                else -> ""
+            }
+            val cleaned = value.trim()
+            if (cleaned.isNotEmpty() && out.none { it.equals(cleaned, ignoreCase = true) }) {
+                out.add(cleaned)
+            }
+        }
+        return out.take(MAX_ITEMS)
     }
 
     private fun parseTracks(raw: String): List<Track> {

@@ -65,13 +65,11 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
-import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.NorthWest
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Shuffle
-import androidx.compose.material.icons.outlined.AddCircleOutline
 import androidx.compose.material.icons.outlined.SearchOff
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -84,6 +82,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -123,6 +122,7 @@ import com.ayashii.kuro.ui.theme.KuroMotion
 import com.ayashii.kuro.ui.theme.KuroMotion.cascadeSection
 import com.ayashii.kuro.ui.theme.Typography
 import com.ayashii.kuro.viewmodel.MusicViewModel
+import kotlinx.coroutines.delay
 
 private const val DEFAULT_DISCOVER_HEADER = "Discover something new"
 
@@ -142,8 +142,10 @@ fun SearchScreen(
     var searchQuery by rememberSaveable { mutableStateOf("") }
     var isSearchActive by rememberSaveable { mutableStateOf(false) }
     var selectedFilterChip by rememberSaveable { mutableStateOf("All") }
-    var trackForPlaylist by remember { mutableStateOf<Track?>(null) }
-    var trackForOptions by remember { mutableStateOf<Track?>(null) }
+    /* Sheet payloads survive rotation as ids and are resolved from the lists the
+       screen already holds; an unresolvable id just keeps the sheet closed. */
+    var trackForPlaylistId by rememberSaveable { mutableStateOf<String?>(null) }
+    var trackForOptionsId by rememberSaveable { mutableStateOf<String?>(null) }
     var showProfileMenu by rememberSaveable { mutableStateOf(false) }
     var showQueueSheet by rememberSaveable { mutableStateOf(false) }
     var showLoginWebView by rememberSaveable { mutableStateOf(false) }
@@ -163,6 +165,59 @@ fun SearchScreen(
     val currentAccount by viewModel.authState.collectAsState()
     val favorites by viewModel.favorites.collectAsState()
     val favoriteIds = remember(favorites) { favorites.mapTo(HashSet()) { it.id } }
+    val trackLookupPool = remember(searchResults, trendingTracks, recentlyPlayed, favorites, currentTrack, activeBrowseDetails) {
+        (searchResults + trendingTracks + recentlyPlayed + favorites +
+            listOfNotNull(currentTrack) + (activeBrowseDetails?.tracks ?: emptyList()))
+            .distinctBy { it.id }
+    }
+    val trackForOptions: Track? = remember(trackForOptionsId, trackLookupPool) {
+        trackForOptionsId?.let { id -> trackLookupPool.firstOrNull { it.id == id } }
+    }
+    val trackForPlaylist: Track? = remember(trackForPlaylistId, trackLookupPool) {
+        trackForPlaylistId?.let { id -> trackLookupPool.firstOrNull { it.id == id } }
+    }
+    /* Query the screen has actually finished a round-trip for. A query only
+       counts as settled after it was observed searching, so the "No results"
+       panel cannot flash on the frame where the text changes but the view model
+       has not raised its spinner yet. */
+    var settledQuery by remember { mutableStateOf("") }
+    var pendingQuery by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(isSearching, searchQuery) {
+        if (isSearching) {
+            pendingQuery = searchQuery
+        } else if (pendingQuery == searchQuery) {
+            settledQuery = searchQuery
+        }
+    }
+    /* Auto-search honours the selected filter once the debounce settles. Only text
+       typed into the field re-fires it (suggestion/category taps already call
+       searchWithFilter themselves), so a filtered session performs one extra
+       query per keystroke burst instead of showing unfiltered songs under a
+       filtered chip. */
+    val autoSearchFilter = rememberUpdatedState(selectedFilterChip)
+    var lastTypedQuery by remember { mutableStateOf<String?>(null) }
+    var filteredFollowUpPending by remember { mutableStateOf(false) }
+    LaunchedEffect(searchQuery) {
+        val typed = lastTypedQuery ?: return@LaunchedEffect
+        if (typed != searchQuery) return@LaunchedEffect
+        val filter = autoSearchFilter.value
+        if (searchQuery.isBlank() || filter == "All") return@LaunchedEffect
+        filteredFollowUpPending = true
+        try {
+            delay(360)
+            if (lastTypedQuery == searchQuery) {
+                viewModel.searchWithFilter(searchQuery, filter)
+            }
+        } finally {
+            /* Also runs on cancellation when the query changes mid-debounce, so
+               the flag can never be stranded true. */
+            filteredFollowUpPending = false
+        }
+    }
+    /* True only once the visible query has had its round-trip finish, so the
+       empty panel cannot flash during the debounce/network window or between the
+       unfiltered batch and the filtered follow-up. */
+    val searchSettled = !isSearching && !filteredFollowUpPending && settledQuery == searchQuery
     /* Hoisted once per screen: result rows read this instead of re-reading two*/
     /* Settings.Global animation scales per row (see rememberReducedMotion).*/
     val reducedMotion = rememberReducedMotion()
@@ -182,6 +237,8 @@ fun SearchScreen(
                 isSearchActive = true
                 focusManager.clearFocus()
                 keyboardController?.hide()
+                lastTypedQuery = null
+                viewModel.recordSearchQuery(spoken)
                 viewModel.searchWithFilter(spoken, selectedFilterChip)
             }
         }
@@ -391,7 +448,7 @@ fun SearchScreen(
                                         value = searchQuery,
                                         onValueChange = {
                                             searchQuery = it
-                                            selectedFilterChip = "All"
+                                            lastTypedQuery = it
                                             viewModel.loadSuggestions(it)
                                         },
                                         singleLine = true,
@@ -407,6 +464,8 @@ fun SearchScreen(
                                             focusManager.clearFocus()
                                             keyboardController?.hide()
                                             if (searchQuery.isNotBlank()) {
+                                                lastTypedQuery = null
+                                                viewModel.recordSearchQuery(searchQuery)
                                                 viewModel.searchWithFilter(searchQuery, selectedFilterChip)
                                             }
                                         }),
@@ -560,8 +619,10 @@ fun SearchScreen(
                                             .fillMaxWidth()
                                             .clickable {
                                                 searchQuery = suggestion
+                                                lastTypedQuery = null
                                                 focusManager.clearFocus()
                                                 keyboardController?.hide()
+                                                viewModel.recordSearchQuery(suggestion)
                                                 viewModel.searchWithFilter(suggestion, selectedFilterChip)
                                             }
                                             .padding(horizontal = 18.dp, vertical = 11.dp),
@@ -627,6 +688,7 @@ fun SearchScreen(
                                             onPlayClick = {
                                                 focusManager.clearFocus()
                                                 keyboardController?.hide()
+                                                viewModel.recordSearchQuery(searchQuery)
                                                 viewModel.playTrackFromSearch(topResult)
                                             },
                                             onRadioOrSaveClick = {
@@ -637,7 +699,7 @@ fun SearchScreen(
                                                     viewModel.playTrack(topResult, searchResults.filter { !it.isCollection && !it.isArtistProfile })
                                                 }
                                             },
-                                            onMoreClick = { trackForOptions = topResult }
+                                            onMoreClick = { trackForOptionsId = topResult.id }
                                         )
                                     }
                                 }
@@ -670,7 +732,7 @@ fun SearchScreen(
                                                 },
                                                 onLongClick = {
                                                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                    trackForOptions = track
+                                                    trackForOptionsId = track.id
                                                 }
                                             )
                                             .padding(horizontal = 18.dp, vertical = 8.dp),
@@ -722,7 +784,7 @@ fun SearchScreen(
                                         Spacer(modifier = Modifier.width(4.dp))
 
                                         IconButton(
-                                            onClick = { trackForOptions = track },
+                                            onClick = { trackForOptionsId = track.id },
                                             modifier = Modifier.size(36.dp)
                                         ) {
                                             Icon(
@@ -734,7 +796,7 @@ fun SearchScreen(
                                         }
                                     }
                                 }
-                            } else if (!isSearching && suggestions.isEmpty()) {
+                            } else if (searchSettled && suggestions.isEmpty()) {
                                 item {
                                     Box(
                                         modifier = Modifier
@@ -793,107 +855,48 @@ fun SearchScreen(
                                     )
                                 }
 
-                                items(searchRecents, key = { "recent_${it.id}" }, contentType = { "recent_track" }) { track ->
-                                    val isSaved = track.id in favoriteIds
-
+                                items(searchRecents, key = { "recent_query_$it" }, contentType = { "recent_query" }) { recentQuery ->
                                     Row(
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .combinedClickable(
-                                                onClick = {
-                                                    focusManager.clearFocus()
-                                                    keyboardController?.hide()
-                                                    viewModel.playTrackFromSearch(track)
-                                                },
-                                                onLongClick = {
-                                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                    trackForOptions = track
-                                                }
-                                            )
-                                            .padding(horizontal = 18.dp, vertical = 8.dp),
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .clickable {
+                                                searchQuery = recentQuery
+                                                isSearchActive = true
+                                                lastTypedQuery = null
+                                                focusManager.clearFocus()
+                                                keyboardController?.hide()
+                                                viewModel.recordSearchQuery(recentQuery)
+                                                viewModel.searchWithFilter(recentQuery, selectedFilterChip)
+                                            }
+                                            .padding(horizontal = 18.dp, vertical = 12.dp),
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        AsyncImage(
-                                            model = track.thumbnailUrlForDisplay(160),
-                                            contentDescription = track.title,
-                                            modifier = Modifier
-                                                .size(50.dp)
-                                                .clip(RoundedCornerShape(6.dp))
-                                                .background(colors.card),
-                                            contentScale = ContentScale.Crop
+                                        Icon(
+                                            imageVector = Icons.Outlined.History,
+                                            contentDescription = null,
+                                            tint = colors.textMuted,
+                                            modifier = Modifier.size(20.dp)
                                         )
 
                                         Spacer(modifier = Modifier.width(14.dp))
 
-                                        Column(modifier = Modifier.weight(1f)) {
-                                            Text(
-                                                text = track.title,
-                                                style = Typography.titleMedium.copy(
-                                                    fontSize = 15.sp,
-                                                    lineHeight = 20.sp,
-                                                    fontWeight = FontWeight.Bold
-                                                ),
-                                                color = colors.textPrimary,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
-                                            Spacer(modifier = Modifier.height(3.dp))
-                                            Text(
-                                                text = stringResource(R.string.search_song_subtitle, track.artist),
-                                                style = Typography.bodyMedium.copy(
-                                                    fontSize = 13.sp,
-                                                    lineHeight = 18.sp
-                                                ),
-                                                color = colors.textMuted,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
-                                        }
-
-                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text(
+                                            text = recentQuery,
+                                            style = Typography.bodyLarge.copy(fontSize = 15.sp, fontWeight = FontWeight.Medium),
+                                            color = colors.textPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f)
+                                        )
 
                                         IconButton(
-                                            onClick = {
-                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                if (isSaved) {
-                                                    viewModel.toggleFavorite(track)
-                                                } else {
-                                                    trackForPlaylist = track
-                                                }
-                                            },
-                                            modifier = Modifier.size(36.dp)
-                                        ) {
-                                            val saveTint by animateColorAsState(
-                                                targetValue = if (isSaved) colors.accent else colors.textMuted,
-                                                animationSpec = tween(180),
-                                                label = "recent_save_tint"
-                                            )
-                                            AnimatedContent(
-                                                targetState = isSaved,
-                                                transitionSpec = {
-                                                    (scaleIn(initialScale = 0.6f, animationSpec = KuroMotion.appleSnappySpring()) + fadeIn(tween(140)))
-                                                        .togetherWith(scaleOut(targetScale = 0.6f, animationSpec = tween(110)) + fadeOut(tween(110)))
-                                                },
-                                                label = "recent_save_icon"
-                                            ) { saved ->
-                                                Icon(
-                                                    imageVector = if (saved) Icons.Default.CheckCircle else Icons.Outlined.AddCircleOutline,
-                                                    contentDescription = "Save track",
-                                                    tint = saveTint,
-                                                    modifier = Modifier.size(22.dp)
-                                                )
-                                            }
-                                        }
-
-                                        Spacer(modifier = Modifier.width(4.dp))
-
-                                        IconButton(
-                                            onClick = { viewModel.removeFromRecents(track.id) },
+                                            onClick = { viewModel.removeFromRecents(recentQuery) },
                                             modifier = Modifier.size(36.dp)
                                         ) {
                                             Icon(
                                                 imageVector = Icons.Default.Close,
-                                                contentDescription = "Remove from recents",
+                                                contentDescription = "Remove recent search",
                                                 tint = colors.textMuted,
                                                 modifier = Modifier.size(20.dp)
                                             )
@@ -986,9 +989,11 @@ fun SearchScreen(
                                                             } else {
                                                                 searchQuery = queryTarget
                                                                 isSearchActive = true
+                                                                lastTypedQuery = null
                                                                 focusManager.clearFocus()
                                                                 keyboardController?.hide()
-                                                                viewModel.search(queryTarget)
+                                                                viewModel.recordSearchQuery(queryTarget)
+                                                                viewModel.searchWithFilter(queryTarget, selectedFilterChip)
                                                             }
                                                         }
                                                         .padding(horizontal = 14.dp, vertical = 13.dp),
@@ -1025,17 +1030,19 @@ fun SearchScreen(
                                         modifier = Modifier.padding(bottom = 8.dp)
                                     )
                                 }
-                                items(searchRecents.take(4), key = { "landing_recent_${it.id}" }) { rTrack ->
+                                items(searchRecents.take(4), key = { "landing_recent_$it" }) { recentQuery ->
                                     Row(
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .clip(RoundedCornerShape(8.dp))
                                             .clickable {
-                                                searchQuery = rTrack.title
+                                                searchQuery = recentQuery
                                                 isSearchActive = true
+                                                lastTypedQuery = null
                                                 focusManager.clearFocus()
                                                 keyboardController?.hide()
-                                                viewModel.search(rTrack.title)
+                                                viewModel.recordSearchQuery(recentQuery)
+                                                viewModel.searchWithFilter(recentQuery, selectedFilterChip)
                                             }
                                             .padding(vertical = 8.dp, horizontal = 4.dp),
                                         verticalAlignment = Alignment.CenterVertically
@@ -1048,7 +1055,7 @@ fun SearchScreen(
                                         )
                                         Spacer(modifier = Modifier.width(14.dp))
                                         Text(
-                                            text = rTrack.title,
+                                            text = recentQuery,
                                             style = Typography.bodyMedium.copy(fontSize = 14.sp, fontWeight = FontWeight.Medium),
                                             color = colors.textPrimary,
                                             maxLines = 1,
@@ -1099,9 +1106,11 @@ fun SearchScreen(
                                                         .clickable {
                                                             searchQuery = category.searchQuery
                                                             isSearchActive = true
+                                                            lastTypedQuery = null
                                                             focusManager.clearFocus()
                                                             keyboardController?.hide()
-                                                            viewModel.search(category.searchQuery)
+                                                            viewModel.recordSearchQuery(category.searchQuery)
+                                                            viewModel.searchWithFilter(category.searchQuery, selectedFilterChip)
                                                         },
                                                     verticalAlignment = Alignment.CenterVertically
                                                 ) {
@@ -1159,7 +1168,7 @@ fun SearchScreen(
                                                     onPlayBadgeClick = { viewModel.playHomeItem(track, discoverTracks) },
                                                     onLongClick = {
                                                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                        trackForOptions = track
+                                                        trackForOptionsId = track.id
                                                     }
                                                 )
                                             }
@@ -1191,7 +1200,7 @@ fun SearchScreen(
                     currentTrackId = currentTrack?.id,
                     viewModel = viewModel,
                     onDismiss = { viewModel.closeBrowseItemDetails() },
-                    onTrackMoreClick = { trackForOptions = it }
+                    onTrackMoreClick = { trackForOptionsId = it.id }
                 )
             }
         }
@@ -1202,22 +1211,22 @@ fun SearchScreen(
         TrackOptionsBottomSheet(
             track = targetTrack.copy(isFavorite = targetTrack.id in favoriteIds),
             viewModel = viewModel,
-            onDismiss = { trackForOptions = null },
+            onDismiss = { trackForOptionsId = null },
             onOpenLyrics = {
-                trackForOptions = null
+                trackForOptionsId = null
                 viewModel.expandPlayer(true)
             },
             onOpenQueue = {
-                trackForOptions = null
+                trackForOptionsId = null
                 showQueueSheet = true
             },
             onOpenSettings = {
-                trackForOptions = null
+                trackForOptionsId = null
                 showSettingsDialog = true
             },
             onAddToPlaylist = {
-                trackForPlaylist = targetTrack
-                trackForOptions = null
+                trackForPlaylistId = targetTrack.id
+                trackForOptionsId = null
             }
         )
     }
@@ -1266,7 +1275,7 @@ fun SearchScreen(
         AddToPlaylistDialog(
             track = trackForPlaylist!!,
             viewModel = viewModel,
-            onDismiss = { trackForPlaylist = null }
+            onDismiss = { trackForPlaylistId = null }
         )
     }
 }

@@ -46,12 +46,23 @@ class MusicRepository {
         private const val YTM_PARAMS_ARTISTS = "EgWKAQIgAWoKEAkQBRAKEAMQBA=="
         private const val YTM_PARAMS_PLAYLISTS = "EgWKAQIoAWoKEAkQBRAKEAMQBA=="
 
+        /* Home feed continuation depth: a cold start may page deeper to fill */
+        /* the first screen, while a pull-to-refresh stops early so one swipe */
+        /* no longer fires up to eight /browse continuation calls. */
+        private const val MAX_CONT_PAGES_INITIAL = 8
+        private const val MAX_CONT_PAGES_REFRESH = 3
+
         private val THUMB_WH_CHECK_REGEX = Regex("=w\\d+-h\\d+")
         private val THUMB_WH_REGEX = Regex("=w\\d+-h\\d+[^&?]*")
         private val THUMB_S_CHECK_REGEX = Regex("=s\\d+")
         private val THUMB_S_REGEX = Regex("=s\\d+[^&?]*")
         private val THUMB_EQ_REGEX = Regex("=[^=]*$")
-        private val DURATION_TEXT_REGEX = Regex("^\\d{1,2}:\\d{2}(?::\\d{2})?$")
+        /* Accepts m:ss, mm:ss, mmm:ss and h:mm:ss with zero-padded seconds.*/
+        /* Minutes may run past 99 (long mixes, podcasts), so 100:23 must parse*/
+        /* to 6023 seconds instead of collapsing to 0 and desyncing progress and*/
+        /* lyric timing. Seconds stay two digits so a lone rating like "4.5"*/
+        /* (normalized to "4:5") is still rejected as junk.*/
+        private val DURATION_TEXT_REGEX = Regex("^\\d{1,3}:\\d{2}(?::\\d{2})?$")
 
         private val METADATA_TYPE_LABELS = setOf(
             "song", "video", "lagu", "video musik", "music video", "single",
@@ -757,9 +768,13 @@ class MusicRepository {
         if (forceRefresh && !com.ayashii.kuro.data.auth.AuthManager.getInstance().isLoggedIn()) {
             cachedVisitorData = null
         }
-        val ytmShelves = fetchYouTubeMusicShelves(filterParams = filterParams)
+        val ytmShelves = fetchYouTubeMusicShelves(filterParams = filterParams, forceRefresh = forceRefresh)
         if (ytmShelves.isNotEmpty()) {
-            if (filterParams.isNullOrBlank()) {
+            /* A pull-to-refresh fetch skips FEmusic_explore, so its result is*/
+            /* intentionally narrower than a full load. Only full (initial)*/
+            /* fetches repopulate the shared cache; a refresh therefore never*/
+            /* downgrades the shelves a later cold start would read.*/
+            if (filterParams.isNullOrBlank() && !forceRefresh) {
                 synchronized(homeCacheLock) { homeCache = Pair(ytmShelves, now) }
             }
             return@withContext ytmShelves
@@ -1271,7 +1286,7 @@ class MusicRepository {
         }
     }
 
-    private suspend fun fetchYouTubeMusicShelves(filterParams: String? = null): List<HomeSection> = withContext(Dispatchers.IO) {
+    private suspend fun fetchYouTubeMusicShelves(filterParams: String? = null, forceRefresh: Boolean = false): List<HomeSection> = withContext(Dispatchers.IO) {
         val result = mutableListOf<HomeSection>()
         try {
             val auth = com.ayashii.kuro.data.auth.AuthManager.getInstance()
@@ -1329,7 +1344,12 @@ class MusicRepository {
 
             coroutineScope {
                 val homeDeferred = async { fetchBrowse("FEmusic_home", params = filterParams) }
-                val exploreDeferred = if (filterParams.isNullOrBlank()) async { fetchBrowse("FEmusic_explore") } else null
+                /* FEmusic_explore only contributes the mood/genre rails and is not*/
+                /* rendered from the refresh path, so a pull-to-refresh skips it to*/
+                /* save a full browse round trip. Initial loads keep it.*/
+                val exploreDeferred = if (filterParams.isNullOrBlank() && !forceRefresh) {
+                    async { fetchBrowse("FEmusic_explore") }
+                } else null
                 val homeJson = homeDeferred.await()
                 val exploreJson = exploreDeferred?.await()
 
@@ -1351,7 +1371,13 @@ class MusicRepository {
                         ?.optJSONObject("nextContinuationData")
                         ?.optString("continuation")
                         ?.takeIf { it.isNotBlank() }
-                    val maxContPages = if (filterParams.isNullOrBlank()) 8 else 3
+                    val maxContPages = if (forceRefresh) {
+                        MAX_CONT_PAGES_REFRESH
+                    } else if (filterParams.isNullOrBlank()) {
+                        MAX_CONT_PAGES_INITIAL
+                    } else {
+                        3
+                    }
                     var contPages = 0
                     while (homeCont != null && contPages < maxContPages) {
                         val nextHomeJson = fetchBrowse("FEmusic_home", homeCont) ?: break

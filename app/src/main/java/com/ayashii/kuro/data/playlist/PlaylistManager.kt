@@ -30,6 +30,12 @@ class PlaylistManager private constructor(context: Context) {
     private val _playlists = MutableStateFlow<List<Playlist>>(emptyList())
     val playlists: StateFlow<List<Playlist>> = _playlists.asStateFlow()
 
+    /* False until the on-disk playlist index has been read once. UI holds its
+       empty state behind this flag so a cold start does not flash "No Playlists"
+       for the frame(s) before the async load lands. */
+    private val _isLoaded = MutableStateFlow(false)
+    val isLoaded: StateFlow<Boolean> = _isLoaded.asStateFlow()
+
     private val _watchLaterTracks = MutableStateFlow<List<Track>>(emptyList())
     val watchLaterTracks: StateFlow<List<Track>> = _watchLaterTracks.asStateFlow()
 
@@ -75,16 +81,37 @@ class PlaylistManager private constructor(context: Context) {
                 if (legacyWatchLater != null) {
                     _watchLaterTracks.value = legacyWatchLater.tracks
                     saveWatchLater(legacyWatchLater.tracks)
-                    val migratedList = list.filter { it.id != legacyWatchLater.id }
+                    val migratedList = mergeInMemoryPlaylists(list.filter { it.id != legacyWatchLater.id })
                     _playlists.value = migratedList
                     savePlaylists(migratedList)
                     return
                 }
             }
-            _playlists.value = list
+            _playlists.value = mergeInMemoryPlaylists(list)
         } catch (_: Exception) {
-            _playlists.value = emptyList()
+            _playlists.value = mergeInMemoryPlaylists(emptyList())
+        } finally {
+            _isLoaded.value = true
         }
+    }
+
+    /* Playlists created (or synced) while the initial disk read was in flight are
+       not part of the parsed snapshot yet; keep them ahead of the loaded rows
+       instead of replacing the live list with the stale disk copy. */
+    @Synchronized
+    private fun mergeInMemoryPlaylists(loaded: List<Playlist>): List<Playlist> {
+        val live = _playlists.value
+        if (live.isEmpty()) return loaded
+        val result = ArrayList<Playlist>(live.size + loaded.size)
+        result.addAll(live)
+        for (p in loaded) {
+            val duplicate = result.any { existing ->
+                existing.id == p.id ||
+                    (!p.remoteId.isNullOrBlank() && existing.remoteId == p.remoteId)
+            }
+            if (!duplicate) result.add(p)
+        }
+        return result
     }
 
     private fun savePlaylists(list: List<Playlist>) {

@@ -144,4 +144,8 @@
     <string name="settings_theme_short_system">系统</string>
     <string name="settings_theme_short_dark">深色</string>
     <string name="settings_theme_short_light">浅色</string>
+    <string name="action_more">更多选项</string>
+    <string name="player_download_failed_short">下载失败：%1$s</string>
+    <string name="player_download_failed_hint">点击重试</string>
+    <string name="vibe_loading_tracks">正在加载歌曲…</string>
 </resources>

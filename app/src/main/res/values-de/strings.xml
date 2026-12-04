@@ -65,4 +65,8 @@
     <string name="settings_theme_short_system">System</string>
     <string name="settings_theme_short_dark">Dunkel</string>
     <string name="settings_theme_short_light">Hell</string>
+    <string name="action_more">Weitere Optionen</string>
+    <string name="player_download_failed_short">Download fehlgeschlagen: %1$s</string>
+    <string name="player_download_failed_hint">Zum Wiederholen tippen</string>
+    <string name="vibe_loading_tracks">Titel werden geladen…</string>
 </resources>

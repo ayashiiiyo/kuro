@@ -274,4 +274,8 @@ Untukmu</string>
     <string name="settings_theme_short_system">Sistem</string>
     <string name="settings_theme_short_dark">Gelap</string>
     <string name="settings_theme_short_light">Terang</string>
+    <string name="action_more">Opsi lainnya</string>
+    <string name="player_download_failed_short">Unduhan gagal: %1$s</string>
+    <string name="player_download_failed_hint">Ketuk untuk coba lagi</string>
+    <string name="vibe_loading_tracks">Memuat lagu…</string>
 </resources>

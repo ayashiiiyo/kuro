@@ -144,4 +144,8 @@
     <string name="settings_theme_short_system">시스템</string>
     <string name="settings_theme_short_dark">다크</string>
     <string name="settings_theme_short_light">라이트</string>
+    <string name="action_more">추가 옵션</string>
+    <string name="player_download_failed_short">다운로드 실패: %1$s</string>
+    <string name="player_download_failed_hint">탭하여 다시 시도</string>
+    <string name="vibe_loading_tracks">곡 불러오는 중…</string>
 </resources>

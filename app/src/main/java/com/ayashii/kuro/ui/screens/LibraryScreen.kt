@@ -55,6 +55,7 @@ import androidx.compose.material.icons.outlined.QueueMusic
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
@@ -112,6 +113,7 @@ fun LibraryScreen(
 ) {
     val favorites by viewModel.favorites.collectAsState()
     val playlists by viewModel.playlists.collectAsState()
+    val playlistsLoaded by viewModel.playlistManager.isLoaded.collectAsState()
     val watchLaterTracks by viewModel.watchLaterTracks.collectAsState()
     val offlineTracks by viewModel.offlineTracks.collectAsState()
     val isLoadingTrack by viewModel.isLoadingTrack.collectAsState()
@@ -138,13 +140,30 @@ fun LibraryScreen(
     }
 
     var selectedPlaylistId by rememberSaveable { mutableStateOf<String?>(null) }
-    var trackForPlaylist by remember { mutableStateOf<Track?>(null) }
-    var trackForOptions by remember { mutableStateOf<Track?>(null) }
+    /* Sheet/dialog payloads survive rotation as ids; the objects themselves are
+       resolved from state that is already loaded, so a missing id simply keeps
+       the sheet closed instead of restoring a stale Track. */
+    var trackForPlaylistId by rememberSaveable { mutableStateOf<String?>(null) }
+    var trackForOptionsId by rememberSaveable { mutableStateOf<String?>(null) }
     var showQueueSheet by rememberSaveable { mutableStateOf(false) }
     var showSettingsDialog by rememberSaveable { mutableStateOf(false) }
     var showCreateDialog by rememberSaveable { mutableStateOf(false) }
-    var playlistToDelete by remember { mutableStateOf<Playlist?>(null) }
+    var playlistToDeleteId by rememberSaveable { mutableStateOf<String?>(null) }
     var newPlaylistName by rememberSaveable { mutableStateOf("") }
+
+    val trackLookupPool = remember(playlists, favorites, watchLaterTracks, offlineTracks) {
+        (favorites + watchLaterTracks + offlineTracks.map { it.track } + playlists.flatMap { it.tracks })
+            .distinctBy { it.id }
+    }
+    val trackForOptions: Track? = remember(trackForOptionsId, trackLookupPool) {
+        trackForOptionsId?.let { id -> trackLookupPool.firstOrNull { it.id == id } }
+    }
+    val trackForPlaylist: Track? = remember(trackForPlaylistId, trackLookupPool) {
+        trackForPlaylistId?.let { id -> trackLookupPool.firstOrNull { it.id == id } }
+    }
+    val playlistToDelete: Playlist? = remember(playlistToDeleteId, playlists) {
+        playlistToDeleteId?.let { id -> playlists.firstOrNull { it.id == id } }
+    }
 
     BackHandler(enabled = !isPlayerExpanded && selectedPlaylistId == null && selectedTab != 0) {
         selectedTab = 0
@@ -197,7 +216,7 @@ fun LibraryScreen(
                     isLoadingTrack = isLoadingTrack,
                     favoriteIds = favoriteIds,
                     onBack = { selectedPlaylistId = null },
-                    onMoreClick = { trackForOptions = it },
+                    onMoreClick = { trackForOptionsId = it.id },
                     reducedMotion = reducedMotion
                 )
             } else {
@@ -436,7 +455,7 @@ fun LibraryScreen(
                                                 LibraryPlaylistCard(
                                                     playlist = playlist,
                                                     onClick = { selectedPlaylistId = playlist.id },
-                                                    onDeleteClick = { playlistToDelete = playlist }
+                                                    onDeleteClick = { playlistToDeleteId = playlist.id }
                                                 )
                                             }
 
@@ -481,7 +500,7 @@ fun LibraryScreen(
                                                         isLoading = isLoadingTrack && currentTrack?.id == track.id,
                                                         onClick = { viewModel.playTrack(track, favorites) },
                                                         onFavoriteClick = { viewModel.toggleFavorite(track) },
-                                                        onMoreClick = { trackForOptions = track },
+                                                        onMoreClick = { trackForOptionsId = track.id },
                                                         onPlayNext = { playNextFromUi(track, viewModel) },
                                                         onAddQueue = { viewModel.addToQueue(track) },
                                                         reducedMotion = reducedMotion
@@ -494,7 +513,18 @@ fun LibraryScreen(
                                         }
                                     }
                                     2 -> {
-                                        if (sortedPlaylists.isEmpty()) {
+                                        if (sortedPlaylists.isEmpty() && !playlistsLoaded) {
+                                            Box(
+                                                modifier = Modifier.fillMaxSize(),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                CircularProgressIndicator(
+                                                    color = colors.accent,
+                                                    strokeWidth = 3.dp,
+                                                    modifier = Modifier.size(32.dp)
+                                                )
+                                            }
+                                        } else if (sortedPlaylists.isEmpty()) {
                                             Box(
                                                 modifier = Modifier.fillMaxSize(),
                                                 contentAlignment = Alignment.Center
@@ -520,7 +550,7 @@ fun LibraryScreen(
                                                     LibraryPlaylistCard(
                                                         playlist = playlist,
                                                         onClick = { selectedPlaylistId = playlist.id },
-                                                        onDeleteClick = { playlistToDelete = playlist }
+                                                        onDeleteClick = { playlistToDeleteId = playlist.id }
                                                     )
                                                 }
                                                 item {
@@ -551,7 +581,7 @@ fun LibraryScreen(
                                                         isLoading = isLoadingTrack && currentTrack?.id == track.id,
                                                         onClick = { viewModel.playWatchLater(startTrack = track) },
                                                         onFavoriteClick = { viewModel.toggleFavorite(track) },
-                                                        onMoreClick = { trackForOptions = track },
+                                                        onMoreClick = { trackForOptionsId = track.id },
                                                         onPlayNext = { playNextFromUi(track, viewModel) },
                                                         onAddQueue = { viewModel.addToQueue(track) },
                                                         reducedMotion = reducedMotion
@@ -586,7 +616,7 @@ fun LibraryScreen(
                                                         isLoading = isLoadingTrack && currentTrack?.id == item.track.id,
                                                         onClick = { viewModel.playTrack(item.track, offlineQueue) },
                                                         onFavoriteClick = { viewModel.toggleFavorite(item.track) },
-                                                        onMoreClick = { trackForOptions = item.track },
+                                                        onMoreClick = { trackForOptionsId = item.track.id },
                                                         onPlayNext = { playNextFromUi(item.track, viewModel) },
                                                         onAddQueue = { viewModel.addToQueue(item.track) },
                                                         reducedMotion = reducedMotion
@@ -690,7 +720,7 @@ fun LibraryScreen(
     if (playlistToDelete != null) {
         val targetPlaylist = playlistToDelete!!
         AlertDialog(
-            onDismissRequest = { playlistToDelete = null },
+            onDismissRequest = { playlistToDeleteId = null },
             title = {
                 Text(
                     text = stringResource(R.string.lib_delete_title),
@@ -709,7 +739,7 @@ fun LibraryScreen(
                 Button(
                     onClick = {
                         viewModel.deletePlaylist(targetPlaylist.id)
-                        playlistToDelete = null
+                        playlistToDeleteId = null
                     },
                     colors = ButtonDefaults.buttonColors(
                         containerColor = androidx.compose.ui.graphics.Color(0xFFFF3B30),
@@ -720,7 +750,7 @@ fun LibraryScreen(
                 }
             },
             dismissButton = {
-                TextButton(onClick = { playlistToDelete = null }) {
+                TextButton(onClick = { playlistToDeleteId = null }) {
                     Text(stringResource(R.string.lib_cancel), color = colors.textPrimary)
                 }
             },
@@ -733,27 +763,27 @@ fun LibraryScreen(
         TrackOptionsBottomSheet(
             track = targetTrack.copy(isFavorite = targetTrack.id in favoriteIds),
             viewModel = viewModel,
-            onDismiss = { trackForOptions = null },
+            onDismiss = { trackForOptionsId = null },
             onOpenLyrics = {
-                trackForOptions = null
+                trackForOptionsId = null
                 viewModel.expandPlayer(true)
             },
             onOpenQueue = {
-                trackForOptions = null
+                trackForOptionsId = null
                 showQueueSheet = true
             },
             onOpenSettings = {
-                trackForOptions = null
+                trackForOptionsId = null
                 showSettingsDialog = true
             },
             onAddToPlaylist = {
-                trackForPlaylist = targetTrack
-                trackForOptions = null
+                trackForPlaylistId = targetTrack.id
+                trackForOptionsId = null
             },
             onRemoveFromPlaylist = if (selectedPlaylist != null) {
                 {
                     viewModel.removeTrackFromPlaylist(selectedPlaylist.id, targetTrack.id)
-                    trackForOptions = null
+                    trackForOptionsId = null
                 }
             } else null
         )
@@ -776,7 +806,7 @@ fun LibraryScreen(
         AddToPlaylistDialog(
             track = trackForPlaylist!!,
             viewModel = viewModel,
-            onDismiss = { trackForPlaylist = null }
+            onDismiss = { trackForPlaylistId = null }
         )
     }
 }
@@ -1158,7 +1188,7 @@ private fun LibraryPlaylistCard(
             IconButton(onClick = { menuExpanded = true }) {
                 Icon(
                     imageVector = Icons.Default.MoreVert,
-                    contentDescription = stringResource(R.string.lib_delete),
+                    contentDescription = stringResource(R.string.action_more),
                     tint = colors.textMuted,
                     modifier = Modifier.size(20.dp)
                 )

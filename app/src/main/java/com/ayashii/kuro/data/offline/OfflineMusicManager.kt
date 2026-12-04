@@ -47,6 +47,14 @@ class OfflineMusicManager private constructor(private val context: Context) {
     private val _downloadProgress = MutableStateFlow<Map<String, Float>>(emptyMap())
     val downloadProgress: StateFlow<Map<String, Float>> = _downloadProgress.asStateFlow()
 
+    /* Last failure reason per track id. An entry appears as soon as a download*/
+    /* fails (missing stream URL, HTTP error code, unwritable target, transport*/
+    /* exception) and disappears when that track is downloaded again or when a*/
+    /* retry succeeds, so the UI can surface a concrete message instead of a*/
+    /* silently vanishing progress row.*/
+    private val _downloadErrors = MutableStateFlow<Map<String, String>>(emptyMap())
+    val downloadErrors: StateFlow<Map<String, String>> = _downloadErrors.asStateFlow()
+
     init {
         scope.launch {
             indexMutex.withLock {
@@ -173,9 +181,10 @@ class OfflineMusicManager private constructor(private val context: Context) {
             }
         }
         if (alreadyRunning) return
+        _downloadErrors.update { it - track.id }
 
         scope.launch {
-            var savedUriString: String? = null
+            var outputTarget: DownloadTarget? = null
             var completed = false
             try {
                 val repo = MusicRepository.getInstance()
@@ -185,7 +194,7 @@ class OfflineMusicManager private constructor(private val context: Context) {
                     subQualityOverride = subQuality
                 )
                 if (streamUrl.isNullOrBlank()) {
-                    clearProgress(track.id)
+                    failDownload(track.id, "Stream URL unavailable for this track")
                     return@launch
                 }
 
@@ -204,7 +213,7 @@ class OfflineMusicManager private constructor(private val context: Context) {
 
                 HttpClientProvider.client.newCall(req).execute().use { resp ->
                     if (!resp.isSuccessful) {
-                        clearProgress(track.id)
+                        failDownload(track.id, "Server returned HTTP ${resp.code}")
                         return@launch
                     }
                     val contentTypeHeader = resp.header("Content-Type")?.substringBefore(";")?.trim()?.lowercase()
@@ -221,17 +230,17 @@ class OfflineMusicManager private constructor(private val context: Context) {
                     val fileName = "$safeName.$ext"
 
                     val body = resp.body ?: run {
-                        clearProgress(track.id)
+                        failDownload(track.id, "Empty response body")
                         return@launch
                     }
                     val contentLength = body.contentLength()
                     val target = openOutputTarget(customTreeUri, fileName, resolvedMimeType, track.id, ext)
                     if (target == null) {
-                        clearProgress(track.id)
+                        failDownload(track.id, "Could not create the download file (storage or folder permission)")
                         return@launch
                     }
-                    savedUriString = target.first
-                    target.second.use { out ->
+                    outputTarget = target
+                    target.stream.use { out ->
                         body.byteStream().use { input ->
                             val buf = ByteArray(16 * 1024)
                             var read: Int
@@ -254,46 +263,56 @@ class OfflineMusicManager private constructor(private val context: Context) {
                         }
                     }
                     if (contentLength > 0L && totalBytes < contentLength) {
-                        throw java.io.IOException("Incomplete download: $totalBytes / $contentLength")
+                        throw java.io.IOException("Incomplete download ($totalBytes of $contentLength bytes)")
                     }
                 }
-                val finalUri = promoteTempFileIfNeeded(savedUriString)
-                savedUriString = finalUri
-                if (!finalUri.isNullOrBlank() && totalBytes > 0L) {
-                    val localThumbUri = downloadLocalThumbnail(track)
-                    val offlineTrackModel = if (!localThumbUri.isNullOrBlank()) {
-                        track.copy(thumbnailUrl = localThumbUri)
-                    } else {
-                        track
-                    }
-                    val offlineItem = OfflineTrack(
-                        track = offlineTrackModel,
-                        localUri = finalUri,
-                        qualityBadge = subQuality.badge,
-                        mimeType = resolvedMimeType,
-                        fileSizeBytes = totalBytes,
-                        downloadedAtMs = System.currentTimeMillis(),
-                        localThumbnailUri = localThumbUri
-                    )
-                    var previousUri: String? = null
-                    indexMutex.withLock {
-                        previousUri = _offlineTracks.value.firstOrNull { it.track.id == track.id }?.localUri
-                        val updated = _offlineTracks.value.filterNot { it.track.id == track.id }.toMutableList().apply {
-                            add(0, offlineItem)
-                        }
-                        _offlineTracks.value = updated
-                        saveIndex(updated)
-                    }
-                    if (!previousUri.isNullOrBlank() && previousUri != finalUri) {
-                        deleteTargetUri(previousUri)
-                    }
-                    completed = true
+                if (totalBytes <= 0L) {
+                    failDownload(track.id, "Server sent no audio data")
+                    return@launch
                 }
+                val publishedUri = outputTarget?.publish()
+                if (publishedUri.isNullOrBlank()) {
+                    failDownload(track.id, "Downloaded file could not be stored")
+                    return@launch
+                }
+                val finalUri = publishedUri
+                val localThumbUri = downloadLocalThumbnail(track)
+                val offlineTrackModel = if (!localThumbUri.isNullOrBlank()) {
+                    track.copy(thumbnailUrl = localThumbUri)
+                } else {
+                    track
+                }
+                val offlineItem = OfflineTrack(
+                    track = offlineTrackModel,
+                    localUri = finalUri,
+                    qualityBadge = subQuality.badge,
+                    mimeType = resolvedMimeType,
+                    fileSizeBytes = totalBytes,
+                    downloadedAtMs = System.currentTimeMillis(),
+                    localThumbnailUri = localThumbUri
+                )
+                var previousUri: String? = null
+                indexMutex.withLock {
+                    previousUri = _offlineTracks.value.firstOrNull { it.track.id == track.id }?.localUri
+                    val updated = _offlineTracks.value.filterNot { it.track.id == track.id }.toMutableList().apply {
+                        add(0, offlineItem)
+                    }
+                    _offlineTracks.value = updated
+                    saveIndex(updated)
+                }
+                if (!previousUri.isNullOrBlank() && previousUri != finalUri) {
+                    deleteTargetUri(previousUri)
+                }
+                completed = true
+                _downloadErrors.update { it - track.id }
             } catch (e: Exception) {
                 Log.e("OfflineMusicManager", "Download failed for ${track.title}: ${e.message}", e)
+                failDownload(track.id, e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName)
             } finally {
-                if (!completed && !savedUriString.isNullOrBlank()) {
-                    deleteTargetUri(savedUriString)
+                if (!completed) {
+                    /* Drop the staged .part blob so a failed attempt leaves no*/
+                    /* truncated file behind under either name.*/
+                    outputTarget?.discard()
                 }
                 clearProgress(track.id)
             }
@@ -315,16 +334,28 @@ class OfflineMusicManager private constructor(private val context: Context) {
                     saveIndex(updated)
                 }
             }
+            _downloadErrors.update { it - trackId }
         }
     }
 
+    /* Resolves where the audio bytes land for one download. The bytes are always*/
+    /* staged first (a sibling SAF document named "<file>.part" or a local*/
+    /* "<id>.<ext>.part" file) and only published under the final display name*/
+    /* after the whole body arrived. That keeps a failed attempt from leaving a*/
+    /* truncated file under the real name, and it keeps SAF providers from*/
+    /* auto-renaming an existing file into "name (1).ext" duplicates.*/
+    /* NOTE: this pass deliberately does not send Range requests. Resuming is*/
+    /* only safe when the partial bytes provably come from the same itag, and*/
+    /* the container extension is only known from the response headers, so a*/
+    /* stale partial from a different quality would corrupt the audio. Partial*/
+    /* files are therefore detected and dropped, never appended to.*/
     private fun openOutputTarget(
         customTreeUriStr: String?,
         displayFileName: String,
         mimeType: String,
         trackId: String,
         ext: String
-    ): Pair<String, OutputStream>? {
+    ): DownloadTarget? {
         if (!customTreeUriStr.isNullOrBlank()) {
             val created = runCatching {
                 val treeUri = Uri.parse(customTreeUriStr)
@@ -332,45 +363,142 @@ class OfflineMusicManager private constructor(private val context: Context) {
                     treeUri,
                     DocumentsContract.getTreeDocumentId(treeUri)
                 )
-                val docUri = DocumentsContract.createDocument(
+                val stagingName = "$displayFileName.part"
+                findChildDocument(treeUri, stagingName)?.let { stale ->
+                    runCatching { DocumentsContract.deleteDocument(context.contentResolver, stale) }
+                }
+                val stagingDocUri = DocumentsContract.createDocument(
                     context.contentResolver,
                     parentDocUri,
                     mimeType,
-                    displayFileName
+                    stagingName
                 ) ?: return@runCatching null
-                val stream = context.contentResolver.openOutputStream(docUri)
+                val stream = context.contentResolver.openOutputStream(stagingDocUri)
                 if (stream == null) {
-                    runCatching { DocumentsContract.deleteDocument(context.contentResolver, docUri) }
+                    runCatching { DocumentsContract.deleteDocument(context.contentResolver, stagingDocUri) }
                     return@runCatching null
                 }
-                Pair(docUri.toString(), stream)
+                DownloadTarget(
+                    stream = stream,
+                    publish = {
+                        val existing = findChildDocument(treeUri, displayFileName)
+                        val ownedByOtherTrack = existing != null &&
+                            _offlineTracks.value.any { it.track.id != trackId && it.localUri == existing.toString() }
+                        /* Never delete a document another offline entry points*/
+                        /* at, so in that case publish under the uniquely named*/
+                        /* staged file instead of colliding with it.*/
+                        val publishName = if (existing != null && ownedByOtherTrack) {
+                            stagingName
+                        } else {
+                            if (existing != null) {
+                                runCatching {
+                                    DocumentsContract.deleteDocument(context.contentResolver, existing)
+                                }
+                            }
+                            displayFileName
+                        }
+                        /* A provider may rename to "name (1).ext" when the old*/
+                        /* row is still pending deletion; deleting first keeps*/
+                        /* that duplicate from being created at all.*/
+                        val renamed = runCatching {
+                            DocumentsContract.renameDocument(
+                                context.contentResolver,
+                                stagingDocUri,
+                                publishName
+                            )
+                        }.getOrNull()
+                        (renamed ?: stagingDocUri).toString()
+                    },
+                    discard = {
+                        runCatching { stream.close() }
+                        runCatching {
+                            DocumentsContract.deleteDocument(context.contentResolver, stagingDocUri)
+                        }
+                    }
+                )
             }.getOrNull()
             if (created != null) return created
         }
 
         val safeId = sanitizeIdForFilename(trackId)
         val dir = File(context.filesDir, "offline_music").apply { mkdirs() }
-        val tempFile = File(dir, "$safeId.$ext.tmp")
-        return Pair(Uri.fromFile(tempFile).toString(), tempFile.outputStream())
+        val partFile = File(dir, "$safeId.$ext.part")
+        val finalFile = File(dir, "$safeId.$ext")
+        if (partFile.exists() && partFile.length() > 0L) {
+            Log.i("OfflineMusicManager", "Dropping stale partial file for $trackId before retry")
+        }
+        if (!partFile.delete() && partFile.exists()) return null
+        val stream = runCatching { partFile.outputStream() }.getOrNull() ?: return null
+        return DownloadTarget(
+            stream = stream,
+            publish = {
+                /* renameTo resolves to rename(2) on Android, which replaces the*/
+                /* destination atomically, so an existing valid file is only*/
+                /* swapped out once the new bytes are already complete on disk.*/
+                val moved = partFile.renameTo(finalFile)
+                if (!moved) {
+                    val copied = runCatching {
+                        partFile.copyTo(finalFile, overwrite = true)
+                    }.isSuccess
+                    partFile.delete()
+                    if (copied) Uri.fromFile(finalFile).toString() else ""
+                } else {
+                    Uri.fromFile(finalFile).toString()
+                }
+            },
+            discard = {
+                runCatching { stream.close() }
+                partFile.delete()
+            }
+        )
     }
+
+    /* Looks up a direct child of the picked tree root by display name. SAF*/
+    /* providers are allowed to answer with several rows or none, and a provider*/
+    /* that does not implement child listing throws, so every failure degrades to*/
+    /* "no such document" rather than aborting the download.*/
+    private fun findChildDocument(treeUri: Uri, displayName: String): Uri? {
+        return runCatching {
+            val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(
+                treeUri,
+                DocumentsContract.getTreeDocumentId(treeUri)
+            )
+            context.contentResolver.query(
+                childrenUri,
+                arrayOf(
+                    DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                    DocumentsContract.Document.COLUMN_DISPLAY_NAME
+                ),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                var found: Uri? = null
+                while (cursor.moveToNext()) {
+                    if (cursor.getString(1) != displayName) continue
+                    val docId = cursor.getString(0) ?: continue
+                    found = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+                    break
+                }
+                found
+            }
+        }.getOrNull()
+    }
+
+    private class DownloadTarget(
+        val stream: OutputStream,
+        val publish: () -> String,
+        val discard: () -> Unit
+    )
 
     private fun sanitizeIdForFilename(rawId: String): String {
         val cleaned = rawId.replace(Regex("[^A-Za-z0-9_-]"), "_").take(80)
         return cleaned.ifBlank { "track_${System.currentTimeMillis()}" }
     }
 
-    private fun promoteTempFileIfNeeded(uriString: String?): String? {
-        if (uriString.isNullOrBlank() || !uriString.startsWith("file://")) return uriString
-        val path = Uri.parse(uriString).path ?: return uriString
-        if (!path.endsWith(".tmp")) return uriString
-        val tempFile = File(path)
-        val finalFile = File(path.removeSuffix(".tmp"))
-        if (finalFile.exists()) finalFile.delete()
-        return if (tempFile.renameTo(finalFile)) {
-            Uri.fromFile(finalFile).toString()
-        } else {
-            uriString
-        }
+    private fun failDownload(trackId: String, message: String) {
+        _downloadErrors.update { it + (trackId to message) }
+        clearProgress(trackId)
     }
 
     private fun updateProgress(trackId: String, value: Float) {

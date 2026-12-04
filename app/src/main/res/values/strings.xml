@@ -274,4 +274,8 @@ You</string>
     <string name="settings_theme_short_system">System</string>
     <string name="settings_theme_short_dark">Dark</string>
     <string name="settings_theme_short_light">Light</string>
+    <string name="action_more">More options</string>
+    <string name="player_download_failed_short">Download failed: %1$s</string>
+    <string name="player_download_failed_hint">Tap to retry</string>
+    <string name="vibe_loading_tracks">Loading songs…</string>
 </resources>

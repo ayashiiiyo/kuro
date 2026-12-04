@@ -26,6 +26,7 @@ import androidx.compose.material.icons.outlined.QueueMusic
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ModalBottomSheet
@@ -63,6 +64,7 @@ fun AddToPlaylistDialog(
     onDismiss: () -> Unit
 ) {
     val playlists by viewModel.playlists.collectAsState()
+    val playlistsLoaded by viewModel.playlistManager.isLoaded.collectAsState()
     val colors = KuroAppTheme.colors
     var showCreateDialog by remember { mutableStateOf(false) }
     var newPlaylistName by remember { mutableStateOf("") }
@@ -162,7 +164,20 @@ fun AddToPlaylistDialog(
                 modifier = Modifier.padding(bottom = 8.dp)
             )
 
-            if (playlists.isEmpty()) {
+            if (playlists.isEmpty() && !playlistsLoaded) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 24.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    CircularProgressIndicator(
+                        color = colors.accent,
+                        strokeWidth = 3.dp,
+                        modifier = Modifier.size(26.dp)
+                    )
+                }
+            } else if (playlists.isEmpty()) {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()

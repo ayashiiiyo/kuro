@@ -23,6 +23,7 @@ import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.outlined.AddCircleOutline
 import androidx.compose.material.icons.outlined.Bedtime
 import androidx.compose.material.icons.outlined.Download
+import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.filled.DownloadDone
 import androidx.compose.material.icons.outlined.BookmarkBorder
 import androidx.compose.material.icons.outlined.FavoriteBorder
@@ -91,7 +92,9 @@ fun TrackOptionsBottomSheet(
     var showDownloadQualityDialog by remember { mutableStateOf(false) }
     val offlineTracks by viewModel.offlineTracks.collectAsState()
     val downloadProgress by viewModel.downloadProgress.collectAsState()
+    val downloadErrors by viewModel.downloadErrors.collectAsState()
     val activeProgress = downloadProgress[track.id]
+    val downloadError = downloadErrors[track.id]
     val isOffline = remember(offlineTracks, track.id) { offlineTracks.any { it.track.id == track.id } }
 
     ModalBottomSheet(
@@ -223,14 +226,29 @@ fun TrackOptionsBottomSheet(
                 }
             )
 
+            /* A failed download shows its concrete reason instead of reverting to
+               a neutral "Download Offline" label; tapping it opens the quality
+               picker again so a retry is one gesture away. */
             TrackOptionItem(
-                icon = if (isOffline) Icons.Default.DownloadDone else Icons.Outlined.Download,
+                icon = when {
+                    downloadError != null -> Icons.Outlined.ErrorOutline
+                    isOffline -> Icons.Default.DownloadDone
+                    else -> Icons.Outlined.Download
+                },
                 title = when {
+                    downloadError != null -> stringResource(
+                        R.string.player_download_failed_short,
+                        downloadError
+                    )
                     activeProgress != null -> stringResource(R.string.player_downloading_percent, (activeProgress * 100).toInt())
                     isOffline -> stringResource(R.string.player_remove_offline)
                     else -> stringResource(R.string.player_download_offline)
                 },
-                iconTint = if (isOffline) colors.accent else colors.textPrimary,
+                iconTint = when {
+                    downloadError != null -> Color(0xFFFF3B30)
+                    isOffline -> colors.accent
+                    else -> colors.textPrimary
+                },
                 onClick = {
                     if (isOffline) {
                         viewModel.deleteOfflineTrack(track.id)
@@ -240,6 +258,14 @@ fun TrackOptionsBottomSheet(
                     }
                 }
             )
+            if (downloadError != null) {
+                Text(
+                    text = stringResource(R.string.player_download_failed_hint),
+                    style = Typography.bodySmall.copy(fontSize = 12.sp),
+                    color = colors.textMuted,
+                    modifier = Modifier.padding(start = 4.dp, bottom = 8.dp)
+                )
+            }
 
             TrackOptionItem(
                 icon = Icons.Outlined.AddCircleOutline,

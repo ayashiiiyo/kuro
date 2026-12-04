@@ -296,11 +296,20 @@ fun MainAppScreen(viewModel: MusicViewModel, onPageChanged: (Int) -> Unit = {}) 
     val colors = KuroAppTheme.colors
 
     Box(modifier = Modifier.fillMaxSize().background(colors.background)) {
+        val activeBrowseDetails by viewModel.activeBrowseDetails.collectAsState()
         /**
-         * Declared before the player layer below so LIFO back dispatch always
-         * lets later-composed handlers (FullPlayerSheet / FullScreenLyricsSheet)
-         * win first; this one only collapses the expanded player when it is
-         * still the last enabled handler standing (bare backdrop states).
+         * Declared FIRST inside the root Box so LIFO back dispatch gives every
+         * later-composed handler priority: screen-level state (search mode,
+         * playlist detail, mood reset), the expanded player and the fullscreen
+         * lyrics layer all win before this pager fallback moves to Home.
+         */
+        BackHandler(enabled = !isExpanded && activeBrowseDetails == null && pagerState.currentPage != 0) {
+            navigateToPage(0)
+        }
+        /**
+         * Declared after the pager fallback so the expanded-player collapse still
+         * beats it, but before the Scaffold content so sheet/screen handlers
+         * composed later keep priority.
          */
         BackHandler(enabled = isExpanded) {
             viewModel.expandPlayer(false)
@@ -498,11 +507,6 @@ fun MainAppScreen(viewModel: MusicViewModel, onPageChanged: (Int) -> Unit = {}) 
                  * padded above the bottom bar so navigation stays reachable.
                  */
             }
-        }
-
-        val activeBrowseDetails by viewModel.activeBrowseDetails.collectAsState()
-        BackHandler(enabled = !isExpanded && activeBrowseDetails == null && pagerState.currentPage != 0) {
-            navigateToPage(0)
         }
 
         /**

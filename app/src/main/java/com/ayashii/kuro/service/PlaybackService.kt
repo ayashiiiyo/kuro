@@ -305,10 +305,15 @@ class PlaybackService : MediaSessionService() {
     /* Atomic guard for session restore: compareAndSet prevents the two entry paths*/
     /* (forwardingPlayer.play() and CUSTOM_ACTION_PLAY_CURRENT) from both resolving+playing.*/
     private val restoringSessionGuard = AtomicBoolean(false)
+    private var pendingPlayCurrentRequest = false
     private var streamSimpleCache: SimpleCache? = null
     private var pauseTimeoutJob: Job? = null
+    private var queuePersistJob: Job? = null
     private var servicePlayJob: Job? = null
     private var lastFallbackTriedTrackId: String? = null
+    private var lastRequestedPlayTrackId: String? = null
+    private val radioAppendLock = Any()
+    private var queuePopulatedThisProcess = false
     private val favSyncReceiver = object : android.content.BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == WIDGET_FAVORITES_CHANGED) {
@@ -329,7 +334,21 @@ class PlaybackService : MediaSessionService() {
         const val CUSTOM_ACTION_PLAY_CURRENT = "com.ayashii.kuro.CUSTOM_ACTION_PLAY_CURRENT"
         const val CUSTOM_ACTION_FAVORITE = "com.ayashii.kuro.CUSTOM_ACTION_FAVORITE"
         const val CUSTOM_ACTION_REPEAT = "com.ayashii.kuro.CUSTOM_ACTION_REPEAT"
+        const val ACTION_PLAYBACK_STALLED = "com.ayashii.kuro.ACTION_PLAYBACK_STALLED"
+        private const val QUEUE_PREFS = "kuro_playback_queue"
+        private const val KEY_QUEUE = "queue"
+        private const val KEY_QUEUE_INDEX = "queue_index"
+        private const val KEY_QUEUE_REPEAT = "queue_repeat"
+        private const val KEY_QUEUE_SHUFFLE = "queue_shuffle"
+        private const val QUEUE_PERSIST_DEBOUNCE_MS = 800L
     }
+
+    private class PersistedQueue(
+        val tracks: List<Track>,
+        val index: Int,
+        val repeatMode: Int,
+        val shuffle: Boolean
+    )
 
     @OptIn(UnstableApi::class)
     override fun onCreate() {
@@ -415,7 +434,10 @@ class PlaybackService : MediaSessionService() {
             override fun onPlayerError(error: PlaybackException) {
                 Log.e(TAG, "ExoPlayer Error: ${error.message}", error)
                 val current = PlayerQueueManager.currentTrack.value
-                if (current != null) {
+                /* Only drop the cached stream URL when the URL itself is unusable*/
+                /* (HTTP 403/404/410, expired source). Transient network I/O errors*/
+                /* keep the cached URL so a retry can reuse it.*/
+                if (current != null && isStreamUrlInvalidError(error)) {
                     try {
                         repository.evictStreamUrl(current.url)
                     } catch (_: Throwable) {}
@@ -454,13 +476,16 @@ class PlaybackService : MediaSessionService() {
                         }
                     }
 
-                    delay(450L)
+                    val retryBackoff = errorRetryBackoffMs(PlayerQueueManager.consecutiveErrors.value)
+                    delay(retryBackoff)
                     if (PlayerQueueManager.currentTrack.value?.id == failedTrackId &&
                         exoPlayer.playbackState == Player.STATE_IDLE && !exoPlayer.isPlaying
                     ) {
                         val failureCount = PlayerQueueManager.recordPlaybackFailure()
                         if (failureCount < 5) {
                             advanceToNextTrack(userInitiated = false, isErrorRecovery = true)
+                        } else {
+                            notifyPlaybackStalled()
                         }
                     }
                 }
@@ -623,15 +648,7 @@ class PlaybackService : MediaSessionService() {
                 ): ListenableFuture<SessionResult> {
                     when (customCommand.customAction) {
                         CUSTOM_ACTION_PLAY_CURRENT -> {
-                            /* Same atomic guard as restoreLastSessionAndPlay to avoid*/
-                            /* double resolve+play while a session restore is in flight.*/
-                            if (restoringSessionGuard.compareAndSet(false, true)) {
-                                try {
-                                    PlayerQueueManager.currentTrack.value?.let { playTrack(it) }
-                                } finally {
-                                    restoringSessionGuard.set(false)
-                                }
-                            }
+                            requestPlayCurrent()
                         }
                         CUSTOM_ACTION_FAVORITE -> {
                             toggleCurrentTrackFavoriteFromNotification()
@@ -671,6 +688,28 @@ class PlaybackService : MediaSessionService() {
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "currentTrack collector failed: ${e.message}")
+            }
+        }
+        serviceScope.launch {
+            try {
+                PlayerQueueManager.queueState.collect {
+                    scheduleQueuePersist()
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "queueState collector failed: ${e.message}")
+            }
+        }
+        /* Removing the currently playing queue item must immediately switch*/
+        /* audio to the new current track (or stop when the queue emptied).*/
+        PlayerQueueManager.setCurrentTrackRemovedListener { newCurrent ->
+            if (newCurrent != null) {
+                requestPlayCurrent()
+            } else {
+                try {
+                    player?.stop()
+                    player?.clearMediaItems()
+                } catch (_: Throwable) {}
+                syncNotificationAndWidgets()
             }
         }
         try {
@@ -814,13 +853,21 @@ class PlaybackService : MediaSessionService() {
             targetPlayer.playbackState == Player.STATE_IDLE
         if (isPausedOrEnded) {
             if (pauseTimeoutJob == null) {
-                pauseTimeoutJob = serviceScope.launch {
+                val job = serviceScope.launch {
                     delay(PAUSE_TIMEOUT_MS)
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                         stopForeground(STOP_FOREGROUND_DETACH)
                     } else {
                         @Suppress("DEPRECATION")
                         stopForeground(false)
+                    }
+                }
+                pauseTimeoutJob = job
+                /* Release the slot when this job finishes so a later pause can*/
+                /* detach again; identity check keeps a newer job from being cleared.*/
+                job.invokeOnCompletion {
+                    if (pauseTimeoutJob === job) {
+                        pauseTimeoutJob = null
                     }
                 }
             }
@@ -868,7 +915,18 @@ class PlaybackService : MediaSessionService() {
         }
         val current = PlayerQueueManager.currentTrack.value ?: loadPersistedTrack(this)?.also {
             PlayerQueueManager.playTrack(it, listOf(it))
-        } ?: return
+        }
+        if (current == null) {
+            notifyPlaybackStalled()
+            return
+        }
+        /* Error recovery must stay offline: never fan out into radio/trending*/
+        /* fetches while the player is already failing, otherwise a single broken*/
+        /* stream cascades into 8+ back-to-back network requests.*/
+        if (isErrorRecovery) {
+            notifyPlaybackStalled()
+            return
+        }
         servicePlayJob?.cancel()
         servicePlayJob = serviceScope.launch {
             val pm = getSystemService(android.content.Context.POWER_SERVICE) as? android.os.PowerManager
@@ -877,6 +935,8 @@ class PlaybackService : MediaSessionService() {
                 runCatching { acquire(25_000L) }
             }
             try {
+                val backoffMs = errorRetryBackoffMs(PlayerQueueManager.consecutiveErrors.value)
+                if (backoffMs > 0L) delay(backoffMs)
                 val radioTracks = withContext(Dispatchers.IO) {
                     repository.getRadioTracks(current.id)
                 }.filter { it.id != current.id }
@@ -896,36 +956,116 @@ class PlaybackService : MediaSessionService() {
                     val fallbackNext = PlayerQueueManager.getNextTrack(userInitiated = userInitiated, isErrorRecovery = isErrorRecovery)
                     if (fallbackNext != null) {
                         playTrack(fallbackNext)
+                        return@launch
                     }
                 }
+                /* Radio AND trending produced nothing playable: signal the UI so*/
+                /* the skip spinner is released instead of hanging forever.*/
+                notifyPlaybackStalled()
             } catch (e: Exception) {
                 Log.e(TAG, "Error advancing to next radio track: ${e.message}")
+                notifyPlaybackStalled()
             } finally {
                 runCatching { if (resolveLock?.isHeld == true) resolveLock.release() }
             }
         }
     }
 
+    private fun notifyPlaybackStalled() {
+        Log.w(TAG, "Playback stalled: no next track could be resolved")
+        try {
+            sendBroadcast(Intent(ACTION_PLAYBACK_STALLED).setPackage(packageName))
+        } catch (_: Throwable) {}
+    }
+
+    /* Single entry point for "resolve + play the current queue track". When the*/
+    /* restore guard is already held the request is deferred instead of dropped,*/
+    /* so removing the currently playing queue item cannot leave stale audio.*/
+    private fun requestPlayCurrent() {
+        if (!restoringSessionGuard.compareAndSet(false, true)) {
+            pendingPlayCurrentRequest = true
+            return
+        }
+        try {
+            startPlayCurrent()
+        } finally {
+            releaseRestoreGuard()
+        }
+    }
+
+    private fun startPlayCurrent() {
+        val current = PlayerQueueManager.currentTrack.value ?: return
+        /* Dedupe overlapping requests (service listener + UI custom command)*/
+        /* that target the track already being resolved.*/
+        if (servicePlayJob?.isActive == true && lastRequestedPlayTrackId == current.id) return
+        playTrack(current)
+    }
+
+    private fun releaseRestoreGuard() {
+        restoringSessionGuard.set(false)
+        if (!pendingPlayCurrentRequest) return
+        /* Only clear the pending flag once this caller actually wins the guard;*/
+        /* otherwise leave it for the thread that holds it to serve later.*/
+        if (!restoringSessionGuard.compareAndSet(false, true)) return
+        pendingPlayCurrentRequest = false
+        try {
+            startPlayCurrent()
+        } finally {
+            restoringSessionGuard.set(false)
+        }
+    }
+
+    private fun isStreamUrlInvalidError(error: PlaybackException): Boolean {
+        var cause: Throwable? = error
+        while (cause != null) {
+            if (cause is androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException) {
+                val code = cause.responseCode
+                return code == 403 || code == 404 || code == 410
+            }
+            if (cause is java.io.FileNotFoundException) return true
+            cause = cause.cause
+        }
+        val message = error.message.orEmpty()
+        return message.contains("403") || message.contains("404") || message.contains("410") ||
+            message.contains("Response code", ignoreCase = true)
+    }
+
+    private fun errorRetryBackoffMs(failureCount: Int): Long {
+        return when {
+            failureCount <= 0 -> 0L
+            failureCount == 1 -> 800L
+            failureCount == 2 -> 1_600L
+            failureCount == 3 -> 3_200L
+            else -> 6_400L
+        }
+    }
+
     private fun appendUniqueRadioTracks(candidates: List<Track>) {
         if (candidates.isEmpty()) return
-        val currentQ = PlayerQueueManager.queueState.value
-        val existingIds = currentQ.mapTo(HashSet()) { it.id }
-        val existingTitles = currentQ.mapNotNullTo(HashSet()) {
-            com.ayashii.kuro.data.native.KuroNativeCore.normalizeSongTitleKey(it.title).takeIf(String::isNotEmpty)
-        }
-        val uniqueRadio = candidates.filter { cand ->
-            if (cand.id in existingIds) false
-            else {
-                val tk = com.ayashii.kuro.data.native.KuroNativeCore.normalizeSongTitleKey(cand.title)
-                tk.isEmpty() || existingTitles.add(tk)
+        /* Serialize append+dedupe: without this, the delayed prefetch job and*/
+        /* the auto-advance path can each compute a "unique" set from the same*/
+        /* stale queue snapshot and append the same tracks twice.*/
+        synchronized(radioAppendLock) {
+            val currentQ = PlayerQueueManager.queueState.value
+            val existingIds = currentQ.mapTo(HashSet()) { it.id }
+            val existingTitles = currentQ.mapNotNullTo(HashSet()) {
+                com.ayashii.kuro.data.native.KuroNativeCore.normalizeSongTitleKey(it.title).takeIf(String::isNotEmpty)
             }
+            val uniqueRadio = candidates.filter { cand ->
+                if (cand.id in existingIds) false
+                else {
+                    val tk = com.ayashii.kuro.data.native.KuroNativeCore.normalizeSongTitleKey(cand.title)
+                    tk.isEmpty() || existingTitles.add(tk)
+                }
+            }
+            uniqueRadio.forEach { PlayerQueueManager.addToQueue(it) }
         }
-        uniqueRadio.forEach { PlayerQueueManager.addToQueue(it) }
     }
 
     private fun playTrack(track: Track) {
         servicePlayJob?.cancel()
         lastFallbackTriedTrackId = null
+        lastRequestedPlayTrackId = track.id
         PlayerQueueManager.updateCurrentTrack(track)
         servicePlayJob = serviceScope.launch {
             val pm = getSystemService(android.content.Context.POWER_SERVICE) as? android.os.PowerManager
@@ -1075,13 +1215,15 @@ class PlaybackService : MediaSessionService() {
         if (!restoringSessionGuard.compareAndSet(false, true)) return
         serviceScope.launch {
             try {
-                val rawTrack = loadPersistedTrack(this@PlaybackService) ?: return@launch
+                restorePersistedQueueIfNeeded()
+                val persistedQueueTrack = PlayerQueueManager.currentTrack.value
+                val rawTrack = persistedQueueTrack ?: loadPersistedTrack(this@PlaybackService) ?: return@launch
                 val offlineMgr = OfflineMusicManager.getInstance(this@PlaybackService)
                 val offlineAudio = offlineMgr.getLocalAudioInfo(rawTrack.id)
                 if (offlineAudio == null && rawTrack.url.isBlank()) return@launch
                 val localThumb = offlineMgr.getLocalThumbnailUri(rawTrack.id)
                 val track = if (!localThumb.isNullOrBlank()) rawTrack.copy(thumbnailUrl = localThumb) else rawTrack
-                if (PlayerQueueManager.queueState.value.isEmpty()) {
+                if (PlayerQueueManager.currentTrack.value?.id != track.id) {
                     PlayerQueueManager.playTrack(track, listOf(track))
                 }
                 val quality = SettingsManager.getInstance().audioQuality.value
@@ -1112,8 +1254,104 @@ class PlaybackService : MediaSessionService() {
             } catch (e: Exception) {
                 Log.e(TAG, "Unable to restore last session: ${e.message}")
             } finally {
-                restoringSessionGuard.set(false)
+                releaseRestoreGuard()
             }
+        }
+    }
+
+    private fun restorePersistedQueueIfNeeded() {
+        /* Never clobber a queue that is already live in memory (user picked a*/
+        /* track before the service finished booting).*/
+        if (PlayerQueueManager.queueState.value.isNotEmpty()) return
+        val persisted = loadPersistedQueue() ?: return
+        if (persisted.tracks.isEmpty()) return
+        PlayerQueueManager.setQueue(persisted.tracks, persisted.index)
+        PlayerQueueManager.setRepeatMode(persisted.repeatMode)
+        PlayerQueueManager.setShuffle(persisted.shuffle)
+        player?.repeatMode = if (persisted.repeatMode == Player.REPEAT_MODE_ONE) {
+            Player.REPEAT_MODE_ONE
+        } else {
+            Player.REPEAT_MODE_OFF
+        }
+    }
+
+    private fun loadPersistedQueue(): PersistedQueue? {
+        return try {
+            val prefs = getSharedPreferences(QUEUE_PREFS, Context.MODE_PRIVATE)
+            val raw = prefs.getString(KEY_QUEUE, null) ?: return null
+            val array = JSONArray(raw)
+            val tracks = ArrayList<Track>(array.length())
+            for (i in 0 until array.length()) {
+                val obj = array.optJSONObject(i) ?: continue
+                val id = obj.optString("id")
+                if (id.isBlank()) continue
+                tracks.add(
+                    Track(
+                        id = id,
+                        url = obj.optString("url"),
+                        title = obj.optString("title"),
+                        artist = obj.optString("artist"),
+                        thumbnailUrl = obj.optString("thumbnailUrl"),
+                        durationSeconds = obj.optLong("durationSeconds", 0L)
+                    )
+                )
+            }
+            if (tracks.isEmpty()) return null
+            val storedIndex = prefs.getInt(KEY_QUEUE_INDEX, 0)
+            PersistedQueue(
+                tracks = tracks,
+                index = storedIndex.coerceIn(0, tracks.size - 1),
+                repeatMode = prefs.getInt(KEY_QUEUE_REPEAT, Player.REPEAT_MODE_OFF),
+                shuffle = prefs.getBoolean(KEY_QUEUE_SHUFFLE, false)
+            )
+        } catch (e: Exception) {
+            Log.w(TAG, "Ignoring unreadable persisted queue: ${e.message}")
+            null
+        }
+    }
+
+    private fun persistQueueNow() {
+        try {
+            val tracks = PlayerQueueManager.queueState.value
+            val prefs = getSharedPreferences(QUEUE_PREFS, Context.MODE_PRIVATE)
+            if (tracks.isEmpty()) {
+                /* A fresh process starts with an empty in-memory queue; writing*/
+                /* that state would delete the snapshot we are about to restore.*/
+                /* Only clear the snapshot after this process actually emptied a*/
+                /* queue it had populated itself.*/
+                if (queuePopulatedThisProcess) {
+                    prefs.edit().remove(KEY_QUEUE).apply()
+                }
+                return
+            }
+            queuePopulatedThisProcess = true
+            val array = JSONArray()
+            tracks.forEach { t ->
+                array.put(JSONObject().apply {
+                    put("id", t.id)
+                    put("url", t.url)
+                    put("title", t.title)
+                    put("artist", t.artist)
+                    put("thumbnailUrl", t.thumbnailUrl)
+                    put("durationSeconds", t.durationSeconds)
+                })
+            }
+            prefs.edit()
+                .putString(KEY_QUEUE, array.toString())
+                .putInt(KEY_QUEUE_INDEX, PlayerQueueManager.currentIndex.value)
+                .putInt(KEY_QUEUE_REPEAT, PlayerQueueManager.repeatMode.value)
+                .putBoolean(KEY_QUEUE_SHUFFLE, PlayerQueueManager.isShuffle.value)
+                .apply()
+        } catch (e: Exception) {
+            Log.w(TAG, "Unable to persist queue: ${e.message}")
+        }
+    }
+
+    private fun scheduleQueuePersist() {
+        queuePersistJob?.cancel()
+        queuePersistJob = serviceScope.launch(Dispatchers.IO) {
+            delay(QUEUE_PERSIST_DEBOUNCE_MS)
+            persistQueueNow()
         }
     }
 
@@ -1127,14 +1365,9 @@ class PlaybackService : MediaSessionService() {
             ACTION_PLAY_PAUSE -> player?.let { if (it.playWhenReady) it.pause() else it.play() }
             ACTION_PLAY_CURRENT -> {
                 /* Guard with the same atomic flag as session restore to avoid a*/
-                /* double resolve+play when both paths fire together.*/
-                if (restoringSessionGuard.compareAndSet(false, true)) {
-                    try {
-                        PlayerQueueManager.currentTrack.value?.let { playTrack(it) }
-                    } finally {
-                        restoringSessionGuard.set(false)
-                    }
-                }
+                /* double resolve+play when both paths fire together. A request*/
+                /* arriving while the guard is held is queued, never dropped.*/
+                requestPlayCurrent()
             }
             ACTION_NEXT -> player?.seekToNext()
             ACTION_PREV -> player?.seekToPrevious()
@@ -1143,6 +1376,9 @@ class PlaybackService : MediaSessionService() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
+        /* Persist the full queue before the process may be reclaimed so a cold*/
+        /* restart restores the whole session, not just the last track.*/
+        persistQueueNow()
         val activePlayer = mediaSession?.player
         if (activePlayer == null || !activePlayer.playWhenReady || activePlayer.mediaItemCount == 0) {
             stopSelf()
@@ -1157,6 +1393,10 @@ class PlaybackService : MediaSessionService() {
     }
 
     override fun onDestroy() {
+        persistQueueNow()
+        queuePersistJob?.cancel()
+        queuePersistJob = null
+        PlayerQueueManager.setCurrentTrackRemovedListener(null)
         notificationBitmapLoader?.clearCache()
         notificationBitmapLoader = null
         try {

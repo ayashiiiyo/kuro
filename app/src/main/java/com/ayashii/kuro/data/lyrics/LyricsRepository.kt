@@ -24,6 +24,8 @@ class LyricsRepository(private val context: Context) {
     private val memCache = LruCache<String, LyricsData>(100)
     private val negativeCache = LruCache<String, Long>(200)
     private val NEGATIVE_CACHE_TTL = 7 * 24 * 60 * 60 * 1000L
+    /* LRCLIB asks third-party clients to send an honest, app-identifying UA.*/
+    private val LRCLIB_USER_AGENT = "Kuro/4.0.2 (github.com/ayashiiiyo/kuro)"
     /* Guard against OOM from corrupt/oversized cache files on readText().*/
     private val MAX_DISK_CACHE_FILE_BYTES = 10L * 1024L * 1024L
     private val appContext = context.applicationContext
@@ -155,11 +157,32 @@ class LyricsRepository(private val context: Context) {
 
         val liriqoResult = fetchFromLiriqo(trackId, title, artist, cleanTitle, cleanArtist, durationSeconds)
         var lyrics: LyricsData? = null
+        var lastLrclibResult: LyricsFetchResult? = null
+        var lastYoutubeResult: YtmLyricsOutcome? = null
 
         if (liriqoResult is LyricsFetchResult.Success) {
             val sanitizedLines = LrcParser.sanitizeLines(liriqoResult.data.lines)
             if (isValidLyricsLines(sanitizedLines)) {
                 lyrics = liriqoResult.data.copy(lines = sanitizedLines)
+            }
+        }
+
+        if (lyrics == null) {
+            val lrclibResult = fetchFromLrclib(trackId, cleanTitle, cleanArtist, title, artist, durationSeconds)
+            lastLrclibResult = lrclibResult
+            if (lrclibResult is LyricsFetchResult.Success) {
+                val sanitizedLines = LrcParser.sanitizeLines(lrclibResult.data.lines)
+                if (isValidLyricsLines(sanitizedLines)) {
+                    lyrics = lrclibResult.data.copy(lines = sanitizedLines)
+                }
+            }
+        }
+
+        if (lyrics == null) {
+            val ytResult = fetchFromYoutubeInternal(trackId, title, artist)
+            lastYoutubeResult = ytResult
+            if (ytResult is YtmLyricsOutcome.Found) {
+                lyrics = ytResult.data
             }
         }
 
@@ -190,14 +213,21 @@ class LyricsRepository(private val context: Context) {
                 }
             }
         } else {
-            /* Only a verified-empty Liriqo response may be negative-cached. A*/
-            /* Success whose lines were rejected by isValidLyricsLines() may still*/
-            /* contain real lyrics (over-aggressive filtering) — do not cache it*/
-            /* as empty for 7 days.*/
+            /* Only a verified-empty response across ALL layers (Liriqo, LRCLIB and*/
+            /* YouTube internal) may be negative-cached. A Success whose lines were*/
+            /* rejected by isValidLyricsLines() may still contain real lyrics (over-*/
+            /* aggressive filtering) — do not cache it as empty for 7 days. A network*/
+            /* error on any layer also blocks the negative cache so the next playback*/
+            /* retries the full chain.*/
             val liriqoVerifiedEmpty = liriqoResult is LyricsFetchResult.Empty
-            val hadNetworkError = liriqoResult is LyricsFetchResult.Error
+            val hadNetworkError = liriqoResult is LyricsFetchResult.Error ||
+                lastLrclibResult is LyricsFetchResult.Error ||
+                lastYoutubeResult is YtmLyricsOutcome.Unavailable
+            val allLayersVerifiedEmpty = liriqoVerifiedEmpty &&
+                (lastLrclibResult == null || lastLrclibResult is LyricsFetchResult.Empty) &&
+                (lastYoutubeResult == null || lastYoutubeResult is YtmLyricsOutcome.NotFound)
 
-            if (!hadNetworkError && liriqoVerifiedEmpty) {
+            if (!hadNetworkError && allLayersVerifiedEmpty) {
                 synchronized(negativeCache) { negativeCache.put(trackId, System.currentTimeMillis()) }
                 try {
                     if (!emptyMarker.createNewFile()) {
@@ -316,6 +346,159 @@ class LyricsRepository(private val context: Context) {
             }
         } catch (_: Exception) {
             LyricsFetchResult.Error
+        }
+    }
+
+    /* ── Layer 2: LRCLIB (https://lrclib.net, public, no auth) ─────────────────*/
+    /* 1) GET /api/get with exact track/artist + duration → 404 means miss.
+       2) Fallback GET /api/search (limit 5) → pick the candidate whose duration
+       is closest to the song's duration (<= 3 s deviation preferred).
+       syncedLyrics wins over plainLyrics; plain yields an unsynced LyricsData.*/
+
+    private suspend fun fetchFromLrclib(
+        trackId: String,
+        cleanTitle: String,
+        cleanArtist: String,
+        title: String,
+        artist: String,
+        durationSeconds: Long
+    ): LyricsFetchResult = withContext(Dispatchers.IO) {
+        if (cleanTitle.isBlank()) return@withContext LyricsFetchResult.Empty
+
+        val exact = queryLrclibGet(cleanTitle, cleanArtist, durationSeconds)
+        if (exact != null) {
+            return@withContext buildLrclibResult(exact, trackId = trackId, title = title, artist = artist)
+        }
+
+        val candidates = queryLrclibSearch(cleanTitle, cleanArtist)
+        if (candidates.isEmpty()) {
+            return@withContext LyricsFetchResult.Empty
+        }
+
+        val best = pickBestLrclibCandidate(candidates, durationSeconds)
+            ?: return@withContext LyricsFetchResult.Empty
+        buildLrclibResult(best, trackId = trackId, title = title, artist = artist)
+    }
+
+    private fun queryLrclibGet(trackName: String, artistName: String, durationSeconds: Long): JSONObject? {
+        val sb = StringBuilder("https://lrclib.net/api/get?track_name=")
+            .append(encode(trackName))
+            .append("&artist_name=")
+            .append(encode(artistName))
+            .append("&album_name=")
+        if (durationSeconds > 0) {
+            sb.append("&duration=").append(durationSeconds)
+        }
+        val body = queryLrclibUrl(sb.toString()) ?: return null
+        return try {
+            val obj = JSONObject(body)
+            if (obj.has("syncedLyrics") || obj.has("plainLyrics")) obj else null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun queryLrclibSearch(trackName: String, artistName: String): List<JSONObject> {
+        val url = "https://lrclib.net/api/search?track_name=" + encode(trackName) +
+            "&artist_name=" + encode(artistName) + "&limit=5"
+        val body = queryLrclibUrl(url) ?: return emptyList()
+        return try {
+            val arr = JSONArray(body)
+            val out = mutableListOf<JSONObject>()
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                if (obj.has("syncedLyrics") || obj.has("plainLyrics")) {
+                    out.add(obj)
+                }
+            }
+            out
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun queryLrclibUrl(url: String): String? {
+        return try {
+            val request = Request.Builder()
+                .url(url)
+                .header("User-Agent", LRCLIB_USER_AGENT)
+                .header("Accept", "application/json")
+                .get()
+                .build()
+            httpClient.newCall(request).execute().use { resp ->
+                if (resp.code == 200) resp.body?.string()?.takeIf { it.isNotBlank() } else null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun pickBestLrclibCandidate(candidates: List<JSONObject>, durationSeconds: Long): JSONObject? {
+        val withSynced = candidates.filter { it.optString("syncedLyrics", "").isNotBlank() }
+        val pool = if (withSynced.isNotEmpty()) withSynced else candidates
+        if (durationSeconds <= 0) return pool.firstOrNull()
+
+        val scored = pool.map { it to kotlin.math.abs(it.optDouble("duration", 0.0) - durationSeconds) }
+        val best = scored.minByOrNull { it.second } ?: return pool.firstOrNull()
+        return if (best.second <= 3.0) best.first else pool.firstOrNull()
+    }
+
+    private fun buildLrclibResult(candidate: JSONObject, trackId: String, title: String, artist: String): LyricsFetchResult {
+        return try {
+            val synced = candidate.optString("syncedLyrics", "")
+            if (synced.isNotBlank()) {
+                val parsed = LrcParser.parse(synced)
+                if (parsed.isNotEmpty() && isValidLyricsLines(parsed)) {
+                    return LyricsFetchResult.Success(
+                        LyricsData(
+                            trackId = trackId,
+                            title = title,
+                            artist = artist,
+                            lines = parsed,
+                            isSynced = true
+                        )
+                    )
+                }
+            }
+            val plain = candidate.optString("plainLyrics", "")
+            if (plain.isNotBlank()) {
+                val parsed = LrcParser.parsePlain(plain)
+                val cleaned = LrcParser.sanitizeLines(parsed)
+                if (cleaned.isNotEmpty() && isValidLyricsLines(cleaned)) {
+                    return LyricsFetchResult.Success(
+                        LyricsData(
+                            trackId = trackId,
+                            title = title,
+                            artist = artist,
+                            lines = cleaned.map { it.copy(timeMs = 0L) },
+                            isSynced = false
+                        )
+                    )
+                }
+            }
+            LyricsFetchResult.Empty
+        } catch (_: Exception) {
+            LyricsFetchResult.Error
+        }
+    }
+
+    /* ── Layer 3: YouTube Music internal (unsynced plain text, best-effort) ────*/
+    /* Delegates to the self-contained innertube source; any Unavailable outcome
+       is surfaced so the negative cache is not written while the network is down.*/
+
+    private suspend fun fetchFromYoutubeInternal(
+        trackId: String,
+        title: String,
+        artist: String
+    ): YtmLyricsOutcome {
+        return try {
+            YtmLyricsSource.fetchUnsyncedLyrics(
+                videoId = trackId,
+                title = title,
+                artist = artist
+            )
+        } catch (_: Exception) {
+            YtmLyricsOutcome.Unavailable
         }
     }
 

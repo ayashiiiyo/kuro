@@ -63,6 +63,16 @@ object PlayerQueueManager : IPlayerQueueManager {
     private val _consecutiveErrors = MutableStateFlow<Int>(0)
     override val consecutiveErrors: StateFlow<Int> = _consecutiveErrors.asStateFlow()
 
+    /* Invoked with the *new* current track (or null) right after the currently*/
+    /* playing item is removed from the queue, so the service can restart*/
+    /* playback immediately instead of leaving the removed audio running.*/
+    @Volatile
+    private var currentTrackRemovedListener: ((Track?) -> Unit)? = null
+
+    fun setCurrentTrackRemovedListener(listener: ((Track?) -> Unit)?) {
+        currentTrackRemovedListener = listener
+    }
+
     fun getInstance(): PlayerQueueManager = this
 
     /**
@@ -206,6 +216,8 @@ object PlayerQueueManager : IPlayerQueueManager {
     }
 
     override fun removeFromQueue(index: Int): Boolean {
+        var removedCurrentTrack = false
+        var nowCurrent: Track? = null
         synchronized(lock) {
             if (index !in queue.indices) return false
             queue.removeAt(index)
@@ -215,13 +227,16 @@ object PlayerQueueManager : IPlayerQueueManager {
                     _currentIndex.value = current - 1
                 }
                 index == current -> {
+                    removedCurrentTrack = true
                     if (queue.isEmpty()) {
                         _currentIndex.value = -1
                         _currentTrack.value = null
+                        nowCurrent = null
                     } else {
                         val newIdx = if (current >= queue.size) queue.size - 1 else current
                         _currentIndex.value = newIdx
                         _currentTrack.value = queue[newIdx]
+                        nowCurrent = _currentTrack.value
                     }
                 }
             }
@@ -234,8 +249,18 @@ object PlayerQueueManager : IPlayerQueueManager {
             shuffleDeck.addAll(remappedDeck.compactValidIndices())
 
             _queueState.value = queue.toList()
-            return true
         }
+        /* Notify outside the lock: the listener starts playback, which re-enters*/
+        /* the manager and would otherwise self-deadlock on the monitor.*/
+        if (removedCurrentTrack) {
+            val listener = currentTrackRemovedListener
+            if (listener != null) {
+                try {
+                    listener.invoke(nowCurrent)
+                } catch (_: Throwable) {}
+            }
+        }
+        return true
     }
 
     override fun moveQueueItem(fromIndex: Int, toIndex: Int): Boolean {

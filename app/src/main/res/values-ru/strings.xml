@@ -38,4 +38,8 @@
     <string name="settings_theme_short_system">Система</string>
     <string name="settings_theme_short_dark">Тёмная</string>
     <string name="settings_theme_short_light">Светлая</string>
+    <string name="action_more">Дополнительные параметры</string>
+    <string name="player_download_failed_short">Ошибка загрузки: %1$s</string>
+    <string name="player_download_failed_hint">Нажмите, чтобы повторить</string>
+    <string name="vibe_loading_tracks">Загрузка треков…</string>
 </resources>

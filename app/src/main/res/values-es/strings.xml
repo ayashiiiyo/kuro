@@ -83,4 +83,8 @@
     <string name="settings_theme_short_system">Sistema</string>
     <string name="settings_theme_short_dark">Oscuro</string>
     <string name="settings_theme_short_light">Claro</string>
+    <string name="action_more">Más opciones</string>
+    <string name="player_download_failed_short">Error de descarga: %1$s</string>
+    <string name="player_download_failed_hint">Toca para reintentar</string>
+    <string name="vibe_loading_tracks">Cargando canciones…</string>
 </resources>

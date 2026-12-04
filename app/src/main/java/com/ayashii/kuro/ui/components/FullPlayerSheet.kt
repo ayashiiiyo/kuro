@@ -71,6 +71,7 @@ import androidx.compose.material.icons.outlined.Bedtime
 import androidx.compose.material.icons.outlined.BluetoothAudio
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.outlined.Download
+import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.Headphones
 import androidx.compose.material.icons.outlined.Lyrics
 import androidx.compose.material.icons.outlined.PlaylistAdd
@@ -177,6 +178,7 @@ fun FullPlayerSheet(
     val audioDeviceState by viewModel.audioDeviceState.collectAsState()
     val relatedTracks by viewModel.relatedTracks.collectAsState()
     val downloadProgress by viewModel.downloadProgress.collectAsState()
+    val downloadErrors by viewModel.downloadErrors.collectAsState()
     val offlineTracks by viewModel.offlineTracks.collectAsState()
     val isDownloaded = remember(track.id, offlineTracks) {
         offlineTracks.any { it.track.id == track.id }
@@ -184,6 +186,7 @@ fun FullPlayerSheet(
     val isDownloading = remember(track.id, downloadProgress) {
         downloadProgress.containsKey(track.id)
     }
+    val downloadError = downloadErrors[track.id]
 
     var topSwitchMode by rememberSaveable { mutableIntStateOf(0) }
     var showAddToPlaylist by rememberSaveable { mutableStateOf(false) }
@@ -775,13 +778,20 @@ fun FullPlayerSheet(
                     }
 
                     item(key = "pill_download") {
+                        /* Failures stay visible on the pill itself (no modal); the
+                           same pill re-queues the download on tap. */
                         val dlLabel = when {
+                            downloadError != null -> "Retry download"
                             isDownloaded -> "Downloaded"
                             isDownloading -> "Saving…"
                             else -> "Download"
                         }
                         YtmActionPill(
-                            icon = if (isDownloaded) Icons.Default.Check else Icons.Outlined.Download,
+                            icon = when {
+                                downloadError != null -> Icons.Outlined.ErrorOutline
+                                isDownloaded -> Icons.Default.Check
+                                else -> Icons.Outlined.Download
+                            },
                             label = dlLabel,
                             isActive = isDownloaded,
                             onClick = {

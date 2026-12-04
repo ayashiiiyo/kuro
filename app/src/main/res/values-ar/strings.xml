@@ -38,4 +38,8 @@
     <string name="settings_theme_short_system">النظام</string>
     <string name="settings_theme_short_dark">داكن</string>
     <string name="settings_theme_short_light">فاتح</string>
+    <string name="action_more">خيارات أخرى</string>
+    <string name="player_download_failed_short">فشل التنزيل: %1$s</string>
+    <string name="player_download_failed_hint">اضغط لإعادة المحاولة</string>
+    <string name="vibe_loading_tracks">جارٍ تحميل الأغاني…</string>
 </resources>

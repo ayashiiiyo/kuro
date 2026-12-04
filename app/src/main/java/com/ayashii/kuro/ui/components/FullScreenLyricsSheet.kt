@@ -560,15 +560,20 @@ fun FullScreenLyricsSheet(
                             /* ACTIVE / UPCOMING / PASSED, derived from signed*/
                             /* distance to activeIndex. No per-line blur (expensive &*/
                             /* janky) — only graphicsLayer alpha/scale, computed once*/
-                            /* per line per frame.*/
+                            /* per line per frame. Unsynced lyrics (activeIndex stays*/
+                            /* -1) render every line uniform and readable, with no*/
+                            /* moving highlight and no tap-to-seek (timeMs is 0).*/
+                            val isUnsynced = !sanitizedLyrics.isSynced
                             val distance = index - activeIndex
                             val isActive = distance == 0
                             val targetAlpha = when {
+                                isUnsynced -> 0.92f
                                 isActive -> 1.0f
                                 distance > 0 -> 0.35f  /* upcoming*/
                                 else -> 0.25f          /* passed (dimmer + smaller)*/
                             }
                             val targetScale = when {
+                                isUnsynced -> 1.0f
                                 isActive -> 1.0f
                                 distance > 0 -> 0.85f
                                 else -> 0.78f
@@ -607,8 +612,10 @@ fun FullScreenLyricsSheet(
                                         scaleY = lineScale
                                         translationX = lineOffsetX
                                     }
-                                    .clickable {
-                                        /* Tap-to-seek + selection tick.*/
+                                    .clickable(enabled = sanitizedLyrics.isSynced) {
+                                        /* Tap-to-seek only for synced lyrics; unsynced
+                                           lines carry timeMs = 0 so seeking would rewind
+                                           to the song start.*/
                                         haptics.tick()
                                         viewModel.seekTo(line.timeMs)
                                     }

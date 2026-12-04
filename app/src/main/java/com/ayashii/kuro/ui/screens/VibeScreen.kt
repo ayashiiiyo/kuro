@@ -27,6 +27,7 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.GraphicEq
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -71,6 +72,7 @@ fun VibeScreen(
     val isLoadingTrack by viewModel.isLoadingTrack.collectAsState()
     val isPlayerExpanded by viewModel.isPlayerExpanded.collectAsState()
     val genreTracks by viewModel.genreTracks.collectAsState()
+    val isLoadingGenre by viewModel.isLoadingGenre.collectAsState()
 
     val favoriteIds = remember(favorites) {
         favorites.mapTo(HashSet()) { it.id }
@@ -80,8 +82,10 @@ fun VibeScreen(
     val reducedMotion = rememberReducedMotion()
 
     var selectedMoodIndex by rememberSaveable { mutableStateOf(0) }
-    var trackForOptions by remember { mutableStateOf<Track?>(null) }
-    var trackForPlaylist by remember { mutableStateOf<Track?>(null) }
+    /* Sheet payloads survive rotation as ids and are resolved from the pool that
+       is already on screen; a stale id simply leaves the sheet closed. */
+    var trackForOptionsId by rememberSaveable { mutableStateOf<String?>(null) }
+    var trackForPlaylistId by rememberSaveable { mutableStateOf<String?>(null) }
     var showQueueSheet by rememberSaveable { mutableStateOf(false) }
     var showSettingsDialog by rememberSaveable { mutableStateOf(false) }
 
@@ -101,11 +105,26 @@ fun VibeScreen(
         ?: favorites.firstOrNull()?.thumbnailUrlForDisplay(512)
     val dominantColor = rememberDynamicDominantColor(seedArtwork)
 
-    val candidatePool = remember(selectedMoodIndex, favorites, trendingTracks, genreTracks) {
+    val moodUsesGenre = selectedMoodIndex in 2..4
+    /* While a genre/mood fetch is in flight the pool stays on the trending
+       fallback instead of mixing the previous mood's stale genreTracks, and the
+       list area below renders a skeleton until the new batch lands. */
+    val moodLoading = moodUsesGenre && isLoadingGenre
+    val candidatePool = remember(selectedMoodIndex, favorites, trendingTracks, genreTracks, moodLoading) {
         when (selectedMoodIndex) {
             1 -> favorites.ifEmpty { trendingTracks }
-            2, 3, 4 -> genreTracks.ifEmpty { trendingTracks }
+            2, 3, 4 -> if (moodLoading) emptyList() else genreTracks.ifEmpty { trendingTracks }
             else -> trendingTracks
+        }
+    }
+    val trackForOptions: Track? = remember(trackForOptionsId, candidatePool, favorites, trendingTracks) {
+        trackForOptionsId?.let { id ->
+            (candidatePool + favorites + trendingTracks).firstOrNull { it.id == id }
+        }
+    }
+    val trackForPlaylist: Track? = remember(trackForPlaylistId, candidatePool, favorites, trendingTracks) {
+        trackForPlaylistId?.let { id ->
+            (candidatePool + favorites + trendingTracks).firstOrNull { it.id == id }
         }
     }
 
@@ -311,7 +330,11 @@ fun VibeScreen(
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            text = stringResource(R.string.vibe_tracks_ready, candidatePool.size),
+                            text = if (moodLoading) {
+                                stringResource(R.string.vibe_loading_tracks)
+                            } else {
+                                stringResource(R.string.vibe_tracks_ready, candidatePool.size)
+                            },
                             style = Typography.labelMedium.copy(fontWeight = FontWeight.Bold),
                             color = colors.background
                         )
@@ -336,7 +359,22 @@ fun VibeScreen(
             Spacer(modifier = Modifier.height(20.dp))
         }
 
-        if (candidatePool.isNotEmpty()) {
+        if (moodLoading) {
+            item(key = "vibe_mood_loading") {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp, vertical = 24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    CircularProgressIndicator(
+                        color = colors.accent,
+                        strokeWidth = 3.dp,
+                        modifier = Modifier.size(30.dp)
+                    )
+                }
+            }
+        } else if (candidatePool.isNotEmpty()) {
             item(key = "vibe_tracks_header") {
                 Text(
                     text = stringResource(R.string.vibe_heavy_rotation),
@@ -352,9 +390,9 @@ fun VibeScreen(
                     track = track.copy(isFavorite = isFav),
                     isPlaying = currentTrack?.id == track.id,
                     isLoading = isLoadingTrack && currentTrack?.id == track.id,
-                    onClick = { viewModel.playTrack(track, listOf(track)) },
+                    onClick = { viewModel.playTrack(track, candidatePool) },
                     onFavoriteClick = { viewModel.toggleFavorite(track) },
-                    onMoreClick = { trackForOptions = track },
+                    onMoreClick = { trackForOptionsId = track.id },
                     onPlayNext = { playNextFromUi(track, viewModel) },
                     onAddQueue = { viewModel.addToQueue(track) },
                     reducedMotion = reducedMotion
@@ -368,22 +406,22 @@ fun VibeScreen(
         TrackOptionsBottomSheet(
             track = targetTrack.copy(isFavorite = targetTrack.id in favoriteIds),
             viewModel = viewModel,
-            onDismiss = { trackForOptions = null },
+            onDismiss = { trackForOptionsId = null },
             onOpenLyrics = {
-                trackForOptions = null
+                trackForOptionsId = null
                 viewModel.expandPlayer(true)
             },
             onOpenQueue = {
-                trackForOptions = null
+                trackForOptionsId = null
                 showQueueSheet = true
             },
             onOpenSettings = {
-                trackForOptions = null
+                trackForOptionsId = null
                 showSettingsDialog = true
             },
             onAddToPlaylist = {
-                trackForPlaylist = targetTrack
-                trackForOptions = null
+                trackForPlaylistId = targetTrack.id
+                trackForOptionsId = null
             }
         )
     }
@@ -405,7 +443,7 @@ fun VibeScreen(
         AddToPlaylistDialog(
             track = trackForPlaylist!!,
             viewModel = viewModel,
-            onDismiss = { trackForPlaylist = null }
+            onDismiss = { trackForPlaylistId = null }
         )
     }
 }

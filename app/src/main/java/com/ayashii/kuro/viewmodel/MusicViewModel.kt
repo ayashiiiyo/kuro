@@ -52,6 +52,13 @@ import org.json.JSONObject
 
 class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
+    private companion object {
+        /* 3 pages x 3 rows x 3 columns of tiles. */
+        const val SPEED_DIAL_SLOTS = 27
+        /* Upper bound on how long the skip spinner may stay visible. */
+        const val LOADING_TRACK_TIMEOUT_MS = 15_000L
+    }
+
     private val repository = MusicRepository.getInstance()
     private val queueManager = PlayerQueueManager.getInstance()
     private var controllerFuture: ListenableFuture<MediaController>? = null
@@ -121,6 +128,12 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _favorites = MutableStateFlow<List<Track>>(emptyList())
     val favorites = _favorites.asStateFlow()
+
+    /* Optimistic likes whose server write has not been confirmed yet. Remote*/
+    /* sync must never delete these. */
+    private val pendingLikedIds = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    /* Likes confirmed by the server; remote truth may delete anything else. */
+    private val confirmedLikedIds = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
     private fun loadStoredFavorites(): List<Track> {
         val jsonStr = favPrefs.getString("fav_list", null) ?: return emptyList()
@@ -205,10 +218,14 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     fun removeFromRecents(trackId: String) = historyStore.removeFromRecents(trackId)
     fun clearRecentSearches() = historyStore.clearRecents()
+    /* Search recents hold query strings; the screen records one on every
+       submitted search so the recent list never implies "played earlier". */
+    fun recordSearchQuery(query: String) = historyStore.recordSearchQuery(query)
 
     private val offlineManager = OfflineMusicManager.getInstance(getApplication())
     val offlineTracks = offlineManager.offlineTracks
     val downloadProgress = offlineManager.downloadProgress
+    val downloadErrors = offlineManager.downloadErrors
 
     fun downloadTrack(track: Track, subQuality: AudioSubQuality = settingsManager.downloadSubQuality.value) {
         offlineManager.downloadTrack(track, subQuality)
@@ -274,19 +291,28 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         _sleepTimerMinutes.value = minutes
         sleepTimerJob = viewModelScope.launch {
             var remaining = minutes
+            var consecutivePausedTicks = 0
             while (remaining > 0) {
                 delay(60_000L)
-                /* If playback positively stopped, the timer is moot; release it silently.*/
+                /* A brief manual pause must not silently kill the timer. Only two*/
+                /* consecutive paused ticks (2 minutes) release it, and a resume*/
+                /* within that grace period resets the counter.*/
                 if (mediaController?.isPlaying == false) {
-                    _sleepTimerMinutes.value = null
-                    return@launch
+                    consecutivePausedTicks += 1
+                    if (consecutivePausedTicks >= 2) {
+                        _sleepTimerMinutes.value = null
+                        return@launch
+                    }
+                    continue
                 }
+                consecutivePausedTicks = 0
                 remaining -= 1
                 if (remaining > 0) {
                     _sleepTimerMinutes.value = remaining
                 } else {
                     _sleepTimerMinutes.value = null
                     _sleepTimerEndOfTrack.value = false
+                    queueManager.sleepTimerEndOfTrack = false
                     mediaController?.pause()
                     _isPlaying.value = false
                 }
@@ -340,30 +366,16 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         queueManager.addToQueue(track)
         val appendedIndex = queueManager.queueState.value.size - 1
         if (appendedIndex < 0) return false
-        return appendedIndex == index || queueManager.moveQueueItem(appendedIndex, index)
+        /* Clamp to the valid range so an index captured before other removals*/
+        /* lands at the queue tail instead of being silently rejected (which*/
+        /* would leave the restored track at the very end).*/
+        val targetIndex = index.coerceIn(0, appendedIndex)
+        if (targetIndex == appendedIndex) return true
+        return queueManager.moveQueueItem(appendedIndex, targetIndex)
     }
 
     fun clearUpcomingQueue() {
         queueManager.clearUpcomingQueue()
-    }
-
-    private fun appendRadioTracks(candidates: List<Track>) {
-        if (candidates.isEmpty()) return
-        val currentQ = queueManager.queueState.value
-        val existingIds = currentQ.mapTo(HashSet()) { it.id }
-        val existingTitles = currentQ.mapNotNullTo(HashSet()) {
-            com.ayashii.kuro.data.native.KuroNativeCore.normalizeSongTitleKey(it.title).takeIf(String::isNotEmpty)
-        }
-        val fresh = ArrayList<Track>(candidates.size)
-        for (cand in candidates) {
-            if (cand.id in existingIds) continue
-            val titleKey = com.ayashii.kuro.data.native.KuroNativeCore.normalizeSongTitleKey(cand.title)
-            if (titleKey.isNotEmpty() && !existingTitles.add(titleKey)) continue
-            fresh.add(cand)
-        }
-        if (fresh.isNotEmpty()) {
-            fresh.forEach { queueManager.addToQueue(it) }
-        }
     }
 
     private var progressJob: Job? = null
@@ -383,6 +395,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             when (intent?.action) {
                 PlaybackService.ACTION_NEXT -> skipNext(userInitiated = true)
                 PlaybackService.ACTION_PREV -> skipPrevious()
+                PlaybackService.ACTION_PLAYBACK_STALLED -> releaseLoadingTrack()
                 WIDGET_FAVORITES_CHANGED -> reloadFavoritesFromPrefs()
             }
         }
@@ -529,12 +542,11 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 if (_currentTrack.value?.id != track.id) return@launch
                 val radioTracks = repository.getRadioTracks(track.id)
                 if (_currentTrack.value?.id != track.id) return@launch
+                /* Related tracks are UI-only now. Queue replenishment (autoplay)*/
+                /* has a single owner: PlaybackService, so two delayed jobs can no*/
+                /* longer append the same radio set twice from stale snapshots.*/
                 if (radioTracks.isNotEmpty()) {
                     _relatedTracks.value = radioTracks
-                    val remaining = queueManager.queueState.value.size - queueManager.currentIndex.value
-                    if (queueManager.queueState.value.size <= 2 || remaining <= 3) {
-                        appendRadioTracks(radioTracks)
-                    }
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -617,6 +629,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             val filter = IntentFilter().apply {
                 addAction(PlaybackService.ACTION_NEXT)
                 addAction(PlaybackService.ACTION_PREV)
+                addAction(PlaybackService.ACTION_PLAYBACK_STALLED)
                 addAction(WIDGET_FAVORITES_CHANGED)
             }
             ContextCompat.registerReceiver(
@@ -649,7 +662,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                         _isPlaying.value = playing
                         syncWidgetState()
                         if (playing) {
-                            _isLoadingTrack.value = false
+                            releaseLoadingTrack()
                             startProgressTracking()
                         } else {
                             stopProgressTracking()
@@ -670,7 +683,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                             }
                             Player.STATE_READY -> {
                                 queueManager.recordPlaybackSuccess()
-                                _isLoadingTrack.value = false
+                                releaseLoadingTrack()
                                 isSeeking = false
                                 mediaController?.let { controller ->
                                     val pos = controller.currentPosition.coerceAtLeast(0L)
@@ -712,7 +725,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                                 }
                             }
                             Player.STATE_ENDED -> {
-                                _isLoadingTrack.value = false
+                                releaseLoadingTrack()
                                 if (_sleepTimerEndOfTrack.value) {
                                     _sleepTimerEndOfTrack.value = false
                                     mediaController?.pause()
@@ -720,7 +733,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                                 }
                             }
                             Player.STATE_IDLE -> {
-                                _isLoadingTrack.value = false
+                                releaseLoadingTrack()
                             }
                         }
                     }
@@ -745,7 +758,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
                     override fun onPlayerError(error: PlaybackException) {
                         Log.e("KuroMusicViewModel", "Observed player error: ${error.message}", error)
-                        _isLoadingTrack.value = false
+                        releaseLoadingTrack()
                         _isPlaying.value = false
                     }
 
@@ -909,6 +922,15 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     private var trendingJob: Job? = null
     private var lastHomeLoadedAtMs: Long = 0L
 
+    /* Deterministic-but-unique shuffle seed for one home refresh. It is built*/
+    /* once per refresh in the VM (never inside a composable), so the grid*/
+    /* stays stable across recompositions yet differs on every refresh.*/
+    private fun buildHomeRefreshToken(): Long {
+        homeRefreshCycle = (homeRefreshCycle + 1) % 1_000_000
+        return (homeRefreshCycle.toLong() * 1_000_003L) xor
+            (System.currentTimeMillis() and 0x7FFFFFFFL)
+    }
+
     private fun <T> rotateListBy(items: List<T>, offset: Int): List<T> {
         if (items.size <= 1) return items
         val shift = ((offset % items.size) + items.size) % items.size
@@ -932,12 +954,10 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         shelves: List<HomeSection>,
         rotateTop: Boolean,
         freshQuickPickTracks: List<Track> = emptyList(),
-        seedTrack: Track? = null
+        seedTrack: Track? = null,
+        refreshToken: Long = 0L
     ): List<HomeSection> {
         if (shelves.isEmpty() && freshQuickPickTracks.isEmpty()) return shelves
-        if (rotateTop) {
-            homeRefreshCycle = (homeRefreshCycle + 1) % 1024
-        }
         val cycle = homeRefreshCycle
         val recents = recentlyPlayed.value
         val favs = _favorites.value
@@ -956,29 +976,52 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             it.layoutType == com.ayashii.kuro.data.model.HomeSectionType.SPEED_DIAL ||
                 "speed dial" in it.title.lowercase()
         }
-        val anchorSpeedItems = ArrayList<Track>()
+        /* Server shelf order is authoritative: YTM itself swaps the dial*/
+        /* contents on every feed refresh, so whatever the server sends is the*/
+        /* freshest page. Local signals only top the pool up when the shelf is*/
+        /* missing or too small to fill three pages of nine tiles.*/
         val speedSeen = HashSet<String>()
-        if (activeNow != null && activeNow.id.isNotBlank() && speedSeen.add(activeNow.id)) {
-            anchorSpeedItems.add(activeNow)
-        }
-        for (r in recents.take(3)) {
-            if (r.id.isNotBlank() && speedSeen.add(r.id)) {
-                anchorSpeedItems.add(r)
+        val serverSpeedOrdered = ArrayList<Track>()
+        for (item in serverSpeedDial?.tracks.orEmpty()) {
+            if (item.id.isNotBlank() && speedSeen.add(item.id) &&
+                serverSpeedOrdered.size < SPEED_DIAL_SLOTS
+            ) {
+                serverSpeedOrdered.add(item)
             }
         }
-        val rotatingSpeedPool = ArrayList<Track>()
-        val rawSpeedCandidates = (serverSpeedDial?.tracks.orEmpty()) +
-            recents.drop(3) +
-            favs +
-            allServerCollections.take(9) +
-            allServerSongs.take(18)
-        for (item in rawSpeedCandidates) {
-            if (item.id.isNotBlank() && speedSeen.add(item.id)) {
-                rotatingSpeedPool.add(item)
+        val speedFallback = ArrayList<Track>()
+        if (serverSpeedOrdered.size < SPEED_DIAL_SLOTS) {
+            val missingSlots = SPEED_DIAL_SLOTS - serverSpeedOrdered.size
+            for (item in (listOfNotNull(activeNow) + recents + favs +
+                allServerCollections.take(9) + allServerSongs.take(18))) {
+                if (item.id.isNotBlank() && speedSeen.add(item.id)) {
+                    speedFallback.add(item)
+                    if (speedFallback.size >= missingSlots) break
+                }
             }
         }
-        val rotatedSpeedTail = rotateListBy(rotatingSpeedPool, cycle * 3)
-        val finalSpeedDialTracks = (anchorSpeedItems + rotatedSpeedTail).take(27)
+        /* One Random seeded from the refresh token drives every speed-dial*/
+        /* decision for this build. It is created once here (never inside a*/
+        /* composable), so recomposition reuses the same order while the next*/
+        /* pull-to-refresh gets a different token and therefore a new layout.*/
+        val speedSeed = refreshToken
+        val speedRotate = speedSeed != 0L
+        val speedRandom = kotlin.random.Random(speedSeed)
+        if (speedRotate && speedFallback.size > 1) {
+            speedFallback.shuffle(speedRandom)
+        }
+        /* No pinned anchor any more: the currently playing track and recents*/
+        /* are ordinary pool members (the grid still badges the playing tile).*/
+        val speedPool = serverSpeedOrdered + speedFallback
+        /* The whole pool is rotated by one seeded offset per refresh. A cyclic*/
+        /* shift keeps the server's own relative ordering intact while moving a*/
+        /* different slice into the first page on every pull-to-refresh.*/
+        val rotatedSpeedPool = if (speedRotate && speedPool.size > 1) {
+            rotateListBy(speedPool, speedRandom.nextInt(speedPool.size))
+        } else speedPool
+        val finalSpeedDialTracks = rotatedSpeedPool
+            .distinctBy { it.id }
+            .take(SPEED_DIAL_SLOTS)
         val speedDialSection = if (finalSpeedDialTracks.size >= 6) {
             val accountName = authState.value?.name?.takeIf { it.isNotBlank() }
             HomeSection(
@@ -1173,13 +1216,17 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             _isRefreshingHome.value = true
             try {
+                val token = buildHomeRefreshToken()
                 val ytmShelves = repository.getHomeShelves(forceRefresh = true)
                 val baseSongs = ytmShelves.flatMap { it.tracks }
                 val seed = selectRotatingHomeSeed(baseSongs)
                 val tuners = listOf("AUTOMIX_SETTING_NORMAL", "AUTOMIX_SETTING_DISCOVER", "AUTOMIX_SETTING_FAMILIAR")
-                val tuner = tuners[(homeRefreshCycle + 1) % tuners.size]
+                val tuner = tuners[homeRefreshCycle % tuners.size]
                 val freshRadio = if (seed != null) {
-                    repository.getRadioTracks(seed.id, tunerSetting = tuner, forceRefresh = true)
+                    /* Radio only feeds Quick Picks enrichment; a pull-to-refresh*/
+                    /* may reuse the 30 min radio cache instead of firing another*/
+                    /* /next request on every swipe.*/
+                    repository.getRadioTracks(seed.id, tunerSetting = tuner, forceRefresh = false)
                 } else emptyList()
 
                 if (ytmShelves.isNotEmpty() || freshRadio.isNotEmpty()) {
@@ -1187,7 +1234,8 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                         shelves = ytmShelves,
                         rotateTop = true,
                         freshQuickPickTracks = freshRadio,
-                        seedTrack = seed
+                        seedTrack = seed,
+                        refreshToken = token
                     )
                     _homeSections.value = personalized
                     _trendingTracks.value = personalized.flatMap { it.tracks }.distinctBy { it.id }
@@ -1266,26 +1314,43 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private var activeSearchEcho: String? = null
+
     fun loadSuggestions(query: String) {
         suggestJob?.cancel()
         searchJob?.cancel()
         if (query.isBlank()) {
+            activeSearchEcho = null
             _suggestions.value = emptyList()
             _searchResults.value = emptyList()
             _isSearching.value = false
             return
         }
+        /* Clear stale results and raise the spinner immediately so the previous*/
+        /* query's songs never linger under the new query and the empty state*/
+        /* does not flash before the debounce elapses.*/
+        activeSearchEcho = query
+        _searchResults.value = emptyList()
+        _isSearching.value = true
         suggestJob = viewModelScope.launch {
             delay(180)
             val list = repository.getSuggestions(query)
-            _suggestions.value = list
+            if (activeSearchEcho == query) {
+                _suggestions.value = list
+            }
         }
         searchJob = viewModelScope.launch {
-            delay(360)
-            _isSearching.value = true
-            val results = repository.searchTracks(query)
-            _searchResults.value = results
-            _isSearching.value = false
+            try {
+                delay(360)
+                val results = repository.searchTracks(query)
+                if (activeSearchEcho == query) {
+                    _searchResults.value = results
+                }
+            } finally {
+                if (activeSearchEcho == query) {
+                    _isSearching.value = false
+                }
+            }
         }
     }
 
@@ -1342,6 +1407,11 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             _isLoadingGenre.value = false
             return
         }
+        /* Clear the previous genre/mood results up front so switching moods never*/
+        /* shows stale tracks under the new header while the fetch is in flight.*/
+        _genreTracks.value = emptyList()
+        _genreSections.value = emptyList()
+        _isLoadingGenre.value = true
         genreJob = viewModelScope.launch {
             _isLoadingGenre.value = true
             try {
@@ -1531,12 +1601,13 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         }
         viewModelScope.launch {
             _isLoadingTrack.value = true
+            armLoadingTrackWatchdog()
             val tracks = repository.getPlaylistOrBrowseTracks(item.browseId, item.playlistId)
                 .filter { !it.isCollection && !it.isArtistProfile }
             if (tracks.isNotEmpty()) {
                 playTrack(tracks.first(), tracks)
             } else {
-                _isLoadingTrack.value = false
+                releaseLoadingTrack()
                 openBrowseItemDetails(item)
             }
         }
@@ -1561,6 +1632,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         val activeTrack = if (track.isFavorite != isFav) track.copy(isFavorite = isFav) else track
         _currentTrack.value = activeTrack
         _isLoadingTrack.value = true
+        armLoadingTrackWatchdog()
         _playbackPosition.value = 0L
         anchorPosition = 0L
         val now = SystemClock.elapsedRealtime()
@@ -1637,7 +1709,11 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     fun skipNext(userInitiated: Boolean = true, isErrorRecovery: Boolean = false) {
         val controller = mediaController
         if (controller != null && controller.isCommandAvailable(Player.COMMAND_SEEK_TO_NEXT)) {
+            /* A deliberate user skip clears the failure streak so a transient*/
+            /* error burst can never permanently lock auto-advance.*/
+            if (userInitiated) queueManager.resetErrorCount()
             _isLoadingTrack.value = true
+            armLoadingTrackWatchdog()
             controller.seekToNext()
         } else {
             val fallbackNext = queueManager.getNextTrack(userInitiated = userInitiated, isErrorRecovery = isErrorRecovery)
@@ -1646,6 +1722,28 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             }
             triggerServicePlayCurrent()
         }
+    }
+
+    private var loadingTrackWatchdogJob: Job? = null
+
+    /* Watchdog: the service may legitimately fail to resolve any next track*/
+    /* (radio and trending empty). Without this the skip spinner would stay*/
+    /* visible forever, so it self-releases and logs after the timeout.*/
+    private fun armLoadingTrackWatchdog() {
+        loadingTrackWatchdogJob?.cancel()
+        loadingTrackWatchdogJob = viewModelScope.launch {
+            delay(LOADING_TRACK_TIMEOUT_MS)
+            if (_isLoadingTrack.value) {
+                Log.w("KuroVM", "Loading-track spinner timed out; releasing it")
+                _isLoadingTrack.value = false
+            }
+        }
+    }
+
+    private fun releaseLoadingTrack() {
+        loadingTrackWatchdogJob?.cancel()
+        loadingTrackWatchdogJob = null
+        _isLoadingTrack.value = false
     }
 
     fun skipPrevious() {
@@ -1680,7 +1778,9 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun toggleFavorite(track: Track) {
-        val currentFavs = _favorites.value.toMutableList()
+        val previousFavs = _favorites.value
+        val previousFavoriteFlag = track.isFavorite
+        val currentFavs = previousFavs.toMutableList()
         val exists = currentFavs.any { it.id == track.id }
         val newLikeState = !exists
         if (exists) {
@@ -1704,9 +1804,45 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
+        /* Track the optimistic like so a server-authoritative sync does not*/
+        /* delete it before the write is confirmed (and so a failed write can*/
+        /* be reverted instead of leaving one-way local state).*/
+        if (newLikeState) pendingLikedIds.add(track.id) else pendingLikedIds.remove(track.id)
+
         viewModelScope.launch(Dispatchers.IO) {
-            repository.setTrackLikeStatus(track.id, isLiked = newLikeState)
-            repository.invalidateHomeCache()
+            val loggedIn = com.ayashii.kuro.data.auth.AuthManager.getInstance().isLoggedIn()
+            val success = runCatching {
+                repository.setTrackLikeStatus(track.id, isLiked = newLikeState)
+            }.getOrDefault(false)
+            if (success) {
+                if (newLikeState) confirmedLikedIds.add(track.id) else confirmedLikedIds.remove(track.id)
+                pendingLikedIds.remove(track.id)
+                repository.invalidateHomeCache()
+            } else {
+                pendingLikedIds.remove(track.id)
+                /* Only roll back when a real remote account exists: local-only*/
+                /* favorites (logged out) must keep working offline.*/
+                if (loggedIn) {
+                    withContext(Dispatchers.Main.immediate) {
+                        val reverted = _favorites.value.filterNot { it.id == track.id }.toMutableList()
+                        if (previousFavoriteFlag || previousFavs.any { it.id == track.id }) {
+                            val restored = previousFavs.firstOrNull { it.id == track.id }
+                                ?: track.copy(isFavorite = true)
+                            reverted.add(0, restored)
+                        }
+                        _favorites.value = reverted
+                        saveStoredFavorites(reverted) { syncWidgetState() }
+                        val cur = _currentTrack.value
+                        if (cur != null && cur.id == track.id) {
+                            val restoredFlag = reverted.any { it.id == track.id }
+                            val undoTrack = cur.copy(isFavorite = restoredFlag)
+                            _currentTrack.value = undoTrack
+                            queueManager.updateCurrentTrack(undoTrack)
+                        }
+                    }
+                    Log.w("KuroVM", "Reverted favorite toggle for ${track.id}: server write failed")
+                }
+            }
         }
     }
 
@@ -1716,34 +1852,43 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     fun syncLikedSongs() {
         viewModelScope.launch {
-            val liked = repository.getLikedTracks()
-            if (liked.isNotEmpty()) {
-                val currentFavs = _favorites.value.toMutableList()
-                val existingById = currentFavs.associateBy { it.id }.toMutableMap()
-                val merged = mutableListOf<Track>()
-                val seen = HashSet<String>()
-                for (track in liked) {
-                    if (seen.add(track.id)) {
-                        val existing = existingById[track.id]
-                        val dur = if (track.durationSeconds > 0L) track.durationSeconds else (existing?.durationSeconds ?: 0L)
-                        merged.add(track.copy(durationSeconds = dur, isFavorite = true))
-                    }
+            val liked = runCatching { repository.getLikedTracks() }.getOrNull() ?: return@launch
+            /* An empty remote response may be a failed/partial fetch; treating it*/
+            /* as truth would wipe every favorite, so keep local state untouched.*/
+            if (liked.isEmpty()) return@launch
+            val remoteIds = liked.mapTo(HashSet()) { it.id }
+            val currentFavs = _favorites.value
+            val existingById = currentFavs.associateBy { it.id }
+            val merged = mutableListOf<Track>()
+            val seen = HashSet<String>()
+            for (track in liked) {
+                if (seen.add(track.id)) {
+                    val existing = existingById[track.id]
+                    val dur = if (track.durationSeconds > 0L) track.durationSeconds else (existing?.durationSeconds ?: 0L)
+                    merged.add(track.copy(durationSeconds = dur, isFavorite = true))
                 }
-                for (localTrack in currentFavs) {
-                    if (seen.add(localTrack.id)) {
-                        merged.add(localTrack.copy(isFavorite = true))
-                    }
+            }
+            /* Server is the source of truth for removal: drop local favorites the*/
+            /* account no longer likes, but never drop an optimistic like that is*/
+            /* still awaiting confirmation (pending) or confirmed locally.*/
+            for (localTrack in currentFavs) {
+                if (localTrack.id in remoteIds) continue
+                if (localTrack.id in pendingLikedIds) {
+                    if (seen.add(localTrack.id)) merged.add(localTrack.copy(isFavorite = true))
+                    continue
                 }
-                _favorites.value = merged
-                saveStoredFavorites(merged)
-                val cur = _currentTrack.value
-                if (cur != null) {
-                    val isFav = merged.any { it.id == cur.id }
-                    if (cur.isFavorite != isFav) {
-                        val updated = cur.copy(isFavorite = isFav)
-                        _currentTrack.value = updated
-                        queueManager.updateCurrentTrack(updated)
-                    }
+                confirmedLikedIds.remove(localTrack.id)
+            }
+            confirmedLikedIds.retainAll(remoteIds)
+            _favorites.value = merged
+            saveStoredFavorites(merged)
+            val cur = _currentTrack.value
+            if (cur != null) {
+                val isFav = merged.any { it.id == cur.id }
+                if (cur.isFavorite != isFav) {
+                    val updated = cur.copy(isFavorite = isFav)
+                    _currentTrack.value = updated
+                    queueManager.updateCurrentTrack(updated)
                 }
             }
         }

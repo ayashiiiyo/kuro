@@ -39,10 +39,13 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -82,8 +85,14 @@ fun PlaylistDetailSheet(
     val colors = KuroAppTheme.colors
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
-    var isSavedToLibrary by remember(details.title) { mutableStateOf(false) }
-    var isBatchDownloading by remember(details.title) { mutableStateOf(false) }
+    /* Keyed by a stable identity, not the display title: two different mixes can
+       share a title and would otherwise inherit each other's saved/downloaded
+       check state. */
+    val detailsKey = details.browseId ?: details.playlistId ?: details.title
+    var isSavedToLibrary by remember(detailsKey) { mutableStateOf(false) }
+    var isBatchDownloading by remember(detailsKey) { mutableStateOf(false) }
+    val downloadProgressState = viewModel.downloadProgress.collectAsState()
+    val downloadErrorsState = viewModel.downloadErrors.collectAsState()
 
     BackHandler {
         onDismiss()
@@ -91,6 +100,21 @@ fun PlaylistDetailSheet(
 
     val heroThumb = details.thumbnailUrl.ifBlank {
         details.tracks.firstOrNull()?.thumbnailUrlForDisplay(512).orEmpty()
+    }
+    /* The batch check mark is tied to live progress: it clears as soon as none
+       of the queued tracks (nor any rejected one) are still pending, so a stuck
+       tick can never outlive the download it represents. */
+    LaunchedEffect(detailsKey, isBatchDownloading) {
+        if (isBatchDownloading) {
+            val watchedIds = details.tracks.take(25).map { it.id }
+            snapshotFlow {
+                val progress = downloadProgressState.value
+                val errors = downloadErrorsState.value
+                watchedIds.none { id -> progress.containsKey(id) || errors.containsKey(id) }
+            }.collect { allSettled ->
+                if (allSettled) isBatchDownloading = false
+            }
+        }
     }
     val dominant = rememberDynamicDominantColor(heroThumb, colors.card)
     val topGlow = remember(dominant, colors.isDark, colors.background) {
