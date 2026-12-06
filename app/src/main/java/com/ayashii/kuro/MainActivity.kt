@@ -21,6 +21,7 @@ import androidx.compose.animation.AnimatedVisibilityScope
 import androidx.compose.animation.ExperimentalSharedTransitionApi
 import androidx.compose.animation.SharedTransitionLayout
 import androidx.compose.animation.SharedTransitionScope
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -68,6 +69,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -107,6 +109,7 @@ import com.ayashii.kuro.ui.theme.KuroAppTheme
 import com.ayashii.kuro.ui.theme.KuroMotion as ThemeKuroMotion
 import com.ayashii.kuro.ui.theme.KuroTheme
 import com.ayashii.kuro.viewmodel.MusicViewModel
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
@@ -306,6 +309,16 @@ fun MainAppScreen(viewModel: MusicViewModel, onPageChanged: (Int) -> Unit = {}) 
         BackHandler(enabled = !isExpanded && activeBrowseDetails == null && pagerState.currentPage != 0) {
             navigateToPage(0)
         }
+        val navHaptic = LocalHapticFeedback.current
+        LaunchedEffect(pagerState) {
+            var previousPage = pagerState.currentPage
+            snapshotFlow { pagerState.currentPage }.collectLatest { page ->
+                if (page != previousPage) {
+                    navHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    previousPage = page
+                }
+            }
+        }
         /**
          * Declared after the pager fallback so the expanded-player collapse still
          * beats it, but before the Scaffold content so sheet/screen handlers
@@ -361,11 +374,22 @@ fun MainAppScreen(viewModel: MusicViewModel, onPageChanged: (Int) -> Unit = {}) 
                         val density = LocalDensity.current
                         val tabWidthDp = maxWidth / navItems.size
                         val tabWidthPx = with(density) { tabWidthDp.toPx() }
-                        val pillColor = if (colors.isDark) {
-                            Color.White.copy(alpha = 0.11f)
-                        } else {
-                            Color.Black.copy(alpha = 0.07f)
-                        }
+                        val pillColor by animateColorAsState(
+                            targetValue = if (colors.isDark) {
+                                Color.White.copy(alpha = 0.11f)
+                            } else {
+                                Color.Black.copy(alpha = 0.07f)
+                            },
+                            animationSpec = tween(220),
+                            label = "nav_pill_color"
+                        )
+                        val livePage = (pagerState.currentPage + pagerState.currentPageOffsetFraction)
+                            .coerceIn(0f, (navItems.size - 1).toFloat())
+                        val animatedPage by animateFloatAsState(
+                            targetValue = livePage,
+                            animationSpec = KuroFlowEngine.fluidSpring(),
+                            label = "nav_pill_page"
+                        )
 
                         /* ColorOS 17-style Floating Island sliding active pill*/
                         Box(
@@ -373,9 +397,7 @@ fun MainAppScreen(viewModel: MusicViewModel, onPageChanged: (Int) -> Unit = {}) 
                                 .width(tabWidthDp)
                                 .fillMaxHeight()
                                 .graphicsLayer {
-                                    val livePage = (pagerState.currentPage + pagerState.currentPageOffsetFraction)
-                                        .coerceIn(0f, (navItems.size - 1).toFloat())
-                                    translationX = livePage * tabWidthPx
+                                    translationX = animatedPage * tabWidthPx
                                 }
                                 .padding(horizontal = 6.dp, vertical = 2.dp)
                                 .clip(RoundedCornerShape(18.dp))
@@ -399,6 +421,11 @@ fun MainAppScreen(viewModel: MusicViewModel, onPageChanged: (Int) -> Unit = {}) 
                                     animationSpec = KuroFlowEngine.elasticSpring(),
                                     label = "nav_item_scale"
                                 )
+                                val itemColor by animateColorAsState(
+                                    targetValue = if (selected) colors.textPrimary else colors.textMuted,
+                                    animationSpec = tween(200),
+                                    label = "nav_item_color"
+                                )
                                 val interactionSource = remember { MutableInteractionSource() }
                                 Column(
                                     modifier = Modifier
@@ -418,7 +445,7 @@ fun MainAppScreen(viewModel: MusicViewModel, onPageChanged: (Int) -> Unit = {}) 
                                     Icon(
                                         imageVector = screen.icon,
                                         contentDescription = stringResource(screen.titleRes),
-                                        tint = if (selected) colors.textPrimary else colors.textMuted,
+                                        tint = itemColor,
                                         modifier = Modifier
                                             .size(22.dp)
                                             .graphicsLayer {
@@ -432,7 +459,7 @@ fun MainAppScreen(viewModel: MusicViewModel, onPageChanged: (Int) -> Unit = {}) 
                                         text = stringResource(screen.titleRes),
                                         fontSize = 11.sp,
                                         fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                        color = if (selected) colors.textPrimary else colors.textMuted,
+                                        color = itemColor,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                         modifier = Modifier.graphicsLayer {

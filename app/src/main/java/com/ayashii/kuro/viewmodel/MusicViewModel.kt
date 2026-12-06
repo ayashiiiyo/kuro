@@ -1178,21 +1178,11 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                     sec
                 }
             }
-        val rotatedServerTail = if (rotateTop && remainingServerShelves.size > 2) {
-            rotateListBy(remainingServerShelves, cycle)
-        } else {
-            remainingServerShelves
-        }
 
-        /* 8. Assemble Dynamic Living Feed (Alternates Top Anchor & Mid-Feed Rotation) */
+        /* 8. Assemble Dynamic Living Feed (stable shelf order, rotation only inside shelves) */
         val assembled = ArrayList<HomeSection>()
-        if (cycle % 2 == 0) {
-            if (speedDialSection != null) assembled.add(speedDialSection)
-            if (quickPicksSection != null) assembled.add(quickPicksSection)
-        } else {
-            if (quickPicksSection != null) assembled.add(quickPicksSection)
-            if (speedDialSection != null) assembled.add(speedDialSection)
-        }
+        if (speedDialSection != null) assembled.add(speedDialSection)
+        if (quickPicksSection != null) assembled.add(quickPicksSection)
 
         val midDynamicPool = listOfNotNull(
             listenAgainSection,
@@ -1200,12 +1190,11 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             timeSection,
             forgottenSection
         )
-        val rotatedMidDynamic = rotateListBy(midDynamicPool, cycle)
 
-        val maxLen = maxOf(rotatedMidDynamic.size, rotatedServerTail.size)
+        val maxLen = maxOf(midDynamicPool.size, remainingServerShelves.size)
         for (i in 0 until maxLen) {
-            if (i < rotatedMidDynamic.size) assembled.add(rotatedMidDynamic[i])
-            if (i < rotatedServerTail.size) assembled.add(rotatedServerTail[i])
+            if (i < midDynamicPool.size) assembled.add(midDynamicPool[i])
+            if (i < remainingServerShelves.size) assembled.add(remainingServerShelves[i])
         }
 
         return assembled.distinctBy { "${it.layoutType}_${it.title.trim().lowercase()}" }

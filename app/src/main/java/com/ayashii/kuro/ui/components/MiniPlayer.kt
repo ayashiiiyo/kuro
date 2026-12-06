@@ -370,7 +370,10 @@ fun MiniPlayer(
                 /* paused (1.0 -> 0.92 handled on artwork below); the icon itself*/
                 /* morphs play <-> pause inside the same button.*/
                 IconButton(
-                    onClick = onPlayPauseClick,
+                    onClick = {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onPlayPauseClick()
+                    },
                     modifier = Modifier.size(40.dp)
                 ) {
                     AnimatedContent(

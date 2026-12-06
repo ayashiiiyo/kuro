@@ -233,6 +233,8 @@ suite.assert_true(
 )
 
 home_screen = suite.read_file("app/src/main/java/com/ayashii/kuro/ui/screens/HomeScreen.kt")
+home_cards = suite.read_file("app/src/main/java/com/ayashii/kuro/ui/screens/HomeCards.kt")
+home_sections = suite.read_file("app/src/main/java/com/ayashii/kuro/ui/screens/HomeSections.kt")
 ui03_check = ('BackHandler(enabled = selectedGenre != "Semua")' in home_screen or 'BackHandler(enabled = !isPlayerExpanded && selectedGenre != "Semua")' in home_screen) and "selectedGenre = " in home_screen
 suite.assert_true(
     ui03_check,
@@ -777,8 +779,8 @@ suite.assert_true(
 )
 
 bug01_check = (
-    "formatMixBadgeLabel" in home_screen
-    and "track.artist.take(12)" not in home_screen
+    "formatMixBadgeLabel" in home_cards
+    and "track.artist.take(12)" not in home_cards
     and "getRadioTracks(track.id)" in service
 )
 suite.assert_true(
