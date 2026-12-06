@@ -74,6 +74,7 @@ import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -452,6 +453,7 @@ fun FullScreenLyricsSheet(
                     .weight(1f)
                     .onSizeChanged { lyricsViewportPx = it.height }
             ) {
+                val viewportMaxHeight = maxHeight
                 Box(
                     modifier = Modifier.fillMaxSize()
                 ) {
@@ -467,8 +469,8 @@ fun FullScreenLyricsSheet(
                             )
                         }
                     } else {
-                        val topFadeHeight = maxHeight * 0.18f
-                        val bottomFadeHeight = maxHeight * 0.16f
+                        val topFadeHeight = viewportMaxHeight * 0.18f
+                        val bottomFadeHeight = viewportMaxHeight * 0.16f
 
                         LazyColumn(
                             state = listState,
@@ -477,7 +479,7 @@ fun FullScreenLyricsSheet(
                                 .graphicsLayer { alpha = 1f },
                             contentPadding = PaddingValues(
                                 top = 12.dp,
-                                bottom = maxHeight * ACTIVE_LINE_LANDING_FRACTION + 48.dp
+                                bottom = viewportMaxHeight * ACTIVE_LINE_LANDING_FRACTION + 48.dp
                             )
                         ) {
                             itemsIndexed(

@@ -404,6 +404,7 @@ fun YtmMusicCard(
                 .background(colors.card)
                 .border(1.dp, colors.border.copy(alpha = 0.35f), shape)
         ) {
+            Box(modifier = Modifier.fillMaxSize()) {
             AsyncImage(
                 model = track.thumbnailUrlForDisplay(512),
                 contentDescription = track.title,
@@ -488,6 +489,7 @@ fun YtmMusicCard(
                         modifier = Modifier.size(18.dp)
                     )
                 }
+            }
             }
         }
 
