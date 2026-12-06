@@ -329,24 +329,13 @@ fun HomeScreen(
                         animationSpec = MotionTokens.fastEffects(),
                         label = "home_chip_content"
                     )
-                    val chipScale by animateFloatAsState(
-                        targetValue = if (isSelected) 1.04f else 1f,
-                        animationSpec = MotionTokens.fastSpring(),
-                        label = "home_chip_scale"
-                    )
-                    val chipInteraction = remember { MutableInteractionSource() }
                     Box(
                         modifier = Modifier
-                            .kuroElasticPress(chipInteraction, pressedScale = 0.92f)
-                            .graphicsLayer {
-                                scaleX = chipScale
-                                scaleY = chipScale
-                            }
-                            .clip(CircleShape)
+                            .height(32.dp)
+                            .clip(RoundedCornerShape(8.dp))
                             .background(chipBg)
-                            .border(1.dp, chipBorder, CircleShape)
-                            .clickable(interactionSource = chipInteraction, indication = null) {
-                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            .border(1.dp, chipBorder, RoundedCornerShape(8.dp))
+                            .clickable {
                                 if (isResetChip || isSelected) {
                                     if (selectedGenre != "Semua") {
                                         selectedGenre = "Semua"
@@ -359,7 +348,7 @@ fun HomeScreen(
                                     viewModel.loadGenreTracks(genreKey)
                                 }
                             }
-                            .padding(horizontal = if (isResetChip) 10.dp else 14.dp, vertical = 7.dp),
+                            .padding(horizontal = if (isResetChip) 10.dp else 14.dp),
                         contentAlignment = Alignment.Center
                     ) {
                         if (isResetChip) {

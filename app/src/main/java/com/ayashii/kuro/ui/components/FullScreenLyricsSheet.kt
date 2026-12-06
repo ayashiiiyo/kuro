@@ -99,19 +99,16 @@ import com.ayashii.kuro.ui.theme.rememberDynamicDominantColor
 import com.ayashii.kuro.viewmodel.MusicViewModel
 import kotlinx.coroutines.delay
 
-private const val MANUAL_SCROLL_PAUSE_MS = 4000L
+private const val MANUAL_SCROLL_PAUSE_MS = 2500L
 
 private const val ACTIVE_LINE_LANDING_FRACTION = 0.5f
 
-private const val ACTIVE_FONT_SP = 26f
-private const val IDLE_FONT_SP = 18f
-private const val TRANSLATION_FONT_SP = 13.5f
+private const val LINE_FONT_SP = 20f
+private const val TRANSLATION_FONT_SP = 13f
 
-private val ACTIVE_SLOT_HEIGHT = 72.dp
-private val TRANSLATION_SLOT_HEIGHT = 26.dp
-private val LINE_GAP = 18.dp
+private val APPROX_LINE_BLOCK = 46.dp
 
-private const val LINE_FADE_MS = 260
+private const val LINE_FADE_MS = 320
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -245,7 +242,7 @@ fun FullScreenLyricsSheet(
         val userPaused = lastUserScrollAtMs != 0L &&
             SystemClock.elapsedRealtime() - lastUserScrollAtMs < MANUAL_SCROLL_PAUSE_MS
         if (userPaused || listState.isScrollInProgress) return@LaunchedEffect
-        val approxBlockPx = with(density) { (ACTIVE_SLOT_HEIGHT + TRANSLATION_SLOT_HEIGHT + LINE_GAP).toPx() }
+        val approxBlockPx = with(density) { APPROX_LINE_BLOCK.toPx() }
         val centerOffset = (lyricsViewportPx * ACTIVE_LINE_LANDING_FRACTION - approxBlockPx / 2f)
             .toInt()
             .coerceAtLeast(0)
@@ -476,6 +473,7 @@ fun FullScreenLyricsSheet(
                             state = listState,
                             modifier = Modifier
                                 .fillMaxSize()
+                                .padding(horizontal = 20.dp)
                                 .graphicsLayer { alpha = 1f },
                             contentPadding = PaddingValues(
                                 top = 12.dp,
@@ -632,23 +630,17 @@ private fun LyricRow(
     val targetAlpha = when {
         !isSynced -> 0.92f
         isActive -> 1f
-        absDistance == 1 -> 0.68f
-        absDistance == 2 -> 0.46f
-        absDistance == 3 -> 0.30f
-        absDistance == 4 -> 0.18f
-        else -> 0.10f
+        absDistance == 1 -> 0.72f
+        absDistance == 2 -> 0.5f
+        absDistance == 3 -> 0.32f
+        absDistance == 4 -> 0.2f
+        else -> 0.12f
     }
 
-    val idleAlpha by animateFloatAsState(
-        targetValue = if (isActive) 0f else targetAlpha,
+    val lineAlpha by animateFloatAsState(
+        targetValue = targetAlpha,
         animationSpec = tween(LINE_FADE_MS, easing = FastOutSlowInEasing),
-        label = "lyrics_idle_alpha"
-    )
-
-    val activeAlpha by animateFloatAsState(
-        targetValue = if (isActive) 1f else 0f,
-        animationSpec = tween(LINE_FADE_MS, easing = FastOutSlowInEasing),
-        label = "lyrics_active_alpha"
+        label = "lyrics_line_alpha"
     )
 
     val textColor by animateColorAsState(
@@ -670,70 +662,48 @@ private fun LyricRow(
         label = "lyrics_translation_alpha"
     )
 
-    val verticalPadding = 4.dp
-    val textAlign = TextAlign.Center
     val rowModifier = Modifier
         .fillMaxWidth()
-        .clip(RoundedCornerShape(14.dp))
+        .clip(RoundedCornerShape(10.dp))
         .clickable(enabled = isSynced) {
             onClick()
         }
-        .padding(horizontal = 8.dp, vertical = verticalPadding)
+        .padding(horizontal = 8.dp, vertical = 5.dp)
 
     Column(
         modifier = rowModifier,
-        horizontalAlignment = Alignment.CenterHorizontally
+        horizontalAlignment = Alignment.Start
     ) {
-        Box(
+        Text(
+            text = line.text,
+            fontSize = LINE_FONT_SP.sp,
+            fontWeight = FontWeight.Medium,
+            color = textColor,
+            lineHeight = 28.sp,
+            textAlign = TextAlign.Start,
+            maxLines = 3,
+            overflow = TextOverflow.Ellipsis,
             modifier = Modifier
-                .height(ACTIVE_SLOT_HEIGHT)
-                .fillMaxWidth(),
-            contentAlignment = Alignment.Center
-        ) {
-            Text(
-                text = line.text,
-                fontSize = IDLE_FONT_SP.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = textColor,
-                lineHeight = 22.sp,
-                textAlign = textAlign,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.graphicsLayer { alpha = idleAlpha }
-            )
-            Text(
-                text = line.text,
-                fontSize = ACTIVE_FONT_SP.sp,
-                fontWeight = FontWeight.Bold,
-                color = colors.textPrimary,
-                lineHeight = 32.sp,
-                textAlign = textAlign,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.graphicsLayer { alpha = activeAlpha }
-            )
-        }
+                .fillMaxWidth()
+                .graphicsLayer { alpha = lineAlpha }
+        )
         if (!line.translation.isNullOrBlank()) {
-            Box(
+            Text(
+                text = line.translation.orEmpty(),
+                fontSize = TRANSLATION_FONT_SP.sp,
+                fontWeight = FontWeight.Medium,
+                color = colors.textMuted,
+                lineHeight = 17.sp,
+                textAlign = TextAlign.Start,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
                 modifier = Modifier
-                    .height(TRANSLATION_SLOT_HEIGHT)
-                    .fillMaxWidth(),
-                contentAlignment = Alignment.Center
-            ) {
-                Text(
-                    text = line.translation.orEmpty(),
-                    fontSize = TRANSLATION_FONT_SP.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = colors.textMuted,
-                    lineHeight = 17.sp,
-                    textAlign = textAlign,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.graphicsLayer { alpha = translationAlpha }
-                )
-            }
+                    .fillMaxWidth()
+                    .padding(top = 2.dp)
+                    .graphicsLayer { alpha = translationAlpha }
+            )
         }
-        Spacer(modifier = Modifier.height(LINE_GAP))
+        Spacer(modifier = Modifier.height(10.dp))
     }
 }
 

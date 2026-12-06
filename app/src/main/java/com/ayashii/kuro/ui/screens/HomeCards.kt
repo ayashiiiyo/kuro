@@ -135,67 +135,39 @@ private fun formatMixBadgeLabel(artist: String): String {
     }
 }
 
-@Composable
-private fun rememberPlayingPulse(): Float {
-    val reducedMotion = rememberReducedMotion()
-    val transition = rememberInfiniteTransition(label = "home_playing_pulse")
-    val pulse by transition.animateFloat(
-        initialValue = 1f,
-        targetValue = 1.1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(680, easing = LinearEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "home_playing_pulse_scale"
-    )
-    return if (reducedMotion) 1f else pulse
-}
-
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun SpeedDialGridPage(
     tracks: List<Track>,
     currentTrackId: String?,
-    isFirstPage: Boolean = false,
     onTrackClick: (Track) -> Unit,
     onLongClick: (Track) -> Unit
 ) {
     val colors = KuroAppTheme.colors
-    val rows = tracks.chunked(2)
+    val rows = tracks.chunked(3)
     Column(
         modifier = Modifier.width(328.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        rows.forEachIndexed { rIdx, rowItems ->
+        rows.forEachIndexed { _, rowItems ->
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                rowItems.forEachIndexed { cIdx, track ->
+                rowItems.forEach { track ->
                     val isPlaying = currentTrackId == track.id
-                    val isHighlighted = isPlaying || (isFirstPage && rIdx == 0 && cIdx == 0 && currentTrackId == null)
-                    val tileBorder by animateColorAsState(
-                        targetValue = if (isHighlighted) colors.accent else colors.border.copy(alpha = 0.35f),
-                        animationSpec = MotionTokens.fastEffects(),
-                        label = "sd_tile_border"
-                    )
-                    val tileBorderWidth by animateDpAsState(
-                        targetValue = if (isHighlighted) 1.6.dp else 1.dp,
-                        animationSpec = MotionTokens.fastSpring(),
-                        label = "sd_tile_border_width"
-                    )
+                    val tileShape = if (track.isArtistProfile) CircleShape else RoundedCornerShape(10.dp)
                     val tileInteraction = remember { MutableInteractionSource() }
                     Box(
                         modifier = Modifier
                             .weight(1f)
                             .height(106.dp)
-                            .kuroElasticPress(tileInteraction, pressedScale = 0.94f)
-                            .clip(RoundedCornerShape(10.dp))
+                            .clip(tileShape)
                             .background(colors.card)
                             .border(
-                                tileBorderWidth,
-                                tileBorder,
-                                RoundedCornerShape(10.dp)
+                                if (isPlaying) 1.6.dp else 1.dp,
+                                if (isPlaying) PureWhite else colors.border.copy(alpha = 0.35f),
+                                tileShape
                             )
                             .combinedClickable(
                                 interactionSource = tileInteraction,
@@ -224,15 +196,26 @@ internal fun SpeedDialGridPage(
                             text = track.title,
                             style = Typography.labelSmall.copy(fontWeight = FontWeight.SemiBold, fontSize = 11.sp),
                             color = PureWhite,
-                            maxLines = 1,
+                            maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier
                                 .align(Alignment.BottomStart)
-                                .padding(horizontal = 7.dp, vertical = 6.dp)
+                                .padding(start = 7.dp, end = 18.dp, bottom = 6.dp, top = 6.dp)
                         )
+                        if (track.isCollection || track.isArtistProfile) {
+                            Icon(
+                                imageVector = Icons.Default.KeyboardArrowRight,
+                                contentDescription = null,
+                                tint = PureWhite.copy(alpha = 0.85f),
+                                modifier = Modifier
+                                    .align(Alignment.BottomEnd)
+                                    .padding(end = 4.dp, bottom = 4.dp)
+                                    .size(14.dp)
+                            )
+                        }
                     }
                 }
-                repeat((2 - rowItems.size).coerceAtLeast(0)) {
+                repeat((3 - rowItems.size).coerceAtLeast(0)) {
                     Spacer(modifier = Modifier.weight(1f))
                 }
             }
@@ -422,7 +405,6 @@ fun YtmMusicCard(
                 label = "card_playing_scale"
             )
             if (overlayAlpha > 0.001f) {
-                val playingPulse = if (isPlaying) rememberPlayingPulse() else 1f
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
@@ -438,12 +420,7 @@ fun YtmMusicCard(
                         painter = painterResource(R.drawable.ic_kuro_play),
                         contentDescription = "Playing",
                         tint = PureWhite,
-                        modifier = Modifier
-                            .size(32.dp)
-                            .graphicsLayer {
-                                scaleX = playingPulse
-                                scaleY = playingPulse
-                            }
+                        modifier = Modifier.size(32.dp)
                     )
                 }
             }
@@ -568,7 +545,6 @@ internal fun HomeCompactTrackRow(
                 modifier = Modifier.fillMaxSize()
             )
             if (isPlaying) {
-                val playingPulse = rememberPlayingPulse()
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
@@ -579,12 +555,7 @@ internal fun HomeCompactTrackRow(
                         painter = painterResource(R.drawable.ic_kuro_play),
                         contentDescription = "Playing",
                         tint = PureWhite,
-                        modifier = Modifier
-                            .size(20.dp)
-                            .graphicsLayer {
-                                scaleX = playingPulse
-                                scaleY = playingPulse
-                            }
+                        modifier = Modifier.size(20.dp)
                     )
                 }
             }

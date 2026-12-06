@@ -232,12 +232,11 @@ internal fun HomeShelvesColumn(
                     val isSongShelf = layoutType == HomeSectionType.COMPACT_COLUMNS || playableSongs.size == section.tracks.size
                     val actionLabel = if (isSongShelf && playableSongs.isNotEmpty()) {
                         stringResource(R.string.home_play_all)
-                    } else if (section.tracks.isNotEmpty()) {
-                        "More"
                     } else null
                     HomeSectionHeader(
                         title = section.title,
                         actionText = actionLabel,
+                        showChevron = !isSongShelf && section.tracks.isNotEmpty(),
                         onActionClick = {
                             if (isSongShelf && playableSongs.isNotEmpty()) {
                                 onPlayImmediately(playableSongs.first(), playableSongs)
@@ -297,7 +296,7 @@ internal fun HomeShelvesColumn(
 
                 HomeSectionType.SPEED_DIAL -> {
                     item(key = "sec_speed_${idx}_${section.title}") {
-                        val pages = remember(section.tracks) { section.tracks.chunked(6) }
+                        val pages = remember(section.tracks) { section.tracks.take(27).chunked(9) }
                         val rowState = rememberLazyListState()
                         val snapFling = rememberSnapFlingBehavior(lazyListState = rowState)
                         val activePageIdx by remember {
@@ -319,7 +318,6 @@ internal fun HomeShelvesColumn(
                                             SpeedDialGridPage(
                                                 tracks = pages[pIdx],
                                                 currentTrackId = currentTrackId,
-                                                isFirstPage = pIdx == 0,
                                                 onTrackClick = { t -> onItemTap(t, section.tracks) },
                                                 onLongClick = { t ->
                                                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -339,15 +337,10 @@ internal fun HomeShelvesColumn(
                                     val colors = KuroAppTheme.colors
                                     pages.indices.forEach { dotIdx ->
                                         val isCurrentDot = dotIdx == activePageIdx
-                                        val dotWidth by animateDpAsState(
-                                            targetValue = if (isCurrentDot) 16.dp else 6.dp,
-                                            animationSpec = MotionTokens.fastSpring(),
-                                            label = "sd_dot_w_$dotIdx"
-                                        )
                                         Box(
                                             modifier = Modifier
                                                 .padding(horizontal = 3.dp)
-                                                .width(dotWidth)
+                                                .width(6.dp)
                                                 .height(6.dp)
                                                 .clip(CircleShape)
                                                 .background(
@@ -618,6 +611,7 @@ private fun SimilarToSectionHeader(
 private fun HomeSectionHeader(
     title: String,
     actionText: String? = null,
+    showChevron: Boolean = false,
     onActionClick: () -> Unit
 ) {
     val colors = KuroAppTheme.colors
@@ -639,15 +633,12 @@ private fun HomeSectionHeader(
         }
         if (!actionText.isNullOrBlank()) {
             Spacer(modifier = Modifier.width(8.dp))
-            val haptic = LocalHapticFeedback.current
             val actionInteraction = remember { MutableInteractionSource() }
             Box(
                 modifier = Modifier
-                    .kuroElasticPress(actionInteraction, pressedScale = 0.93f)
                     .clip(CircleShape)
                     .border(1.dp, colors.border, CircleShape)
                     .clickable(interactionSource = actionInteraction, indication = null) {
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         onActionClick()
                     }
                     .padding(horizontal = 12.dp, vertical = 5.dp)
@@ -658,6 +649,15 @@ private fun HomeSectionHeader(
                     color = colors.textPrimary,
                     maxLines = 1,
                     softWrap = false
+                )
+            }
+        } else if (showChevron) {
+            IconButton(onClick = onActionClick, modifier = Modifier.size(32.dp)) {
+                Icon(
+                    imageVector = Icons.Default.KeyboardArrowRight,
+                    contentDescription = "Open section",
+                    tint = colors.textMuted,
+                    modifier = Modifier.size(22.dp)
                 )
             }
         }
