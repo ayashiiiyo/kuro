@@ -404,7 +404,6 @@ fun YtmMusicCard(
                 .background(colors.card)
                 .border(1.dp, colors.border.copy(alpha = 0.35f), shape)
         ) {
-            Box(modifier = Modifier.fillMaxSize()) {
             AsyncImage(
                 model = track.thumbnailUrlForDisplay(512),
                 contentDescription = track.title,
@@ -412,16 +411,26 @@ fun YtmMusicCard(
                 modifier = Modifier.fillMaxSize()
             )
 
-            AnimatedVisibility(
-                visible = isPlaying,
-                enter = fadeIn(MotionTokens.fastEffects()) +
-                    scaleIn(initialScale = 0.9f, animationSpec = MotionTokens.fastSpring()),
-                exit = fadeOut(MotionTokens.fastEffects()) + scaleOut(targetScale = 0.92f)
-            ) {
-                val playingPulse = rememberPlayingPulse()
+            val overlayAlpha by animateFloatAsState(
+                targetValue = if (isPlaying) 1f else 0f,
+                animationSpec = MotionTokens.fastEffects(),
+                label = "card_playing_alpha"
+            )
+            val overlayScale by animateFloatAsState(
+                targetValue = if (isPlaying) 1f else 0.9f,
+                animationSpec = MotionTokens.fastSpring(),
+                label = "card_playing_scale"
+            )
+            if (overlayAlpha > 0.001f) {
+                val playingPulse = if (isPlaying) rememberPlayingPulse() else 1f
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
+                        .graphicsLayer {
+                            alpha = overlayAlpha
+                            scaleX = overlayScale
+                            scaleY = overlayScale
+                        }
                         .background(PureBlack.copy(alpha = 0.55f)),
                     contentAlignment = Alignment.Center
                 ) {
@@ -489,7 +498,6 @@ fun YtmMusicCard(
                         modifier = Modifier.size(18.dp)
                     )
                 }
-            }
             }
         }
 
