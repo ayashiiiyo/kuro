@@ -637,16 +637,15 @@ private fun HomeSectionHeader(
             Box(
                 modifier = Modifier
                     .clip(CircleShape)
-                    .border(1.dp, colors.border, CircleShape)
                     .clickable(interactionSource = actionInteraction, indication = null) {
                         onActionClick()
                     }
-                    .padding(horizontal = 12.dp, vertical = 5.dp)
+                    .padding(horizontal = 10.dp, vertical = 6.dp)
             ) {
                 Text(
                     text = actionText,
-                    style = Typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                    color = colors.textPrimary,
+                    style = Typography.labelLarge.copy(fontWeight = FontWeight.Bold, fontSize = 13.sp),
+                    color = colors.textMuted,
                     maxLines = 1,
                     softWrap = false
                 )

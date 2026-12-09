@@ -109,18 +109,23 @@ jobs:
           VERSION_NAME: ${{ steps.apk.outputs.version }}
         run: |
           cat > RELEASE_NOTES.md <<'EOF'
-          ## Kuro v4.0.6 — Smoother Streaming, Lyrics Redesign & Playback Fixes
+          ## Kuro v4.0.7 — Lyrics Scroll Polish & Cleaner Home
 
-          - **Streaming**:
-            - googlevideo throttling bypass: open-ended streams are now fetched in fixed chunks (yt-dlp style), so tracks no longer buffer slowly mid-song.
           - **Lyrics (Spotify-style)**:
-            - Solid saturated album-colour background with white lyrics; removed blur image layer.
-            - Bigger bold lines, opacity ladder (active / upcoming / sung), wider translation support.
-            - New thin custom seek bar with drag scrubbing replaces the Material3 Slider.
-          - **Playback**:
-            - Stream errors now resume from the position where playback died instead of restarting at 0:00.
-            - If the stream breaks in the last seconds, playback just moves to the next song.
-            - Artwork resolves in parallel with the stream; the cover + background no longer swap a second after playback starts.
+            - New animated intro dots while the song is in its intro or an instrumental gap.
+            - Auto-scroll now lands the active line precisely (pixel-based) instead of jumping by item.
+            - Edge fades are drawn as a mask on the list itself — no more visible dark rectangles on the gradient.
+            - Inactive lines scale down slightly; active line pops with a spring.
+            - Background colour now animates smoothly between songs.
+            - Share chip is icon-only; language chip only appears when translation is on (with expand animation).
+            - Chips row scrolls horizontally instead of wrapping.
+          - **Home**:
+            - Genre chips are pill-shaped, slightly taller, with brighter inactive background.
+            - Speed dial tiles: label bolder, no idle border, smaller corner radius.
+            - "See all" action text is bolder and muted, no border.
+            - Account button moved to the left of the top bar.
+            - Bottom navigation: divider and pill removed, dimmer inactive tabs.
+          - **Typography**: labelSmall switched from monospace to Outfit for a cleaner chip look.
           - Published signed release, per-ABI, and debug APKs.
           EOF
           gh release delete "$RELEASE_TAG" --yes --cleanup-tag 2>/dev/null || true
@@ -129,7 +134,7 @@ jobs:
             "${{ steps.apk.outputs.arm64_path }}" \
             "${{ steps.apk.outputs.arm32_path }}" \
             "${{ steps.apk.outputs.debug_path }}" \
-            --title "Kuro $RELEASE_TAG (Smoother Streaming, Lyrics Redesign & Playback Fixes)" \
+            --title "Kuro $RELEASE_TAG (Lyrics Scroll Polish & Cleaner Home)" \
             --notes-file RELEASE_NOTES.md \
             --latest
 

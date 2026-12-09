@@ -341,7 +341,7 @@ fun MainAppScreen(viewModel: MusicViewModel, onPageChanged: (Int) -> Unit = {}) 
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(0.8.dp)
-                            .background(colors.border.copy(alpha = 0.42f))
+                            .background(Color.Transparent)
                     )
                     BoxWithConstraints(
                         modifier = Modifier
@@ -375,11 +375,7 @@ fun MainAppScreen(viewModel: MusicViewModel, onPageChanged: (Int) -> Unit = {}) 
                         val tabWidthDp = maxWidth / navItems.size
                         val tabWidthPx = with(density) { tabWidthDp.toPx() }
                         val pillColor by animateColorAsState(
-                            targetValue = if (colors.isDark) {
-                                Color.White.copy(alpha = 0.11f)
-                            } else {
-                                Color.Black.copy(alpha = 0.07f)
-                            },
+                            targetValue = Color.Transparent,
                             animationSpec = tween(220),
                             label = "nav_pill_color"
                         )
@@ -412,7 +408,7 @@ fun MainAppScreen(viewModel: MusicViewModel, onPageChanged: (Int) -> Unit = {}) 
                             navItems.forEachIndexed { index, screen ->
                                 val selected = pagerState.currentPage == index
                                 val itemAlpha by animateFloatAsState(
-                                    targetValue = if (selected) 1f else 0.56f,
+                                    targetValue = if (selected) 1f else 0.62f,
                                     animationSpec = KuroFlowEngine.snappySpring(),
                                     label = "nav_item_alpha"
                                 )

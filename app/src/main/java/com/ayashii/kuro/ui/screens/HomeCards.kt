@@ -156,7 +156,7 @@ internal fun SpeedDialGridPage(
             ) {
                 rowItems.forEach { track ->
                     val isPlaying = currentTrackId == track.id
-                    val tileShape = if (track.isArtistProfile) CircleShape else RoundedCornerShape(10.dp)
+                    val tileShape = if (track.isArtistProfile) CircleShape else RoundedCornerShape(8.dp)
                     val tileInteraction = remember { MutableInteractionSource() }
                     Box(
                         modifier = Modifier
@@ -164,10 +164,8 @@ internal fun SpeedDialGridPage(
                             .height(106.dp)
                             .clip(tileShape)
                             .background(colors.card)
-                            .border(
-                                if (isPlaying) 1.6.dp else 1.dp,
-                                if (isPlaying) PureWhite else colors.border.copy(alpha = 0.35f),
-                                tileShape
+                            .then(
+                                if (isPlaying) Modifier.border(1.6.dp, PureWhite, tileShape) else Modifier
                             )
                             .combinedClickable(
                                 interactionSource = tileInteraction,
@@ -194,7 +192,7 @@ internal fun SpeedDialGridPage(
                         )
                         Text(
                             text = track.title,
-                            style = Typography.labelSmall.copy(fontWeight = FontWeight.SemiBold, fontSize = 11.sp),
+                            style = Typography.labelSmall.copy(fontWeight = FontWeight.Bold, fontSize = 12.sp, lineHeight = 15.sp),
                             color = PureWhite,
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis,

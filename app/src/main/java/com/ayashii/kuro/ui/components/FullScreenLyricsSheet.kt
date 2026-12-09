@@ -7,13 +7,26 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.expandHorizontally
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkHorizontally
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
@@ -69,6 +82,11 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
@@ -101,6 +119,7 @@ import com.ayashii.kuro.ui.theme.Typography
 import com.ayashii.kuro.ui.theme.rememberDynamicDominantColor
 import com.ayashii.kuro.viewmodel.MusicViewModel
 import kotlinx.coroutines.delay
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 private const val MANUAL_SCROLL_PAUSE_MS = 2500L
@@ -117,8 +136,9 @@ private val APPROX_LINE_BLOCK = 72.dp
 
 /* Opacity ladder (Spotify style): everything stays readable, the line being sung pops.*/
 private const val ALPHA_ACTIVE = 1f
-private const val ALPHA_UPCOMING = 0.62f
-private const val ALPHA_SUNG = 0.36f
+private const val ALPHA_UPCOMING = 0.5f
+private const val ALPHA_SUNG = 0.3f
+private const val SCALE_INACTIVE = 0.94f
 private const val ALPHA_UNSYNCED = 0.95f
 
 private const val LINE_FADE_MS = 320
@@ -142,9 +162,14 @@ fun FullScreenLyricsSheet(
     val dominantColor = rememberDynamicDominantColor(track.thumbnailUrlForDisplay(768))
     /* Solid, saturated album colour with white text on top (like Spotify's lyrics view).*/
     /* Light covers are darkened so white lyrics always have enough contrast.*/
-    val screenColor = remember(dominantColor) {
+    val targetScreenColor = remember(dominantColor) {
         if (dominantColor.luminance() > 0.30f) lerp(dominantColor, Color.Black, 0.55f) else dominantColor
     }
+    val screenColor by animateColorAsState(
+        targetValue = targetScreenColor,
+        animationSpec = tween(700, easing = FastOutSlowInEasing),
+        label = "lyrics_screen_color"
+    )
     val baseBg = screenColor
     val lyricsGradient = remember(screenColor) {
         Brush.verticalGradient(
@@ -265,11 +290,29 @@ fun FullScreenLyricsSheet(
             .coerceAtLeast(0)
         isAutoScrolling = true
         try {
-            val distance = activeIndex - listState.firstVisibleItemIndex
+            /* +1: item 0 of the list is the intro-dots spacer, lyric lines start at 1.*/
+            val itemIndex = activeIndex + 1
+            val distance = itemIndex - listState.firstVisibleItemIndex
             if (distance > 12 || distance < -4) {
-                listState.scrollToItem((activeIndex - 4).coerceAtLeast(0))
+                listState.scrollToItem((itemIndex - 4).coerceAtLeast(0))
             }
-            listState.animateScrollToItem(activeIndex, -centerOffset)
+            val info = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.index == itemIndex }
+            if (info != null) {
+                val targetTop = (lyricsViewportPx * ACTIVE_LINE_LANDING_FRACTION - info.size / 2f)
+                    .coerceAtLeast(0f)
+                val delta = info.offset - targetTop
+                if (abs(delta) > 2f) {
+                    listState.animateScrollBy(
+                        value = delta,
+                        animationSpec = tween(
+                            durationMillis = 560,
+                            easing = CubicBezierEasing(0.2f, 0f, 0f, 1f)
+                        )
+                    )
+                }
+            } else {
+                listState.animateScrollToItem(itemIndex, -centerOffset)
+            }
         } finally {
             isAutoScrolling = false
         }
@@ -473,19 +516,53 @@ fun FullScreenLyricsSheet(
                             }
                         }
                     } else {
-                        val topFadeHeight = 40.dp
-                        val bottomFadeHeight = 72.dp
+                        val topFadeHeight = 36.dp
+                        val bottomFadeHeight = 64.dp
 
                         LazyColumn(
                             state = listState,
                             modifier = Modifier
                                 .fillMaxSize()
-                                .padding(horizontal = 8.dp),
+                                .padding(horizontal = 8.dp)
+                                /* Fade the edges by masking the list itself. Overlay boxes*/
+                                /* painted a visible dark rectangle on the gradient.*/
+                                .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+                                .drawWithContent {
+                                    drawContent()
+                                    val top = topFadeHeight.toPx()
+                                    val bottom = bottomFadeHeight.toPx()
+                                    drawRect(
+                                        brush = Brush.verticalGradient(
+                                            0f to Color.Transparent,
+                                            1f to Color.Black,
+                                            startY = 0f,
+                                            endY = top
+                                        ),
+                                        size = Size(size.width, top),
+                                        blendMode = BlendMode.DstIn
+                                    )
+                                    drawRect(
+                                        brush = Brush.verticalGradient(
+                                            0f to Color.Black,
+                                            1f to Color.Transparent,
+                                            startY = size.height - bottom,
+                                            endY = size.height
+                                        ),
+                                        topLeft = androidx.compose.ui.geometry.Offset(0f, size.height - bottom),
+                                        size = Size(size.width, bottom),
+                                        blendMode = BlendMode.DstIn
+                                    )
+                                },
                             contentPadding = PaddingValues(
-                                top = 16.dp,
+                                top = 8.dp,
                                 bottom = viewportMaxHeight * (1f - ACTIVE_LINE_LANDING_FRACTION) + 48.dp
                             )
                         ) {
+                            item(key = "intro_dots") {
+                                IntroDots(
+                                    visible = sanitizedLyrics.isSynced && activeIndex < 0
+                                )
+                            }
                             itemsIndexed(
                                 items = sanitizedLyrics.lines,
                                 key = { index, item -> "${index}_${item.timeMs}_${item.text.hashCode()}" }
@@ -505,44 +582,20 @@ fun FullScreenLyricsSheet(
                                 Spacer(modifier = Modifier.height(24.dp))
                             }
                         }
-
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(topFadeHeight)
-                                .align(Alignment.TopCenter)
-                                .background(
-                                    Brush.verticalGradient(
-                                        0f to baseBg,
-                                        1f to Color.Transparent
-                                    )
-                                )
-                        )
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(bottomFadeHeight)
-                                .align(Alignment.BottomCenter)
-                                .background(
-                                    Brush.verticalGradient(
-                                        0f to Color.Transparent,
-                                        1f to lerp(screenColor, Color.Black, 0.25f)
-                                    )
-                                )
-                        )
                     }
                 }
             }
 
-            FlowRow(
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
                     .padding(vertical = 10.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                verticalAlignment = Alignment.CenterVertically
             ) {
                 ActionChip(
-                    label = stringResource(R.string.player_share),
+                    label = "",
                     icon = {
                         Icon(
                             imageVector = Icons.Outlined.Share,
@@ -587,12 +640,18 @@ fun FullScreenLyricsSheet(
                         settingsManager.setAutoTranslate(showTranslation)
                     }
                 )
-                ActionChip(
-                    label = currentLyricsLanguage.displayName.substringBefore(" ("),
-                    icon = null,
-                    isActive = false,
-                    onClick = { showLangPickerDialog = true }
-                )
+                AnimatedVisibility(
+                    visible = showTranslation,
+                    enter = fadeIn(tween(220)) + expandHorizontally(tween(260)),
+                    exit = fadeOut(tween(140)) + shrinkHorizontally(tween(200))
+                ) {
+                    ActionChip(
+                        label = currentLyricsLanguage.displayName.substringBefore(" ("),
+                        icon = null,
+                        isActive = false,
+                        onClick = { showLangPickerDialog = true }
+                    )
+                }
             }
 
             LyricsBottomControls(
@@ -646,6 +705,12 @@ private fun LyricRow(
         label = "lyrics_line_alpha"
     )
 
+    val lineScale by animateFloatAsState(
+        targetValue = if (isActive || !isSynced) 1f else SCALE_INACTIVE,
+        animationSpec = spring(dampingRatio = 0.78f, stiffness = 260f),
+        label = "lyrics_line_scale"
+    )
+
     val noRipple = remember { MutableInteractionSource() }
     val rowModifier = Modifier
         .fillMaxWidth()
@@ -655,6 +720,11 @@ private fun LyricRow(
             indication = null
         ) { onClick() }
         .padding(horizontal = 16.dp, vertical = 9.dp)
+        .graphicsLayer {
+            scaleX = lineScale
+            scaleY = lineScale
+            transformOrigin = TransformOrigin(0f, 0.5f)
+        }
 
     Column(
         modifier = rowModifier,
@@ -710,19 +780,21 @@ private fun ActionChip(
             .clip(RoundedCornerShape(20.dp))
             .background(bg)
             .clickable { onClick() }
-            .padding(horizontal = 14.dp, vertical = 8.dp),
+            .padding(horizontal = if (label.isEmpty()) 12.dp else 14.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         if (icon != null) {
             icon()
-            Spacer(modifier = Modifier.width(6.dp))
+            if (label.isNotEmpty()) Spacer(modifier = Modifier.width(6.dp))
         }
-        Text(
-            text = label,
-            style = Typography.labelMedium.copy(fontSize = 12.sp, fontWeight = FontWeight.Bold),
-            color = fg,
-            maxLines = 1
-        )
+        if (label.isNotEmpty()) {
+            Text(
+                text = label,
+                style = Typography.labelMedium.copy(fontSize = 12.sp, fontWeight = FontWeight.Bold),
+                color = fg,
+                maxLines = 1
+            )
+        }
     }
 }
 
@@ -924,4 +996,51 @@ private fun formatMs(ms: Long): String {
     val minutes = totalSeconds / 60
     val seconds = totalSeconds % 60
     return String.format("%d:%02d", minutes, seconds)
+}
+
+/**
+ * Three pulsing dots shown while the song is in its intro or an instrumental gap,
+ * the same cue Spotify gives before the first line. It always reserves its height so
+ * the list never jumps when the dots appear or disappear.
+ */
+@Composable
+private fun IntroDots(visible: Boolean) {
+    val dotsAlpha by animateFloatAsState(
+        targetValue = if (visible) 1f else 0f,
+        animationSpec = tween(300),
+        label = "intro_dots_alpha"
+    )
+    val transition = rememberInfiniteTransition(label = "intro_dots")
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(40.dp)
+            .padding(horizontal = 20.dp)
+            .graphicsLayer { alpha = dotsAlpha },
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        repeat(3) { i ->
+            val pulse by transition.animateFloat(
+                initialValue = 0.55f,
+                targetValue = 1f,
+                animationSpec = infiniteRepeatable(
+                    animation = tween(600, delayMillis = i * 160, easing = FastOutSlowInEasing),
+                    repeatMode = RepeatMode.Reverse
+                ),
+                label = "intro_dot_$i"
+            )
+            Box(
+                modifier = Modifier
+                    .size(10.dp)
+                    .graphicsLayer {
+                        scaleX = pulse
+                        scaleY = pulse
+                        alpha = pulse
+                    }
+                    .clip(CircleShape)
+                    .background(Color.White)
+            )
+        }
+    }
 }

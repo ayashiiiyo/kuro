@@ -309,7 +309,7 @@ fun HomeScreen(
                     val chipBg by animateColorAsState(
                         targetValue = when {
                             isSelected -> colors.accent
-                            colors.isDark -> PureWhite.copy(alpha = 0.10f)
+                            colors.isDark -> PureWhite.copy(alpha = 0.14f)
                             else -> colors.card.copy(alpha = 0.9f)
                         },
                         animationSpec = MotionTokens.fastEffects(),
@@ -331,10 +331,9 @@ fun HomeScreen(
                     )
                     Box(
                         modifier = Modifier
-                            .height(32.dp)
-                            .clip(RoundedCornerShape(8.dp))
+                            .height(34.dp)
+                            .clip(CircleShape)
                             .background(chipBg)
-                            .border(1.dp, chipBorder, RoundedCornerShape(8.dp))
                             .clickable {
                                 if (isResetChip || isSelected) {
                                     if (selectedGenre != "Semua") {
@@ -697,13 +696,18 @@ private fun HomeTopBar(
         verticalAlignment = Alignment.CenterVertically
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
+            AccountTopButton(
+                account = currentAccount,
+                onClick = onProfileClick
+            )
+            Spacer(modifier = Modifier.width(12.dp))
             Icon(
                 painter = painterResource(id = R.drawable.ic_notification),
                 contentDescription = "Kuro",
                 tint = colors.textPrimary,
-                modifier = Modifier.size(26.dp)
+                modifier = Modifier.size(24.dp)
             )
-            Spacer(modifier = Modifier.width(8.dp))
+            Spacer(modifier = Modifier.width(6.dp))
             Text(
                 text = "Kuro",
                 style = Typography.headlineMedium.copy(
@@ -738,11 +742,6 @@ private fun HomeTopBar(
                     modifier = Modifier.size(22.dp)
                 )
             }
-            Spacer(modifier = Modifier.width(6.dp))
-            AccountTopButton(
-                account = currentAccount,
-                onClick = onProfileClick
-            )
         }
     }
 }
