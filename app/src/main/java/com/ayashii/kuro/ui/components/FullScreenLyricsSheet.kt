@@ -7,13 +7,17 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -28,6 +32,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -44,8 +49,6 @@ import androidx.compose.material.icons.outlined.Translate
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -62,18 +65,18 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -83,10 +86,10 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import coil.compose.AsyncImage
 import com.ayashii.kuro.R
 import com.ayashii.kuro.data.lyrics.LrcParser
 import com.ayashii.kuro.data.lyrics.LyricsData
@@ -98,15 +101,25 @@ import com.ayashii.kuro.ui.theme.Typography
 import com.ayashii.kuro.ui.theme.rememberDynamicDominantColor
 import com.ayashii.kuro.viewmodel.MusicViewModel
 import kotlinx.coroutines.delay
+import kotlin.math.roundToInt
 
 private const val MANUAL_SCROLL_PAUSE_MS = 2500L
 
-private const val ACTIVE_LINE_LANDING_FRACTION = 0.5f
+private const val ACTIVE_LINE_LANDING_FRACTION = 0.36f
 
-private const val LINE_FONT_SP = 20f
-private const val TRANSLATION_FONT_SP = 13f
+private const val LINE_FONT_SP = 28f
+private const val LINE_HEIGHT_SP = 36f
+private const val UNSYNCED_FONT_SP = 22f
+private const val UNSYNCED_HEIGHT_SP = 30f
+private const val TRANSLATION_FONT_SP = 16f
 
-private val APPROX_LINE_BLOCK = 46.dp
+private val APPROX_LINE_BLOCK = 72.dp
+
+/* Opacity ladder (Spotify style): everything stays readable, the line being sung pops.*/
+private const val ALPHA_ACTIVE = 1f
+private const val ALPHA_UPCOMING = 0.62f
+private const val ALPHA_SUNG = 0.36f
+private const val ALPHA_UNSYNCED = 0.95f
 
 private const val LINE_FADE_MS = 320
 
@@ -127,20 +140,20 @@ fun FullScreenLyricsSheet(
     val haptics = rememberKuroHaptics()
     val colors = KuroAppTheme.colors
     val dominantColor = rememberDynamicDominantColor(track.thumbnailUrlForDisplay(768))
-    val baseBg = colors.background
-    val lyricsGradient = remember(dominantColor, baseBg, colors.isDark) {
-        val topWeight = if (colors.isDark) 0.42f else 0.22f
-        val midWeight = if (colors.isDark) 0.16f else 0.08f
-        val topTint = androidx.compose.ui.graphics.lerp(baseBg, dominantColor, topWeight)
-        val midTint = androidx.compose.ui.graphics.lerp(baseBg, dominantColor, midWeight)
+    /* Solid, saturated album colour with white text on top (like Spotify's lyrics view).*/
+    /* Light covers are darkened so white lyrics always have enough contrast.*/
+    val screenColor = remember(dominantColor) {
+        if (dominantColor.luminance() > 0.30f) lerp(dominantColor, Color.Black, 0.55f) else dominantColor
+    }
+    val baseBg = screenColor
+    val lyricsGradient = remember(screenColor) {
         Brush.verticalGradient(
-            0.0f to topTint,
-            0.28f to midTint,
-            0.58f to baseBg,
-            1.0f to baseBg
+            0.0f to screenColor,
+            0.62f to screenColor,
+            1.0f to lerp(screenColor, Color.Black, 0.55f)
         )
     }
-    val supportsRenderBlur = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+    val isLoadingLyrics by viewModel.isLoadingLyrics.collectAsState()
 
     val sanitizedLyrics = remember(lyricsData) {
         lyricsData?.let { data ->
@@ -234,6 +247,10 @@ fun FullScreenLyricsSheet(
         }
     }
 
+    LaunchedEffect(track.id, sanitizedLyrics) {
+        if (activeIndex < 0) listState.scrollToItem(0)
+    }
+
     val density = LocalDensity.current
     var lyricsViewportPx by remember { mutableIntStateOf(0) }
 
@@ -319,28 +336,9 @@ fun FullScreenLyricsSheet(
             .background(baseBg)
             .nestedScroll(lyricsNestedScroll)
     ) {
-        AsyncImage(
-            model = track.thumbnailUrlForDisplay(384),
-            contentDescription = null,
-            contentScale = ContentScale.Crop,
-            modifier = Modifier
-                .matchParentSize()
-                .graphicsLayer {
-                    scaleX = 1.25f
-                    scaleY = 1.25f
-                    alpha = if (supportsRenderBlur) 0.85f else 0.24f
-                }
-                .blur(28.dp)
-        )
         Box(
             modifier = Modifier
                 .matchParentSize()
-                .background(baseBg.copy(alpha = 0.58f))
-        )
-        Box(
-            modifier = Modifier
-                .matchParentSize()
-                .graphicsLayer { alpha = 0.82f }
                 .background(lyricsGradient)
         )
 
@@ -394,7 +392,7 @@ fun FullScreenLyricsSheet(
                         .width(38.dp)
                         .height(4.dp)
                         .clip(CircleShape)
-                        .background(colors.textMuted.copy(alpha = 0.36f))
+                        .background(Color.White.copy(alpha = 0.35f))
                 )
                 Row(
                     modifier = Modifier
@@ -410,7 +408,7 @@ fun FullScreenLyricsSheet(
                         Icon(
                             imageVector = Icons.Default.KeyboardArrowDown,
                             contentDescription = stringResource(R.string.action_close),
-                            tint = colors.textPrimary,
+                            tint = Color.White,
                             modifier = Modifier.size(30.dp)
                         )
                     }
@@ -424,7 +422,7 @@ fun FullScreenLyricsSheet(
                         Text(
                             text = track.title,
                             style = Typography.titleMedium.copy(fontSize = 15.sp, fontWeight = FontWeight.Bold),
-                            color = colors.textPrimary,
+                            color = Color.White,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             textAlign = TextAlign.Center
@@ -433,7 +431,7 @@ fun FullScreenLyricsSheet(
                         Text(
                             text = track.artist,
                             style = Typography.bodySmall.copy(fontSize = 12.sp),
-                            color = colors.textMuted,
+                            color = Color.White.copy(alpha = 0.72f),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             textAlign = TextAlign.Center
@@ -459,30 +457,38 @@ fun FullScreenLyricsSheet(
                             modifier = Modifier.fillMaxSize(),
                             contentAlignment = Alignment.Center
                         ) {
-                            Text(
-                                text = stringResource(R.string.player_lyrics_unavailable),
-                                style = Typography.titleMedium,
-                                color = colors.textMuted
-                            )
+                            if (isLoadingLyrics) {
+                                CircularProgressIndicator(
+                                    color = Color.White,
+                                    strokeWidth = 3.dp,
+                                    modifier = Modifier.size(28.dp)
+                                )
+                            } else {
+                                Text(
+                                    text = stringResource(R.string.player_lyrics_unavailable),
+                                    style = Typography.titleMedium.copy(fontSize = 20.sp, fontWeight = FontWeight.Bold),
+                                    color = Color.White.copy(alpha = 0.75f),
+                                    textAlign = TextAlign.Center
+                                )
+                            }
                         }
                     } else {
-                        val topFadeHeight = viewportMaxHeight * 0.18f
-                        val bottomFadeHeight = viewportMaxHeight * 0.16f
+                        val topFadeHeight = 40.dp
+                        val bottomFadeHeight = 72.dp
 
                         LazyColumn(
                             state = listState,
                             modifier = Modifier
                                 .fillMaxSize()
-                                .padding(horizontal = 20.dp)
-                                .graphicsLayer { alpha = 1f },
+                                .padding(horizontal = 8.dp),
                             contentPadding = PaddingValues(
-                                top = 12.dp,
-                                bottom = viewportMaxHeight * ACTIVE_LINE_LANDING_FRACTION + 48.dp
+                                top = 16.dp,
+                                bottom = viewportMaxHeight * (1f - ACTIVE_LINE_LANDING_FRACTION) + 48.dp
                             )
                         ) {
                             itemsIndexed(
                                 items = sanitizedLyrics.lines,
-                                key = { _, item -> "${item.timeMs}_${item.text.hashCode()}" }
+                                key = { index, item -> "${index}_${item.timeMs}_${item.text.hashCode()}" }
                             ) { index, line ->
                                 LyricRow(
                                     line = line,
@@ -507,7 +513,7 @@ fun FullScreenLyricsSheet(
                                 .align(Alignment.TopCenter)
                                 .background(
                                     Brush.verticalGradient(
-                                        0f to baseBg.copy(alpha = 0.92f),
+                                        0f to baseBg,
                                         1f to Color.Transparent
                                     )
                                 )
@@ -520,7 +526,7 @@ fun FullScreenLyricsSheet(
                                 .background(
                                     Brush.verticalGradient(
                                         0f to Color.Transparent,
-                                        1f to baseBg.copy(alpha = 0.92f)
+                                        1f to lerp(screenColor, Color.Black, 0.25f)
                                     )
                                 )
                         )
@@ -541,7 +547,7 @@ fun FullScreenLyricsSheet(
                         Icon(
                             imageVector = Icons.Outlined.Share,
                             contentDescription = null,
-                            tint = colors.textPrimary,
+                            tint = Color.White,
                             modifier = Modifier.size(15.dp)
                         )
                     },
@@ -571,7 +577,7 @@ fun FullScreenLyricsSheet(
                         Icon(
                             imageVector = Icons.Outlined.Translate,
                             contentDescription = null,
-                            tint = if (showTranslation) colors.background else colors.textPrimary,
+                            tint = if (showTranslation) Color.Black else Color.White,
                             modifier = Modifier.size(15.dp)
                         )
                     },
@@ -623,18 +629,15 @@ private fun LyricRow(
     showTranslation: Boolean,
     onClick: () -> Unit
 ) {
-    val colors = KuroAppTheme.colors
-    val isActive = distance == 0
-    val absDistance = kotlin.math.abs(distance)
+    val isActive = isSynced && distance == 0
 
+    /* distance == Int.MAX_VALUE means "nothing sung yet" (intro / instrumental gap):*/
+    /* treat every line as upcoming so the screen never goes dark.*/
     val targetAlpha = when {
-        !isSynced -> 0.92f
-        isActive -> 1f
-        absDistance == 1 -> 0.72f
-        absDistance == 2 -> 0.5f
-        absDistance == 3 -> 0.32f
-        absDistance == 4 -> 0.2f
-        else -> 0.12f
+        !isSynced -> ALPHA_UNSYNCED
+        isActive -> ALPHA_ACTIVE
+        distance > 0 -> ALPHA_UPCOMING
+        else -> ALPHA_SUNG
     }
 
     val lineAlpha by animateFloatAsState(
@@ -643,32 +646,15 @@ private fun LyricRow(
         label = "lyrics_line_alpha"
     )
 
-    val textColor by animateColorAsState(
-        targetValue = if (isActive) colors.textPrimary else colors.textSecondary,
-        animationSpec = tween(LINE_FADE_MS, easing = FastOutSlowInEasing),
-        label = "lyrics_line_color"
-    )
-
-    val translationTarget = when {
-        !showTranslation || line.translation.isNullOrBlank() -> 0f
-        !isSynced -> 0.8f
-        isActive -> 1f
-        else -> 0f
-    }
-
-    val translationAlpha by animateFloatAsState(
-        targetValue = translationTarget,
-        animationSpec = tween(220, easing = FastOutSlowInEasing),
-        label = "lyrics_translation_alpha"
-    )
-
+    val noRipple = remember { MutableInteractionSource() }
     val rowModifier = Modifier
         .fillMaxWidth()
-        .clip(RoundedCornerShape(10.dp))
-        .clickable(enabled = isSynced) {
-            onClick()
-        }
-        .padding(horizontal = 8.dp, vertical = 5.dp)
+        .clickable(
+            enabled = isSynced,
+            interactionSource = noRipple,
+            indication = null
+        ) { onClick() }
+        .padding(horizontal = 16.dp, vertical = 9.dp)
 
     Column(
         modifier = rowModifier,
@@ -676,34 +662,29 @@ private fun LyricRow(
     ) {
         Text(
             text = line.text,
-            fontSize = LINE_FONT_SP.sp,
-            fontWeight = FontWeight.Medium,
-            color = textColor,
-            lineHeight = 28.sp,
+            fontSize = (if (isSynced) LINE_FONT_SP else UNSYNCED_FONT_SP).sp,
+            fontWeight = if (isSynced) FontWeight.ExtraBold else FontWeight.SemiBold,
+            color = Color.White,
+            lineHeight = (if (isSynced) LINE_HEIGHT_SP else UNSYNCED_HEIGHT_SP).sp,
             textAlign = TextAlign.Start,
-            maxLines = 3,
-            overflow = TextOverflow.Ellipsis,
             modifier = Modifier
                 .fillMaxWidth()
                 .graphicsLayer { alpha = lineAlpha }
         )
-        if (!line.translation.isNullOrBlank()) {
+        if (showTranslation && !line.translation.isNullOrBlank()) {
             Text(
                 text = line.translation.orEmpty(),
                 fontSize = TRANSLATION_FONT_SP.sp,
                 fontWeight = FontWeight.Medium,
-                color = colors.textMuted,
-                lineHeight = 17.sp,
+                color = Color.White,
+                lineHeight = 22.sp,
                 textAlign = TextAlign.Start,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(top = 2.dp)
-                    .graphicsLayer { alpha = translationAlpha }
+                    .padding(top = 4.dp)
+                    .graphicsLayer { alpha = (lineAlpha * 0.85f).coerceAtLeast(0.3f) }
             )
         }
-        Spacer(modifier = Modifier.height(10.dp))
     }
 }
 
@@ -714,29 +695,22 @@ private fun ActionChip(
     isActive: Boolean,
     onClick: () -> Unit
 ) {
-    val colors = KuroAppTheme.colors
     val bg by animateColorAsState(
-        targetValue = if (isActive) colors.textPrimary else colors.card,
+        targetValue = if (isActive) Color.White else Color.White.copy(alpha = 0.16f),
         animationSpec = tween(180),
         label = "chip_bg"
     )
     val fg by animateColorAsState(
-        targetValue = if (isActive) colors.background else colors.textPrimary,
+        targetValue = if (isActive) Color.Black else Color.White,
         animationSpec = tween(180),
         label = "chip_fg"
-    )
-    val borderColor by animateColorAsState(
-        targetValue = if (isActive) colors.textPrimary else colors.border,
-        animationSpec = tween(180),
-        label = "chip_border"
     )
     Row(
         modifier = Modifier
             .clip(RoundedCornerShape(20.dp))
             .background(bg)
-            .border(1.dp, borderColor, RoundedCornerShape(20.dp))
             .clickable { onClick() }
-            .padding(horizontal = 13.dp, vertical = 8.dp),
+            .padding(horizontal = 14.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         if (icon != null) {
@@ -752,6 +726,93 @@ private fun ActionChip(
     }
 }
 
+/**
+ * Thin Spotify-style seek bar. Replaces the Material3 Slider, whose default look
+ * (tall pill handle + end "stop" dot) is what made the old bar look broken.
+ */
+@Composable
+private fun LyricsSeekBar(
+    progress: Float,
+    onScrub: (Float?) -> Unit,
+    onSeek: (Float) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val density = LocalDensity.current
+    val latestOnScrub by rememberUpdatedState(onScrub)
+    val latestOnSeek by rememberUpdatedState(onSeek)
+    var widthPx by remember { mutableIntStateOf(1) }
+    var scrub by remember { mutableStateOf<Float?>(null) }
+
+    val shown = (scrub ?: progress).coerceIn(0f, 1f)
+    val thumbSize by animateDpAsState(
+        targetValue = if (scrub != null) 16.dp else 12.dp,
+        animationSpec = tween(120),
+        label = "seek_thumb"
+    )
+    val thumbPx = with(density) { thumbSize.toPx() }
+
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(32.dp)
+            .onSizeChanged { widthPx = it.width.coerceAtLeast(1) }
+            .pointerInput(Unit) {
+                detectTapGestures { offset ->
+                    val f = (offset.x / size.width).coerceIn(0f, 1f)
+                    latestOnSeek(f)
+                }
+            }
+            .pointerInput(Unit) {
+                detectHorizontalDragGestures(
+                    onDragStart = { offset ->
+                        val f = (offset.x / size.width).coerceIn(0f, 1f)
+                        scrub = f
+                        latestOnScrub(f)
+                    },
+                    onDragEnd = {
+                        val f = scrub
+                        scrub = null
+                        latestOnScrub(null)
+                        if (f != null) latestOnSeek(f)
+                    },
+                    onDragCancel = {
+                        scrub = null
+                        latestOnScrub(null)
+                    },
+                    onHorizontalDrag = { change, _ ->
+                        change.consume()
+                        val f = (change.position.x / size.width).coerceIn(0f, 1f)
+                        scrub = f
+                        latestOnScrub(f)
+                    }
+                )
+            },
+        contentAlignment = Alignment.CenterStart
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(4.dp)
+                .clip(CircleShape)
+                .background(Color.White.copy(alpha = 0.28f))
+        )
+        Box(
+            modifier = Modifier
+                .fillMaxWidth(shown)
+                .height(4.dp)
+                .clip(CircleShape)
+                .background(Color.White)
+        )
+        Box(
+            modifier = Modifier
+                .offset { IntOffset(((widthPx - thumbPx) * shown).roundToInt(), 0) }
+                .size(thumbSize)
+                .clip(CircleShape)
+                .background(Color.White)
+        )
+    }
+}
+
 @Composable
 private fun LyricsBottomControls(
     track: Track,
@@ -762,18 +823,14 @@ private fun LyricsBottomControls(
     onPreviousClick: () -> Unit,
     onNextClick: () -> Unit
 ) {
-    val colors = KuroAppTheme.colors
     val currentPositionMs by viewModel.playbackPosition.collectAsState()
     val durationMs by viewModel.duration.collectAsState()
 
     val effectiveDuration = if (durationMs > 0) durationMs else (track.durationSeconds * 1000L).coerceAtLeast(1L)
     val progress = (currentPositionMs.toFloat() / effectiveDuration.toFloat()).coerceIn(0f, 1f)
 
-    var isDragging by remember { mutableStateOf(false) }
-    var dragProgress by remember { mutableFloatStateOf(0f) }
-
-    val displayProgress = if (isDragging) dragProgress else progress
-    val displayCurrentMs = if (isDragging) (dragProgress * effectiveDuration).toLong() else currentPositionMs
+    var scrubProgress by remember { mutableStateOf<Float?>(null) }
+    val displayCurrentMs = scrubProgress?.let { (it * effectiveDuration).toLong() } ?: currentPositionMs
 
     Column(
         modifier = Modifier
@@ -781,92 +838,80 @@ private fun LyricsBottomControls(
             .navigationBarsPadding()
             .padding(bottom = 16.dp)
     ) {
-        Slider(
-            value = displayProgress,
-            onValueChange = { newProgress ->
-                isDragging = true
-                dragProgress = newProgress
-            },
-            onValueChangeFinished = {
-                viewModel.seekTo((dragProgress * effectiveDuration).toLong())
-                isDragging = false
-            },
-            colors = SliderDefaults.colors(
-                thumbColor = colors.textPrimary,
-                activeTrackColor = colors.textPrimary,
-                inactiveTrackColor = colors.border
-            ),
-            modifier = Modifier.fillMaxWidth()
+        LyricsSeekBar(
+            progress = progress,
+            onScrub = { scrubProgress = it },
+            onSeek = { f -> viewModel.seekTo((f * effectiveDuration).toLong()) }
         )
 
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 4.dp),
+                .padding(horizontal = 2.dp),
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Text(
                 text = formatMs(displayCurrentMs),
-                style = Typography.bodySmall,
-                color = colors.textMuted
+                style = Typography.bodySmall.copy(fontSize = 12.sp),
+                color = Color.White.copy(alpha = 0.72f)
             )
             Text(
                 text = formatMs(effectiveDuration),
-                style = Typography.bodySmall,
-                color = colors.textMuted
+                style = Typography.bodySmall.copy(fontSize = 12.sp),
+                color = Color.White.copy(alpha = 0.72f)
             )
         }
 
-        Spacer(modifier = Modifier.height(10.dp))
+        Spacer(modifier = Modifier.height(8.dp))
 
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.Center,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            IconButton(onClick = onPreviousClick, modifier = Modifier.size(48.dp)) {
+            IconButton(onClick = onPreviousClick, modifier = Modifier.size(56.dp)) {
                 Icon(
                     painter = painterResource(R.drawable.ic_kuro_rewind),
                     contentDescription = stringResource(R.string.widget_previous_desc),
-                    tint = colors.textPrimary,
-                    modifier = Modifier.size(26.dp)
+                    tint = Color.White,
+                    modifier = Modifier.size(32.dp)
                 )
             }
-            Spacer(modifier = Modifier.width(28.dp))
+            Spacer(modifier = Modifier.width(24.dp))
             Box(
                 modifier = Modifier
-                    .size(52.dp)
+                    .size(64.dp)
                     .clip(CircleShape)
-                    .background(colors.textPrimary),
+                    .background(Color.White),
                 contentAlignment = Alignment.Center
             ) {
                 if (isLoadingTrack) {
                     CircularProgressIndicator(
-                        color = colors.background,
+                        color = Color.Black,
                         strokeWidth = 3.dp,
-                        modifier = Modifier.size(24.dp)
+                        modifier = Modifier.size(28.dp)
                     )
                 } else {
                     IconButton(
                         onClick = onPlayPauseClick,
-                        modifier = Modifier.size(52.dp)
+                        modifier = Modifier.size(64.dp)
                     ) {
                         Icon(
                             painter = if (isPlaying) painterResource(R.drawable.ic_kuro_pause) else painterResource(R.drawable.ic_kuro_play),
                             contentDescription = stringResource(R.string.widget_play_desc),
-                            tint = colors.background,
-                            modifier = Modifier.size(24.dp)
+                            tint = Color.Black,
+                            modifier = Modifier.size(30.dp)
                         )
                     }
                 }
             }
-            Spacer(modifier = Modifier.width(28.dp))
-            IconButton(onClick = onNextClick, modifier = Modifier.size(48.dp)) {
+            Spacer(modifier = Modifier.width(24.dp))
+            IconButton(onClick = onNextClick, modifier = Modifier.size(56.dp)) {
                 Icon(
                     painter = painterResource(R.drawable.ic_kuro_fast_forward),
                     contentDescription = stringResource(R.string.widget_next_desc),
-                    tint = colors.textPrimary,
-                    modifier = Modifier.size(26.dp)
+                    tint = Color.White,
+                    modifier = Modifier.size(32.dp)
                 )
             }
         }
@@ -874,9 +919,9 @@ private fun LyricsBottomControls(
 }
 
 private fun formatMs(ms: Long): String {
-    if (ms <= 0) return "00:00"
+    if (ms <= 0) return "0:00"
     val totalSeconds = ms / 1000
     val minutes = totalSeconds / 60
     val seconds = totalSeconds % 60
-    return String.format("%02d:%02d", minutes, seconds)
+    return String.format("%d:%02d", minutes, seconds)
 }

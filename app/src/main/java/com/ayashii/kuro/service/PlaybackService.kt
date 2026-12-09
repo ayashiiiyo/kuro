@@ -27,7 +27,9 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.BitmapLoader
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
+import com.ayashii.kuro.data.remote.YoutubeChunkedDataSource
 import okhttp3.ConnectionPool
 import okhttp3.OkHttpClient
 import java.util.concurrent.TimeUnit
@@ -74,7 +76,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -406,7 +410,9 @@ class PlaybackService : MediaSessionService() {
         streamSimpleCache = streamCache
         val cacheDataSourceFactory = CacheDataSource.Factory()
             .setCache(streamCache)
-            .setUpstreamDataSourceFactory(httpDataSourceFactory)
+            .setUpstreamDataSourceFactory(
+                DataSource.Factory { YoutubeChunkedDataSource(httpDataSourceFactory.createDataSource()) }
+            )
             .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
 
         val defaultDataSourceFactory = androidx.media3.datasource.DefaultDataSource.Factory(this, cacheDataSourceFactory)
@@ -414,10 +420,10 @@ class PlaybackService : MediaSessionService() {
 
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
-                20_000,
-                50_000,
-                250,
-                750
+                30_000,
+                120_000,
+                500,
+                1_500
             )
             .setPrioritizeTimeOverSizeThresholds(true)
             .build()
@@ -443,11 +449,22 @@ class PlaybackService : MediaSessionService() {
                     } catch (_: Throwable) {}
                 }
                 val failedTrackId = current?.id
+                /* Remember where playback died. Re-resolving the stream used to*/
+                /* reload the item at 0:00, which looked like the song restarting.*/
+                val resumePositionMs = exoPlayer.currentPosition.coerceAtLeast(0L)
+                val knownDurationMs = exoPlayer.duration.takeIf { it > 0L }
+                    ?: ((current?.durationSeconds ?: 0L) * 1000L)
+                val diedNearEnd = knownDurationMs > 0L && resumePositionMs >= knownDurationMs - 4_000L
                 servicePlayJob?.cancel()
                 servicePlayJob = serviceScope.launch {
                     val isLocalSource = current?.streamUrl?.let {
                         it.startsWith("file://") || it.startsWith("content://")
                     } == true
+                    if (current != null && diedNearEnd) {
+                        /* The stream broke in the last seconds: just go to the next song.*/
+                        advanceToNextTrack(userInitiated = false)
+                        return@launch
+                    }
                     if (current != null &&
                         current.streamUrl != null &&
                         !isLocalSource &&
@@ -468,7 +485,7 @@ class PlaybackService : MediaSessionService() {
                                 .setUri(fallbackUrl)
                                 .setMediaMetadata(buildTrackMediaMetadata(fallbackTrack))
                                 .build()
-                            exoPlayer.setMediaItem(item)
+                            exoPlayer.setMediaItem(item, resumePositionMs)
                             exoPlayer.prepare()
                             exoPlayer.playWhenReady = true
                             syncNotificationAndWidgets()
@@ -1079,6 +1096,17 @@ class PlaybackService : MediaSessionService() {
                 val offlineAudio = offlineMgr.getLocalAudioInfo(track.id)
                 val offlineUri = offlineAudio?.first
                 val offlineThumbUri = offlineMgr.getLocalThumbnailUri(track.id)
+                /* Resolve artwork in parallel with the stream so the track is published*/
+                /* to the UI exactly once. Previously the artwork was upgraded after*/
+                /* playback started, which swapped the cover + background color a*/
+                /* second or two later (the "UI refreshes by itself" glitch).*/
+                val bestThumbDeferred = if (offlineAudio == null) {
+                    async(Dispatchers.IO) {
+                        withTimeoutOrNull(3_000L) {
+                            runCatching { repository.resolveBestThumbnail(track) }.getOrNull()
+                        }
+                    }
+                } else null
                 val resolved = if (offlineAudio != null) {
                     com.ayashii.kuro.data.remote.ResolvedStream(url = offlineAudio.first, mimeType = offlineAudio.second)
                 } else {
@@ -1086,6 +1114,7 @@ class PlaybackService : MediaSessionService() {
                         runCatching { repository.getAudioStream(track.url, quality) }.getOrNull()
                     }
                 }
+                val bestThumb = bestThumbDeferred?.await()
                 if (resolved == null) {
                     Log.e(TAG, "Failed to resolve stream for ${track.title}")
                     try {
@@ -1104,7 +1133,7 @@ class PlaybackService : MediaSessionService() {
                 }
 
                 val updatedTrack = track.copy(
-                    thumbnailUrl = offlineThumbUri ?: track.thumbnailUrl,
+                    thumbnailUrl = offlineThumbUri ?: bestThumb?.takeIf { it.isNotBlank() } ?: track.thumbnailUrl,
                     streamUrl = resolved.url,
                     mimeType = resolved.mimeType
                 )
@@ -1134,25 +1163,6 @@ class PlaybackService : MediaSessionService() {
                 syncNotificationAndWidgets()
 
                 if (offlineUri == null) {
-                launch(Dispatchers.IO) {
-                    val bestThumbnail = runCatching { repository.resolveBestThumbnail(track) }.getOrDefault(track.thumbnailUrl)
-                    if (bestThumbnail != track.thumbnailUrl && PlayerQueueManager.currentTrack.value?.id == track.id) {
-                        val upgradedTrack = updatedTrack.copy(thumbnailUrl = bestThumbnail)
-                        PlayerQueueManager.updateCurrentTrack(upgradedTrack)
-                        withContext(Dispatchers.Main) {
-                            val p = player
-                            val curItem = p?.currentMediaItem
-                            if (p != null && curItem != null && curItem.mediaId == track.id && p.mediaItemCount > 0) {
-                                val newItem = curItem.buildUpon()
-                                    .setMediaMetadata(buildTrackMediaMetadata(upgradedTrack))
-                                    .build()
-                                p.replaceMediaItem(p.currentMediaItemIndex, newItem)
-                                syncNotificationAndWidgets()
-                            }
-                        }
-                    }
-                }
-
                 launch(Dispatchers.IO) {
                     try {
                         delay(2800L)

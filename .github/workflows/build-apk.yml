@@ -109,26 +109,18 @@ jobs:
           VERSION_NAME: ${{ steps.apk.outputs.version }}
         run: |
           cat > RELEASE_NOTES.md <<'EOF'
-          ## Kuro v4.0.3 — Lyrics Fallback, Queue Persistence & UI Fixes
+          ## Kuro v4.0.6 — Smoother Streaming, Lyrics Redesign & Playback Fixes
 
-          - **Lyrics**:
-            - Three-layer fallback: Liriqo, then LRCLIB (synced), then YouTube Music internal (plain text).
-            - Plain-text lyrics render readable without a moving highlight, and tap-to-seek is disabled for them.
-            - Translation cache keys now include the track id, so translations no longer leak between songs.
-          - **Playback & Queue**:
-            - Queue, current index, repeat mode and shuffle now survive an app restart.
-            - Radio autoplay has a single owner; the same track can no longer be appended twice.
-            - The loading spinner can no longer get stuck when the next track fails to resolve.
-            - Removing the currently playing track switches playback immediately; transient errors no longer discard a valid stream URL.
-          - **Home**:
-            - Speed dial now varies on every pull-to-refresh instead of always showing the same pinned items.
-            - Refresh makes one feed request instead of three or more.
-          - **Screens**:
-            - Back closes search, playlist detail and mood filters before leaving the tab.
-            - Search results clear immediately when the query changes and the filter chip no longer resets while typing.
-            - Recent searches now store real queries instead of played songs.
-            - Vibe shows a loading state and plays the visible pool; sheets survive rotation.
-          - **Downloads**: failed downloads surface an error and can be retried; re-downloads no longer create "(1)" duplicate files.
+          - **Streaming**:
+            - googlevideo throttling bypass: open-ended streams are now fetched in fixed chunks (yt-dlp style), so tracks no longer buffer slowly mid-song.
+          - **Lyrics (Spotify-style)**:
+            - Solid saturated album-colour background with white lyrics; removed blur image layer.
+            - Bigger bold lines, opacity ladder (active / upcoming / sung), wider translation support.
+            - New thin custom seek bar with drag scrubbing replaces the Material3 Slider.
+          - **Playback**:
+            - Stream errors now resume from the position where playback died instead of restarting at 0:00.
+            - If the stream breaks in the last seconds, playback just moves to the next song.
+            - Artwork resolves in parallel with the stream; the cover + background no longer swap a second after playback starts.
           - Published signed release, per-ABI, and debug APKs.
           EOF
           gh release delete "$RELEASE_TAG" --yes --cleanup-tag 2>/dev/null || true
@@ -137,7 +129,7 @@ jobs:
             "${{ steps.apk.outputs.arm64_path }}" \
             "${{ steps.apk.outputs.arm32_path }}" \
             "${{ steps.apk.outputs.debug_path }}" \
-            --title "Kuro $RELEASE_TAG (Lyrics Fallback, Queue Persistence & UI Fixes)" \
+            --title "Kuro $RELEASE_TAG (Smoother Streaming, Lyrics Redesign & Playback Fixes)" \
             --notes-file RELEASE_NOTES.md \
             --latest
 
