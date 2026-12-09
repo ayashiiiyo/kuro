@@ -920,6 +920,11 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     private var homeRefreshCycle = 0
     private var trendingJob: Job? = null
+    private var homeRefreshJob: Job? = null
+    private var homeEnrichmentJob: Job? = null
+    /* Every Home load/refresh gets a generation. Late responses from older
+       requests are ignored so they cannot replace the currently visible feed. */
+    private var homeLoadGeneration = 0L
     private var lastHomeLoadedAtMs: Long = 0L
 
     /* Deterministic-but-unique shuffle seed for one home refresh. It is built*/
@@ -1202,11 +1207,18 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     fun refreshHome() {
         if (_isRefreshingHome.value) return
-        viewModelScope.launch {
-            _isRefreshingHome.value = true
+        homeLoadGeneration += 1
+        val generation = homeLoadGeneration
+        trendingJob?.cancel()
+        homeEnrichmentJob?.cancel()
+        homeRefreshJob?.cancel()
+        _isRefreshingHome.value = true
+        homeRefreshJob = viewModelScope.launch {
             try {
                 val token = buildHomeRefreshToken()
                 val ytmShelves = repository.getHomeShelves(forceRefresh = true)
+                if (generation != homeLoadGeneration) return@launch
+
                 val baseSongs = ytmShelves.flatMap { it.tracks }
                 val seed = selectRotatingHomeSeed(baseSongs)
                 val tuners = listOf("AUTOMIX_SETTING_NORMAL", "AUTOMIX_SETTING_DISCOVER", "AUTOMIX_SETTING_FAMILIAR")
@@ -1217,6 +1229,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                     /* /next request on every swipe.*/
                     repository.getRadioTracks(seed.id, tunerSetting = tuner, forceRefresh = false)
                 } else emptyList()
+                if (generation != homeLoadGeneration) return@launch
 
                 if (ytmShelves.isNotEmpty() || freshRadio.isNotEmpty()) {
                     val personalized = personalizeHomeShelves(
@@ -1226,25 +1239,40 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                         seedTrack = seed,
                         refreshToken = token
                     )
-                    _homeSections.value = personalized
-                    _trendingTracks.value = personalized.flatMap { it.tracks }.distinctBy { it.id }
+                    if (generation == homeLoadGeneration) {
+                        _homeSections.value = personalized
+                        _trendingTracks.value = personalized.flatMap { it.tracks }.distinctBy { it.id }
+                    }
                 } else {
                     val fallback = repository.getTrendingTracks()
-                    if (fallback.isNotEmpty()) _trendingTracks.value = fallback
+                    if (generation == homeLoadGeneration && fallback.isNotEmpty()) {
+                        _trendingTracks.value = fallback
+                    }
                 }
+            } catch (e: CancellationException) {
+                throw e
             } finally {
-                _isRefreshingHome.value = false
+                if (generation == homeLoadGeneration) {
+                    _isRefreshingHome.value = false
+                }
             }
         }
     }
 
     fun loadTrending(force: Boolean = false) {
         if (!force && trendingJob?.isActive == true) return
+        homeLoadGeneration += 1
+        val generation = homeLoadGeneration
+        homeRefreshJob?.cancel()
+        homeEnrichmentJob?.cancel()
+        _isRefreshingHome.value = false
         trendingJob?.cancel()
         trendingJob = viewModelScope.launch {
             _isLoadingTrending.value = true
             try {
                 val ytmShelves = repository.getHomeShelves()
+                if (generation != homeLoadGeneration) return@launch
+
                 val baseSongs = ytmShelves.flatMap { it.tracks }
                 val seed = selectRotatingHomeSeed(baseSongs)
                 val initialPersonalized = withContext(Dispatchers.Default) {
@@ -1255,6 +1283,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                         seedTrack = seed
                     )
                 }
+                if (generation != homeLoadGeneration) return@launch
                 if (initialPersonalized.isNotEmpty()) {
                     _homeSections.value = initialPersonalized
                 }
@@ -1263,42 +1292,60 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 } else {
                     repository.getTrendingTracks()
                 }
+                if (generation != homeLoadGeneration) return@launch
                 if (tracks.isNotEmpty()) {
                     _trendingTracks.value = tracks
                 }
                 lastHomeLoadedAtMs = System.currentTimeMillis()
-                _isLoadingTrending.value = false
 
                 if (seed != null) {
-                    launch(Dispatchers.IO) {
+                    val tuners = listOf("AUTOMIX_SETTING_NORMAL", "AUTOMIX_SETTING_DISCOVER", "AUTOMIX_SETTING_FAMILIAR")
+                    val tuner = tuners[homeRefreshCycle % tuners.size]
+                    /* Enrichment is deliberately independent of the initial
+                       load. It may update the feed only while its generation
+                       is still current; a newer load cancels it. */
+                    homeEnrichmentJob = viewModelScope.launch(Dispatchers.IO) {
                         try {
-                            val tuners = listOf("AUTOMIX_SETTING_NORMAL", "AUTOMIX_SETTING_DISCOVER", "AUTOMIX_SETTING_FAMILIAR")
                             val freshRadio = repository.getRadioTracks(
                                 seed.id,
-                                tunerSetting = tuners[homeRefreshCycle % tuners.size],
+                                tunerSetting = tuner,
                                 forceRefresh = false
                             )
-                            if (freshRadio.isNotEmpty()) {
-                                val enriched = personalizeHomeShelves(
-                                    shelves = ytmShelves,
-                                    rotateTop = false,
-                                    freshQuickPickTracks = freshRadio,
-                                    seedTrack = seed
-                                )
-                                _homeSections.value = enriched
+                            if (freshRadio.isNotEmpty() && generation == homeLoadGeneration) {
+                                val enriched = withContext(Dispatchers.Default) {
+                                    personalizeHomeShelves(
+                                        shelves = ytmShelves,
+                                        rotateTop = false,
+                                        freshQuickPickTracks = freshRadio,
+                                        seedTrack = seed
+                                    )
+                                }
+                                if (generation == homeLoadGeneration) {
+                                    _homeSections.value = enriched
+                                    _trendingTracks.value = enriched.flatMap { it.tracks }.distinctBy { it.id }
+                                }
                             }
-                        } catch (_: Exception) {}
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            Log.d("KuroVM", "Home radio enrichment: ${e.message}")
+                        }
                     }
                 }
 
-                launch(Dispatchers.IO) {
+                viewModelScope.launch(Dispatchers.IO) {
                     delay(2000)
+                    if (generation != homeLoadGeneration) return@launch
                     tracks.firstOrNull { it.browseId == null && it.playlistId == null }?.let {
                         repository.getAudioStreamUrl(it.url, settingsManager.audioQuality.value)
                     }
                 }
+            } catch (e: CancellationException) {
+                throw e
             } finally {
-                _isLoadingTrending.value = false
+                if (generation == homeLoadGeneration) {
+                    _isLoadingTrending.value = false
+                }
             }
         }
     }
@@ -1952,6 +1999,9 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         genreJob?.cancel()
         searchJob?.cancel()
         lyricsJob?.cancel()
+        trendingJob?.cancel()
+        homeRefreshJob?.cancel()
+        homeEnrichmentJob?.cancel()
         controllerFuture?.let { MediaController.releaseFuture(it) }
     }
 }
