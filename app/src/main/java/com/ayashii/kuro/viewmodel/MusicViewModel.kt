@@ -924,6 +924,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     private var homeEnrichmentJob: Job? = null
     /* Every Home load/refresh gets a generation. Late responses from older
        requests are ignored so they cannot replace the currently visible feed. */
+    @Volatile
     private var homeLoadGeneration = 0L
     private var lastHomeLoadedAtMs: Long = 0L
 
