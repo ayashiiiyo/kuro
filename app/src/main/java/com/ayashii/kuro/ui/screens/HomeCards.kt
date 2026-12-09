@@ -144,28 +144,32 @@ internal fun SpeedDialGridPage(
     onLongClick: (Track) -> Unit
 ) {
     val colors = KuroAppTheme.colors
-    val rows = tracks.chunked(3)
+    val rows = tracks.chunked(2)
+
     Column(
         modifier = Modifier.width(328.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        rows.forEachIndexed { _, rowItems ->
+        rows.forEach { rowItems ->
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 rowItems.forEach { track ->
                     val isPlaying = currentTrackId == track.id
-                    val tileShape = if (track.isArtistProfile) CircleShape else RoundedCornerShape(8.dp)
+                    val tileShape = RoundedCornerShape(10.dp)
                     val tileInteraction = remember { MutableInteractionSource() }
-                    Box(
+
+                    Row(
                         modifier = Modifier
                             .weight(1f)
-                            .height(106.dp)
+                            .height(72.dp)
                             .clip(tileShape)
                             .background(colors.card)
-                            .then(
-                                if (isPlaying) Modifier.border(1.6.dp, PureWhite, tileShape) else Modifier
+                            .border(
+                                width = 1.dp,
+                                color = if (isPlaying) colors.accent else colors.border.copy(alpha = 0.32f),
+                                shape = tileShape
                             )
                             .combinedClickable(
                                 interactionSource = tileInteraction,
@@ -173,47 +177,79 @@ internal fun SpeedDialGridPage(
                                 onClick = { onTrackClick(track) },
                                 onLongClick = { onLongClick(track) }
                             )
+                            .padding(7.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        AsyncImage(
-                            model = track.thumbnailUrlForDisplay(256),
-                            contentDescription = track.title,
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier.fillMaxSize()
-                        )
                         Box(
                             modifier = Modifier
-                                .fillMaxSize()
-                                .background(
-                                    Brush.verticalGradient(
-                                        0.35f to Color.Transparent,
-                                        1.0f to PureBlack.copy(alpha = 0.86f)
+                                .size(56.dp)
+                                .clip(RoundedCornerShape(7.dp))
+                                .background(colors.surface)
+                        ) {
+                            AsyncImage(
+                                model = track.thumbnailUrlForDisplay(256),
+                                contentDescription = track.title,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                            if (isPlaying) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .background(PureBlack.copy(alpha = 0.52f)),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.PlayArrow,
+                                        contentDescription = "Playing",
+                                        tint = PureWhite,
+                                        modifier = Modifier.size(22.dp)
                                     )
+                                }
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.width(8.dp))
+
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.Center
+                        ) {
+                            Text(
+                                text = track.title,
+                                style = Typography.labelMedium.copy(
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 12.sp,
+                                    lineHeight = 15.sp
+                                ),
+                                color = colors.textPrimary,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            if (track.artist.isNotBlank()) {
+                                Spacer(modifier = Modifier.height(2.dp))
+                                Text(
+                                    text = track.artist,
+                                    style = Typography.bodySmall.copy(fontSize = 10.sp, lineHeight = 12.sp),
+                                    color = colors.textMuted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
-                        )
-                        Text(
-                            text = track.title,
-                            style = Typography.labelSmall.copy(fontWeight = FontWeight.Bold, fontSize = 12.sp, lineHeight = 15.sp),
-                            color = PureWhite,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier
-                                .align(Alignment.BottomStart)
-                                .padding(start = 7.dp, end = 18.dp, bottom = 6.dp, top = 6.dp)
-                        )
+                            }
+                        }
+
                         if (track.isCollection || track.isArtistProfile) {
                             Icon(
                                 imageVector = Icons.Default.KeyboardArrowRight,
                                 contentDescription = null,
-                                tint = PureWhite.copy(alpha = 0.85f),
-                                modifier = Modifier
-                                    .align(Alignment.BottomEnd)
-                                    .padding(end = 4.dp, bottom = 4.dp)
-                                    .size(14.dp)
+                                tint = colors.textMuted,
+                                modifier = Modifier.size(16.dp)
                             )
                         }
                     }
                 }
-                repeat((3 - rowItems.size).coerceAtLeast(0)) {
+
+                repeat((2 - rowItems.size).coerceAtLeast(0)) {
                     Spacer(modifier = Modifier.weight(1f))
                 }
             }
@@ -368,7 +404,7 @@ fun YtmMusicCard(
     val cardInteraction = remember { MutableInteractionSource() }
     Column(
         modifier = modifier
-            .width(156.dp)
+            .width(144.dp)
             .kuroElasticPress(cardInteraction, pressedScale = 0.95f)
             .combinedClickable(
                 interactionSource = cardInteraction,
@@ -380,7 +416,7 @@ fun YtmMusicCard(
     ) {
         Box(
             modifier = Modifier
-                .size(156.dp)
+                .size(144.dp)
                 .clip(shape)
                 .background(colors.card)
                 .border(1.dp, colors.border.copy(alpha = 0.35f), shape)

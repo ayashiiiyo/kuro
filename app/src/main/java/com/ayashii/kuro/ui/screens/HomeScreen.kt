@@ -270,7 +270,7 @@ fun HomeScreen(
                     )
                 )
                 .statusBarsPadding()
-                .padding(top = 6.dp)
+                .padding(top = 2.dp)
         ) {
             HomeTopBar(
                 currentAccount = currentAccount,
@@ -296,7 +296,7 @@ fun HomeScreen(
 
             LazyRow(
                 state = genreRowState,
-                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier
                     .fillMaxWidth()
@@ -331,9 +331,10 @@ fun HomeScreen(
                     )
                     Box(
                         modifier = Modifier
-                            .height(34.dp)
+                            .height(32.dp)
                             .clip(CircleShape)
                             .background(chipBg)
+                            .border(1.dp, chipBorder, CircleShape)
                             .clickable {
                                 if (isResetChip || isSelected) {
                                     if (selectedGenre != "Semua") {
@@ -687,7 +688,7 @@ private fun HomeTopBar(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 6.dp)
+            .padding(horizontal = 16.dp, vertical = 4.dp)
             .graphicsLayer {
                 alpha = entrance.value
                 translationY = (1f - entrance.value) * (-6).dp.toPx()

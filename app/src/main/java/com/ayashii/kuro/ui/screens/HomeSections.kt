@@ -195,7 +195,7 @@ internal fun HomeShelvesColumn(
     LazyColumn(
         state = listState,
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(top = 4.dp)
+        contentPadding = PaddingValues(top = 8.dp)
     ) {
         sections.forEachIndexed { idx, section ->
             if (idx >= MAX_HOME_SHELVES) return@forEachIndexed
@@ -217,7 +217,6 @@ internal fun HomeShelvesColumn(
                 } else if (layoutType == HomeSectionType.SPEED_DIAL) {
                     SpeedDialSectionHeader(
                         title = section.title,
-                        avatarUrl = section.headerAvatarUrl ?: section.tracks.firstOrNull()?.thumbnailUrlForDisplay(160),
                         onClick = {
                             if (playableSongs.isNotEmpty()) {
                                 onPlayImmediately(playableSongs.first(), playableSongs)
@@ -296,7 +295,7 @@ internal fun HomeShelvesColumn(
 
                 HomeSectionType.SPEED_DIAL -> {
                     item(key = "sec_speed_${idx}_${section.title}") {
-                        val pages = remember(section.tracks) { section.tracks.take(27).chunked(9) }
+                        val pages = remember(section.tracks) { section.tracks.take(27).chunked(6) }
                         val rowState = rememberLazyListState()
                         val snapFling = rememberSnapFlingBehavior(lazyListState = rowState)
                         val activePageIdx by remember {
@@ -525,7 +524,6 @@ internal fun HomeMonochromeSkeleton() {
 @Composable
 private fun SpeedDialSectionHeader(
     title: String,
-    avatarUrl: String?,
     onClick: () -> Unit
 ) {
     val colors = KuroAppTheme.colors
@@ -536,36 +534,23 @@ private fun SpeedDialSectionHeader(
             .padding(start = 16.dp, end = 16.dp, top = 18.dp, bottom = 10.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        if (!avatarUrl.isNullOrBlank()) {
-            AsyncImage(
-                model = avatarUrl,
-                contentDescription = title,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier
-                    .size(34.dp)
-                    .clip(CircleShape)
-                    .border(1.dp, colors.border.copy(alpha = 0.5f), CircleShape)
-            )
-            Spacer(modifier = Modifier.width(10.dp))
-        }
-        Column(modifier = Modifier.weight(1f)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    text = title,
-                    style = Typography.headlineSmall.copy(fontSize = 22.sp, fontWeight = FontWeight.ExtraBold),
-                    color = colors.textPrimary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Spacer(modifier = Modifier.width(4.dp))
-                Icon(
-                    imageVector = Icons.Default.KeyboardArrowRight,
-                    contentDescription = "Open Speed Dial",
-                    tint = colors.textMuted,
-                    modifier = Modifier.size(22.dp)
-                )
-            }
-        }
+        Text(
+            text = title,
+            style = Typography.headlineSmall.copy(
+                fontSize = 20.sp,
+                fontWeight = FontWeight.Bold
+            ),
+            color = colors.textPrimary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f)
+        )
+        Icon(
+            imageVector = Icons.Default.KeyboardArrowRight,
+            contentDescription = "Open section",
+            tint = colors.textMuted,
+            modifier = Modifier.size(22.dp)
+        )
     }
 }
 
@@ -618,7 +603,7 @@ private fun HomeSectionHeader(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(start = 16.dp, end = 16.dp, top = 18.dp, bottom = 8.dp),
+            .padding(start = 16.dp, end = 16.dp, top = 20.dp, bottom = 8.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
