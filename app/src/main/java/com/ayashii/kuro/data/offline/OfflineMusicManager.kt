@@ -94,7 +94,10 @@ class OfflineMusicManager private constructor(private val context: Context) {
             val file = File(stored.removePrefix("file://"))
             if (file.exists() && file.length() > 0L) return stored
         }
-        val fallbackFile = File(File(context.filesDir, "offline_thumbs"), "$trackId.jpg")
+        val fallbackFile = File(
+            File(context.filesDir, "offline_thumbs"),
+            "${sanitizeIdForFilename(trackId)}.jpg"
+        )
         return if (fallbackFile.exists() && fallbackFile.length() > 0L) {
             Uri.fromFile(fallbackFile).toString()
         } else {
@@ -167,6 +170,20 @@ class OfflineMusicManager private constructor(private val context: Context) {
         }
     }
 
+    /* Deletes a thumbnail only when it is a file inside the app-private*/
+    /* offline_thumbs folder, i.e. one Kuro downloaded itself. Any other*/
+    /* stored URI (a user document, a remote URL) is left alone.*/
+    private fun deleteOwnThumbnail(uriStr: String?) {
+        if (uriStr.isNullOrBlank() || !uriStr.startsWith("file://")) return
+        runCatching {
+            val thumbDir = File(context.filesDir, "offline_thumbs").canonicalFile
+            val thumbFile = File(uriStr.removePrefix("file://")).canonicalFile
+            if (thumbFile.parentFile == thumbDir) {
+                thumbFile.delete()
+            }
+        }
+    }
+
     fun downloadTrack(
         track: Track,
         subQuality: AudioSubQuality = SettingsManager.getInstance().downloadSubQuality.value
@@ -222,12 +239,18 @@ class OfflineMusicManager private constructor(private val context: Context) {
                     }
                     val isWebm = resolvedMimeType.contains("webm") || resolvedMimeType.contains("opus")
                     val ext = if (isWebm) "webm" else "m4a"
+                    val safeId = sanitizeIdForFilename(track.id)
                     val safeName = "${track.artist} - ${track.title}"
                         .replace(Regex("[\\\\/:*?\"<>|]"), "_")
                         .trim()
-                        .take(80)
-                        .ifBlank { track.id }
-                    val fileName = "$safeName.$ext"
+                        .take(64)
+                        .trim()
+                        .ifBlank { safeId }
+                    /* The track id suffix keeps two different tracks with the*/
+                    /* same artist/title from colliding in a user-picked SAF*/
+                    /* folder, where a name clash must never be resolved by*/
+                    /* deleting the document that was already there.*/
+                    val fileName = "$safeName [${safeId.take(32)}].$ext"
 
                     val body = resp.body ?: run {
                         failDownload(track.id, "Empty response body")
@@ -324,10 +347,22 @@ class OfflineMusicManager private constructor(private val context: Context) {
             indexMutex.withLock {
                 val entry = _offlineTracks.value.firstOrNull { it.track.id == trackId }
                 if (entry != null) {
+                    /* localUri is the document this download published and*/
+                    /* recorded, so it is Kuro's to remove, including files*/
+                    /* recorded by older versions under a plain display name.*/
                     deleteTargetUri(entry.localUri)
-                    deleteTargetUri(entry.localThumbnailUri)
+                    /* A stored thumbnail URI is not always a file Kuro*/
+                    /* created: a track whose artwork already was a local*/
+                    /* content/file URI keeps that URI, and deleting the*/
+                    /* download must not delete the user's own document.*/
+                    /* Only thumbnails inside the app-private thumb folder*/
+                    /* are removed.*/
+                    deleteOwnThumbnail(entry.localThumbnailUri)
                     runCatching {
-                        File(File(context.filesDir, "offline_thumbs"), "$trackId.jpg").delete()
+                        File(
+                            File(context.filesDir, "offline_thumbs"),
+                            "${sanitizeIdForFilename(trackId)}.jpg"
+                        ).delete()
                     }
                     val updated = _offlineTracks.value.filterNot { it.track.id == trackId }
                     _offlineTracks.value = updated
@@ -363,10 +398,11 @@ class OfflineMusicManager private constructor(private val context: Context) {
                     treeUri,
                     DocumentsContract.getTreeDocumentId(treeUri)
                 )
-                val stagingName = "$displayFileName.part"
-                findChildDocument(treeUri, stagingName)?.let { stale ->
-                    runCatching { DocumentsContract.deleteDocument(context.contentResolver, stale) }
-                }
+                /* A unique staging name means a leftover ".part" document is*/
+                /* never deleted on suspicion: it is not recorded in the index,*/
+                /* so Kuro cannot prove it created it, and it may be a file the*/
+                /* user placed in this folder themselves.*/
+                val stagingName = "$displayFileName.${System.nanoTime()}.part"
                 val stagingDocUri = DocumentsContract.createDocument(
                     context.contentResolver,
                     parentDocUri,
@@ -381,25 +417,25 @@ class OfflineMusicManager private constructor(private val context: Context) {
                 DownloadTarget(
                     stream = stream,
                     publish = {
-                        val existing = findChildDocument(treeUri, displayFileName)
-                        val ownedByOtherTrack = existing != null &&
-                            _offlineTracks.value.any { it.track.id != trackId && it.localUri == existing.toString() }
-                        /* Never delete a document another offline entry points*/
-                        /* at, so in that case publish under the uniquely named*/
-                        /* staged file instead of colliding with it.*/
-                        val publishName = if (existing != null && ownedByOtherTrack) {
-                            stagingName
-                        } else {
-                            if (existing != null) {
-                                runCatching {
-                                    DocumentsContract.deleteDocument(context.contentResolver, existing)
-                                }
+                        /* Only a document whose URI is recorded in the index*/
+                        /* for this very track may be deleted to free its name.*/
+                        /* Anything else already in the folder -- a file the*/
+                        /* user put there, or another track's download -- is*/
+                        /* left untouched and this download publishes under an*/
+                        /* alternate name instead.*/
+                        val children = listChildDocuments(treeUri)
+                        val publishName = when {
+                            children == null -> {
+                                /* Child listing is unavailable, so absence of a*/
+                                /* same-named document cannot be proven and a*/
+                                /* rename could overwrite it. Publish under a*/
+                                /* unique name; the recorded previous file is*/
+                                /* still removed after the index update.*/
+                                val base = displayFileName.removeSuffix(".$ext")
+                                "$base ${System.currentTimeMillis()}.$ext"
                             }
-                            displayFileName
+                            else -> choosePublishName(children, displayFileName, ext, trackId)
                         }
-                        /* A provider may rename to "name (1).ext" when the old*/
-                        /* row is still pending deletion; deleting first keeps*/
-                        /* that duplicate from being created at all.*/
                         val renamed = runCatching {
                             DocumentsContract.renameDocument(
                                 context.contentResolver,
@@ -453,11 +489,11 @@ class OfflineMusicManager private constructor(private val context: Context) {
         )
     }
 
-    /* Looks up a direct child of the picked tree root by display name. SAF*/
-    /* providers are allowed to answer with several rows or none, and a provider*/
-    /* that does not implement child listing throws, so every failure degrades to*/
-    /* "no such document" rather than aborting the download.*/
-    private fun findChildDocument(treeUri: Uri, displayName: String): Uri? {
+    /* Lists the direct children of the picked tree root as display name to*/
+    /* document URI. Returns null when the provider cannot list children, so*/
+    /* callers can tell "no such document" apart from "cannot verify" and*/
+    /* avoid a rename that might overwrite a file Kuro does not own.*/
+    private fun listChildDocuments(treeUri: Uri): List<Pair<String, Uri>>? {
         return runCatching {
             val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(
                 treeUri,
@@ -473,16 +509,69 @@ class OfflineMusicManager private constructor(private val context: Context) {
                 null,
                 null
             )?.use { cursor ->
-                var found: Uri? = null
+                val children = ArrayList<Pair<String, Uri>>()
                 while (cursor.moveToNext()) {
-                    if (cursor.getString(1) != displayName) continue
+                    val displayName = cursor.getString(1) ?: continue
                     val docId = cursor.getString(0) ?: continue
-                    found = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
-                    break
+                    children.add(
+                        displayName to DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+                    )
                 }
-                found
+                children
             }
         }.getOrNull()
+    }
+
+    /* Picks the name a staged download is published under. A name already*/
+    /* taken by a document recorded for this track is freed by deleting that*/
+    /* document (a re-download replacing its own file). A name taken by*/
+    /* anything else is never freed by deletion; "name (2).ext", "name*/
+    /* (3).ext", ... are tried instead, reusing an alternate name when it*/
+    /* already belongs to this track so re-downloads stay on one file.*/
+    private fun choosePublishName(
+        children: List<Pair<String, Uri>>,
+        displayFileName: String,
+        ext: String,
+        trackId: String
+    ): String {
+        val base = displayFileName.removeSuffix(".$ext")
+        for (attempt in 1..MAX_PUBLISH_NAME_ATTEMPTS) {
+            val candidate = if (attempt == 1) displayFileName else "$base ($attempt).$ext"
+            val takenBy = children.filter { it.first == candidate }.map { it.second }
+            if (takenBy.isEmpty()) return candidate
+            if (takenBy.all { isRecordedForTrack(it, trackId) }) {
+                takenBy.forEach { own ->
+                    runCatching {
+                        DocumentsContract.deleteDocument(context.contentResolver, own)
+                    }
+                }
+                return candidate
+            }
+        }
+        /* Every reasonable name is taken by files Kuro does not own. Keep*/
+        /* the unique staged name rather than deleting anything.*/
+        return "$displayFileName.${System.nanoTime()}.part"
+    }
+
+    /* True only when [documentUri] is the exact document recorded in the*/
+    /* index for [trackId]. Document ids are compared as well as whole URIs*/
+    /* so a download is still recognised after the same folder is picked*/
+    /* again under a different tree grant. Downloads recorded by older*/
+    /* versions under a plain "Artist - Title.ext" name match here too,*/
+    /* because the recorded URI is what identifies them, not the name.*/
+    private fun isRecordedForTrack(documentUri: Uri, trackId: String): Boolean {
+        val recorded = _offlineTracks.value
+            .firstOrNull { it.track.id == trackId }
+            ?.localUri
+            ?: return false
+        if (recorded == documentUri.toString()) return true
+        if (!recorded.startsWith("content://")) return false
+        return runCatching {
+            val recordedUri = Uri.parse(recorded)
+            recordedUri.authority == documentUri.authority &&
+                DocumentsContract.getDocumentId(recordedUri) ==
+                DocumentsContract.getDocumentId(documentUri)
+        }.getOrDefault(false)
     }
 
     private class DownloadTarget(
@@ -520,7 +609,10 @@ class OfflineMusicManager private constructor(private val context: Context) {
                 val trackId = tObj.optString("id")
                 val storedThumb = obj.optString("localThumbnailUri", "").takeIf { it.isNotBlank() }
                 val verifiedThumb = storedThumb?.takeIf { File(it.removePrefix("file://")).exists() }
-                    ?: File(File(context.filesDir, "offline_thumbs"), "$trackId.jpg")
+                    ?: File(
+                        File(context.filesDir, "offline_thumbs"),
+                        "${sanitizeIdForFilename(trackId)}.jpg"
+                    )
                         .takeIf { it.exists() && it.length() > 0L }
                         ?.let { Uri.fromFile(it).toString() }
                 val rawThumb = tObj.optString("thumbnailUrl")
@@ -577,6 +669,7 @@ class OfflineMusicManager private constructor(private val context: Context) {
     companion object {
         private const val PREF_NAME = "kuro_offline_music"
         private const val KEY_INDEX = "offline_index"
+        private const val MAX_PUBLISH_NAME_ATTEMPTS = 100
 
         @Volatile
         private var INSTANCE: OfflineMusicManager? = null
