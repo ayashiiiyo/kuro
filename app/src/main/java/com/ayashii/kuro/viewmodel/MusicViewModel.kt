@@ -556,6 +556,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun triggerLyricsAndRadioForTrack(track: Track) {
+        val generation = currentAccountGeneration()
         /* Lyrics opt-out: no automatic third-party fetch (and no stale
            lyrics from the previous track) when the user turned it off.
            lastLyricsLoadedForId stays unset so re-enabling can refetch. */
@@ -565,7 +566,6 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             _isLoadingLyrics.value = false
         } else if (lastLyricsLoadedForId != track.id) {
         lastLyricsLoadedForId = track.id
-        val generation = currentAccountGeneration()
 
         lyricsJob?.cancel()
         lyricsJob = viewModelScope.launch(Dispatchers.IO) {

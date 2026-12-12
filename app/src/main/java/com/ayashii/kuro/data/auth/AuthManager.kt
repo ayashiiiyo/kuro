@@ -431,7 +431,7 @@ class AuthManager private constructor(private val context: Context) {
             val key = pair.substring(0, eqIdx).trim()
             val value = pair.substring(eqIdx + 1).trim()
             if (key.isEmpty() || key.length > 256 || value.length > 4096) continue
-            if (!key.all { it > ' ' && it != '\u007F' && it !in "()<>@,;:\\"/?={}" }) continue
+            if (!key.all { it > ' ' && it != '\u007F' && it !in "()<>@,;:\\\"/?={}" }) continue
             if (value.any { it < ' ' || it == '\u007F' }) continue
             if (key in IDENTITY_COOKIE_KEYS) continue
 
