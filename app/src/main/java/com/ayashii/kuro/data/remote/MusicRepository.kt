@@ -8,6 +8,7 @@ import com.ayashii.kuro.data.model.HomeSectionType
 import com.ayashii.kuro.data.model.PlaylistBrowseDetails
 import com.ayashii.kuro.data.model.Track
 import com.ayashii.kuro.data.model.YtmComment
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -2161,15 +2162,20 @@ class MusicRepository {
         return null
     }
 
+    /* Returns null when the fetch or parse fails, so callers never mistake a
+       failed request for a verified-empty list. An empty list means the server
+       returned a recognizable shelf that simply contains no tracks. Callers
+       that persist the result must skip null instead of overwriting local
+       data with it. */
     private fun fetchBrowseTrackListPaginated(
         browseId: String,
         markFavorite: Boolean = false,
         maxPages: Int = 25
-    ): List<Track> {
+    ): List<Track>? {
         val trackList = mutableListOf<Track>()
         val seenIds = HashSet<String>()
 
-        val firstJson = postYtmBrowse(browseId) ?: return emptyList()
+        val firstJson = postYtmBrowse(browseId) ?: return null
         val contentsObj = firstJson.optJSONObject("contents")
         val contents = contentsObj
             ?.optJSONObject("singleColumnBrowseResultsRenderer")
@@ -2194,6 +2200,9 @@ class MusicRepository {
                 if (shelf != null) break
             }
         }
+        /* No recognizable shelf means an error payload or a layout change,
+           not proof that the list is empty. */
+        if (shelf == null) return null
 
         val initialItems = shelf?.optJSONArray("contents")
         if (initialItems != null) {
@@ -2209,7 +2218,9 @@ class MusicRepository {
         var continuation = extractContinuationToken(shelf)
         var pageCount = 1
         while (continuation != null && pageCount < maxPages) {
-            val nextJson = postYtmBrowse(browseId, continuation) ?: break
+            /* A failed continuation page means the list is incomplete;
+               returning the partial tracks would truncate the local copy. */
+            val nextJson = postYtmBrowse(browseId, continuation) ?: return null
             val contShelf = nextJson.optJSONObject("continuationContents")
                 ?.optJSONObject("musicPlaylistShelfContinuation")
                 ?: nextJson.optJSONObject("continuationContents")
@@ -2219,6 +2230,7 @@ class MusicRepository {
                     ?.optJSONObject(0)
                     ?.optJSONObject("appendContinuationItemsAction")
                     ?.optJSONArray("continuationItems")
+                ?: return null
 
             if (contItems != null) {
                 for (i in 0 until contItems.length()) {
@@ -2257,9 +2269,11 @@ class MusicRepository {
 
         try {
             val tracks = fetchBrowseTrackListPaginated("FEmusic_liked_videos", markFavorite = true, maxPages = 30)
-            if (tracks.isNotEmpty()) {
+            if (!tracks.isNullOrEmpty()) {
                 return@withContext tracks
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.e("MusicRepository", "Liked songs InnerTube fetch error: ${e.message}", e)
         }
@@ -2297,6 +2311,8 @@ class MusicRepository {
                 fallbackPages++
             }
             allTracks
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.e("MusicRepository", "Failed to fetch liked tracks via NewPipe: ${e.message}")
             emptyList()
@@ -2366,15 +2382,27 @@ class MusicRepository {
                 val deferred = chunk.map { (browseId, title) ->
                     async {
                         val normalizedId = if (browseId.startsWith("VL")) browseId else "VL$browseId"
-                        val tracks = runCatching {
+                        /* A failed fetch is omitted from the result entirely
+                           so the caller keeps the existing local copy instead
+                           of overwriting it with an empty playlist. Playlists
+                           that fetched fine (including verified-empty ones)
+                           still sync. */
+                        try {
                             fetchBrowseTrackListPaginated(normalizedId, markFavorite = false, maxPages = 15)
-                        }.getOrDefault(emptyList())
-                        Triple(browseId, title, tracks)
+                                ?.let { tracks -> Triple(browseId, title, tracks) }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            Log.e("MusicRepository", "Failed to fetch playlist $browseId: ${e.message}", e)
+                            null
+                        }
                     }
                 }
-                playlistResults.addAll(deferred.awaitAll())
+                playlistResults.addAll(deferred.awaitAll().filterNotNull())
             }
             playlistResults
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.e("MusicRepository", "Failed to fetch user playlists: ${e.message}", e)
             emptyList()

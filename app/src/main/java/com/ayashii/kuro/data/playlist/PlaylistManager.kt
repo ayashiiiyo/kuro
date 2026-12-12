@@ -223,6 +223,10 @@ class PlaylistManager private constructor(context: Context) {
         saveWatchLater(current)
     }
 
+    /* Contract: only pass playlists whose remote fetch succeeded. An empty
+       track list here means the remote playlist is verified empty and will
+       replace the local copy; a playlist whose fetch failed must be omitted
+       from the list so its existing local copy is preserved untouched. */
     @Synchronized
     fun upsertSyncedPlaylists(remotePlaylists: List<Triple<String, String, List<Track>>>) {
         if (remotePlaylists.isEmpty()) return
