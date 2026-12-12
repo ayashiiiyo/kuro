@@ -1,5 +1,24 @@
 name: Build and Release Kuro APK
 
+# Supply-chain layout:
+# - The build job runs all third-party build code (Gradle plugins, Cargo
+#   dependencies, actions) with a read-only token and NO signing secrets.
+#   It signs with a throwaway dummy keystore only because the Gradle
+#   signing config requires one; those APKs are not installable updates.
+# - The release job runs no build code and does not check out the repo.
+#   It is the only job with contents:write and the only job that sees the
+#   real signing secrets; it re-signs the APKs with apksigner (which strips
+#   the dummy signature), verifies them, and publishes them with SHA-256
+#   checksums.
+# - A version is published exactly once: if the release or tag for the
+#   current versionName already exists, publishing is skipped (the build
+#   still runs and stays green). To publish again, bump versionName (and
+#   versionCode), or deliberately delete the release and tag in the GitHub
+#   UI and re-run this workflow. Nothing here ever deletes or overwrites
+#   an existing release.
+# - Every action is pinned to a full commit SHA; the comment names the
+#   release it corresponds to. Bump the SHA and comment together.
+
 on:
   push:
     branches: [ "main" ]
@@ -9,73 +28,91 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   build:
-    name: Build Signed Kuro Release APK
-    runs-on: ubuntu-latest
+    name: Build Kuro APKs (no signing secrets)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
     permissions:
-      contents: write
-
-    env:
-      KURO_KEYSTORE_BASE64: ${{ secrets.KURO_KEYSTORE_BASE64 }}
-      KURO_STORE_PASSWORD: ${{ secrets.KURO_STORE_PASSWORD }}
-      KURO_KEY_ALIAS: ${{ secrets.KURO_KEY_ALIAS }}
-      KURO_KEY_PASSWORD: ${{ secrets.KURO_KEY_PASSWORD }}
-      KURO_KEYSTORE_FILE: ${{ github.workspace }}/app/release.keystore
+      contents: read
+    outputs:
+      version: ${{ steps.apk.outputs.version }}
 
     steps:
       - name: Checkout Repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
         with:
           distribution: 'temurin'
           java-version: '17'
 
       - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v3
+        uses: gradle/actions/setup-gradle@d9c87d481d55275bb5441eef3fe0e46805f9ef70 # v3.5.0
 
       - name: Make gradlew executable
         run: chmod +x ./gradlew
 
-      - name: Validate signing secrets and decode keystore
+      - name: Create throwaway dummy keystore
+        # The release signing config in app/build.gradle.kts reads these
+        # from the environment, so the build needs *a* keystore. The real
+        # one never enters this job; the release job re-signs with it.
         run: |
-          test -n "$KURO_KEYSTORE_BASE64" || { echo "Missing KURO_KEYSTORE_BASE64 secret"; exit 1; }
-          test -n "$KURO_STORE_PASSWORD" || { echo "Missing KURO_STORE_PASSWORD secret"; exit 1; }
-          test -n "$KURO_KEY_ALIAS" || { echo "Missing KURO_KEY_ALIAS secret"; exit 1; }
-          test -n "$KURO_KEY_PASSWORD" || { echo "Missing KURO_KEY_PASSWORD secret"; exit 1; }
-          printf '%s' "$KURO_KEYSTORE_BASE64" | base64 --decode > "$KURO_KEYSTORE_FILE"
-          test -s "$KURO_KEYSTORE_FILE"
+          keytool -genkeypair \
+            -keystore "$RUNNER_TEMP/dummy.keystore" \
+            -storetype PKCS12 \
+            -alias dummy \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 365 \
+            -storepass dummy-password \
+            -keypass dummy-password \
+            -dname "CN=Kuro CI dummy signing key, O=Kuro CI, C=US"
 
       - name: Set up Rust Toolchain and Targets
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, toolchain pinned below
         with:
+          toolchain: '1.100.1'
           targets: aarch64-linux-android,armv7-linux-androideabi
 
       - name: Install cargo-ndk
-        run: cargo install cargo-ndk
+        run: cargo install cargo-ndk --version 4.1.2 --locked
 
       - name: Build Kuro Native Core (Rust)
         run: |
           mkdir -p app/src/main/jniLibs/arm64-v8a
           mkdir -p app/src/main/jniLibs/armeabi-v7a
-          cargo ndk -t arm64-v8a -t armeabi-v7a -o app/src/main/jniLibs build --release --manifest-path kuro-core/Cargo.toml
+          cargo ndk -t arm64-v8a -t armeabi-v7a -o app/src/main/jniLibs build --release --locked --manifest-path kuro-core/Cargo.toml
 
-      - name: Build Release and Debug APKs
-        run: ./gradlew assembleRelease assembleDebug --stacktrace || (echo "=== GRADLE BUILD FAILED ===" && exit 1)
+      - name: Build Release APKs
+        env:
+          KURO_KEYSTORE_FILE: ${{ runner.temp }}/dummy.keystore
+          KURO_STORE_PASSWORD: dummy-password
+          KURO_KEY_ALIAS: dummy
+          KURO_KEY_PASSWORD: dummy-password
+        run: ./gradlew assembleRelease --stacktrace || (echo "=== GRADLE BUILD FAILED ===" && exit 1)
 
-      - name: Name APKs with app version
+      - name: Stage APKs with app version
         id: apk
         run: |
+          set -euo pipefail
           VERSION_NAME=$(sed -nE 's/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' app/build.gradle.kts | head -n 1)
           test -n "$VERSION_NAME" || { echo "Could not read app versionName"; exit 1; }
+          if ! printf '%s' "$VERSION_NAME" | grep -Eq '^[0-9A-Za-z][0-9A-Za-z.+-]*$'; then
+            echo "versionName '$VERSION_NAME' is not safe to use in a release tag"
+            exit 1
+          fi
           RELEASE_DIR="app/build/outputs/apk/release"
-          DEBUG_DIR="app/build/outputs/apk/debug"
-          RELEASE_APK="${RELEASE_DIR}/kuro-v${VERSION_NAME}-release.apk"
-          ARM64_APK="${RELEASE_DIR}/kuro-v${VERSION_NAME}-arm64-v8a.apk"
-          ARM32_APK="${RELEASE_DIR}/kuro-v${VERSION_NAME}-armeabi-v7a.apk"
-          DEBUG_APK="${DEBUG_DIR}/kuro-v${VERSION_NAME}-debug.apk"
+          mkdir -p dist
+          RELEASE_APK="dist/kuro-v${VERSION_NAME}-release.apk"
+          ARM64_APK="dist/kuro-v${VERSION_NAME}-arm64-v8a.apk"
+          ARM32_APK="dist/kuro-v${VERSION_NAME}-armeabi-v7a.apk"
           if [ -f "${RELEASE_DIR}/app-universal-release.apk" ]; then
             cp "${RELEASE_DIR}/app-universal-release.apk" "$RELEASE_APK"
           else
@@ -91,55 +128,146 @@ jobs:
           else
             cp "$RELEASE_APK" "$ARM32_APK"
           fi
-          if [ -f "${DEBUG_DIR}/app-universal-debug.apk" ]; then
-            cp "${DEBUG_DIR}/app-universal-debug.apk" "$DEBUG_APK"
-          else
-            cp "${DEBUG_DIR}/app-debug.apk" "$DEBUG_APK"
-          fi
+          ls -l dist
           echo "version=$VERSION_NAME" >> "$GITHUB_OUTPUT"
-          echo "release_path=$RELEASE_APK" >> "$GITHUB_OUTPUT"
-          echo "arm64_path=$ARM64_APK" >> "$GITHUB_OUTPUT"
-          echo "arm32_path=$ARM32_APK" >> "$GITHUB_OUTPUT"
-          echo "debug_path=$DEBUG_APK" >> "$GITHUB_OUTPUT"
 
-      - name: Publish GitHub Release
+      - name: Upload APKs for the release job
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          # Dummy-signed transfer artifact only; the installable, really
+          # signed APKs are the GitHub release assets.
+          name: Kuro-${{ steps.apk.outputs.version }}-APKs-to-sign
+          path: dist/*.apk
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Sign and Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download APKs from the build job
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: Kuro-${{ needs.build.outputs.version }}-APKs-to-sign
+          path: dist
+
+      - name: Check whether this version was already released
+        id: check
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: v${{ steps.apk.outputs.version }}
-          VERSION_NAME: ${{ steps.apk.outputs.version }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: v${{ needs.build.outputs.version }}
         run: |
-          cat > RELEASE_NOTES.md <<'EOF'
-          ## Kuro v4.0.9 — Calmer Home, Three-Tab Navigation & Design Polish
+          set -euo pipefail
+          publish=true
+          if gh release view "$RELEASE_TAG" >/dev/null 2>"$RUNNER_TEMP/gh-release-view.err"; then
+            echo "::notice::Release $RELEASE_TAG already exists; skipping publish so its APKs are never silently replaced. Bump versionName/versionCode for a new release, or delete the release and tag manually and re-run to republish this version."
+            publish=false
+          elif grep -qi "not found" "$RUNNER_TEMP/gh-release-view.err"; then
+            echo "No existing release $RELEASE_TAG."
+          else
+            cat "$RUNNER_TEMP/gh-release-view.err" >&2
+            exit 1
+          fi
+          if [ "$publish" = "true" ]; then
+            if gh api "repos/${GH_REPO}/git/ref/tags/${RELEASE_TAG}" >/dev/null 2>"$RUNNER_TEMP/gh-tag.err"; then
+              echo "::notice::Tag $RELEASE_TAG already exists without a release; skipping publish so the tag is never moved. Delete the tag manually and re-run to publish this version."
+              publish=false
+            elif grep -q "HTTP 404" "$RUNNER_TEMP/gh-tag.err"; then
+              echo "No existing tag $RELEASE_TAG."
+            else
+              cat "$RUNNER_TEMP/gh-tag.err" >&2
+              exit 1
+            fi
+          fi
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+          if [ "$publish" = "false" ]; then
+            echo "Publish skipped: $RELEASE_TAG already exists. The build above still ran; bump the version to publish a new release." >> "$GITHUB_STEP_SUMMARY"
+          fi
 
-          - **Navigation**: bottom bar is now Home, Search and Library. Vibe moved into Library as an entry card that opens the full Vibe screen, with a calmer GraphicEq icon instead of the sparkle.
-          - **Home**: greeting header based on time of day, consistent 16dp page padding and section rhythm, taller chips with proper touch targets, and quick-pick tiles whose artwork now bleeds into the tile with a gradient from the artwork's dominant color instead of looking pasted on. The playing indicator is a thin white hairline.
-          - **MiniPlayer**: 64dp bar, 48dp artwork and touch targets, clearer surface separation.
-          - **Search, FullPlayer & sheets**: unified spacing/radius tokens, locked type scale with line heights, no more ExtraBold, skeleton loading in Search and Library, sentence-case labels, and hardcoded copy moved into string resources.
-          - **Copy**: removed the "RUST ENGINE" badge, uppercase labels and exclamation marks from the interface.
-          - **Fixes**: playlist sync no longer wipes local playlists when a fetch fails, and offline downloads no longer delete unrelated files on name collisions.
-          - Published signed release, per-ABI, and debug APKs.
+      - name: Sign APKs with the release key
+        if: steps.check.outputs.publish == 'true'
+        env:
+          KURO_KEYSTORE_BASE64: ${{ secrets.KURO_KEYSTORE_BASE64 }}
+          KURO_STORE_PASSWORD: ${{ secrets.KURO_STORE_PASSWORD }}
+          KURO_KEY_ALIAS: ${{ secrets.KURO_KEY_ALIAS }}
+          KURO_KEY_PASSWORD: ${{ secrets.KURO_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          test -n "$KURO_KEYSTORE_BASE64" || { echo "Missing KURO_KEYSTORE_BASE64 secret"; exit 1; }
+          test -n "$KURO_STORE_PASSWORD" || { echo "Missing KURO_STORE_PASSWORD secret"; exit 1; }
+          test -n "$KURO_KEY_ALIAS" || { echo "Missing KURO_KEY_ALIAS secret"; exit 1; }
+          test -n "$KURO_KEY_PASSWORD" || { echo "Missing KURO_KEY_PASSWORD secret"; exit 1; }
+          printf '%s' "$KURO_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/release.keystore"
+          chmod 600 "$RUNNER_TEMP/release.keystore"
+          test -s "$RUNNER_TEMP/release.keystore"
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+          test -n "$SDK_ROOT" || { echo "Android SDK not found on this runner"; exit 1; }
+          APKSIGNER=$(find "$SDK_ROOT/build-tools" -name apksigner -type f | sort -V | tail -n 1)
+          test -n "$APKSIGNER" && test -x "$APKSIGNER" || { echo "apksigner not found under $SDK_ROOT/build-tools"; exit 1; }
+          echo "Using $APKSIGNER"
+          for apk in dist/kuro-*.apk; do
+            # apksigner strips the dummy signature from the build job.
+            "$APKSIGNER" sign \
+              --ks "$RUNNER_TEMP/release.keystore" \
+              --ks-key-alias "$KURO_KEY_ALIAS" \
+              --ks-pass env:KURO_STORE_PASSWORD \
+              --key-pass env:KURO_KEY_PASSWORD \
+              --v1-signing-enabled false \
+              --v2-signing-enabled true \
+              --v3-signing-enabled true \
+              --v4-signing-enabled false \
+              --out "$apk.signed" \
+              "$apk"
+            mv "$apk.signed" "$apk"
+            "$APKSIGNER" verify --verbose "$apk"
+          done
+
+      - name: Generate SHA-256 checksums
+        if: steps.check.outputs.publish == 'true'
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum kuro-*.apk > SHA256SUMS.txt
+          sha256sum --check SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        if: steps.check.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: v${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          cat > RELEASE_NOTES.md <<EOF
+          ## Kuro $RELEASE_TAG
+
+          - Signed release and per-ABI APKs with SHA-256 checksums (SHA256SUMS.txt). Debug APKs are no longer published.
           EOF
-          gh release delete "$RELEASE_TAG" --yes --cleanup-tag 2>/dev/null || true
+          {
+            echo
+            echo "### SHA-256 checksums"
+            echo
+            echo '```'
+            cat dist/SHA256SUMS.txt
+            echo '```'
+          } >> RELEASE_NOTES.md
+          # No delete/overwrite path: if the tag or release appeared since
+          # the check above, this fails instead of replacing anything.
           gh release create "$RELEASE_TAG" \
-            "${{ steps.apk.outputs.release_path }}" \
-            "${{ steps.apk.outputs.arm64_path }}" \
-            "${{ steps.apk.outputs.arm32_path }}" \
-            "${{ steps.apk.outputs.debug_path }}" \
-            --title "Kuro $RELEASE_TAG (Calmer Home & Three-Tab Navigation)" \
+            dist/kuro-*.apk \
+            dist/SHA256SUMS.txt \
+            --target "$GITHUB_SHA" \
+            --title "Kuro $RELEASE_TAG" \
             --notes-file RELEASE_NOTES.md \
             --latest
 
-      - name: Upload APK build artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: Kuro-${{ steps.apk.outputs.version }}-APKs
-          path: |
-            ${{ steps.apk.outputs.release_path }}
-            ${{ steps.apk.outputs.arm64_path }}
-            ${{ steps.apk.outputs.arm32_path }}
-            ${{ steps.apk.outputs.debug_path }}
-          retention-days: 30
-
       - name: Remove temporary signing keystore
         if: always()
-        run: rm -f app/release.keystore
+        run: rm -f "$RUNNER_TEMP/release.keystore"
