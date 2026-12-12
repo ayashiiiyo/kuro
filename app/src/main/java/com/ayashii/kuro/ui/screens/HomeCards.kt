@@ -37,6 +37,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.width
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -148,9 +149,12 @@ internal fun SpeedDialGridPage(
     val colors = KuroAppTheme.colors
     val rows = tracks.chunked(2)
 
-    /* Lebar fleksibel mengikuti layar (bukan fixed 328dp). */
+    /* Lebar halaman = lebar layar - padding tepi 16dp x2. Tidak boleh
+       fillMaxWidth: di dalam LazyRow constraint lebarnya tak terbatas,
+       tile jadi melebar keluar layar dan section terlihat kosong. */
+    val pageWidth = (LocalConfiguration.current.screenWidthDp - 32).dp
     Column(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.width(pageWidth),
         verticalArrangement = Arrangement.spacedBy(KuroSpacing.sm)
     ) {
         rows.forEach { rowItems ->
