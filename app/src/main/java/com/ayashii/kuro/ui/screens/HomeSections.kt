@@ -113,6 +113,8 @@ import com.ayashii.kuro.ui.components.TrackItem
 import com.ayashii.kuro.ui.components.TrackOptionsBottomSheet
 import com.ayashii.kuro.ui.components.rememberReducedMotion
 import com.ayashii.kuro.ui.theme.KuroAppTheme
+import com.ayashii.kuro.ui.theme.KuroRadius
+import com.ayashii.kuro.ui.theme.KuroSpacing
 import com.ayashii.kuro.ui.motion.KuroFlowEngine.kuroElasticPress
 import com.ayashii.kuro.ui.motion.KuroMotion as MotionTokens
 import com.ayashii.kuro.ui.theme.KuroMotion
@@ -260,7 +262,7 @@ internal fun HomeShelvesColumn(
                                 state = rowState,
                                 flingBehavior = snapFling,
                                 contentPadding = PaddingValues(horizontal = 16.dp),
-                                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                                horizontalArrangement = Arrangement.spacedBy(KuroSpacing.md),
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .nestedScroll(shelfNestedScroll)
@@ -327,7 +329,7 @@ internal fun HomeShelvesColumn(
                                     }
                                 }
                             if (pages.size > 1) {
-                                Spacer(modifier = Modifier.height(10.dp))
+                                Spacer(modifier = Modifier.height(KuroSpacing.sm))
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.Center,
@@ -387,7 +389,7 @@ internal fun HomeShelvesColumn(
                         ShelfStaggerEntrance(order = idx) {
                             LazyRow(
                                 contentPadding = PaddingValues(horizontal = 16.dp),
-                                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                                horizontalArrangement = Arrangement.spacedBy(KuroSpacing.md),
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .nestedScroll(shelfNestedScroll)
@@ -444,8 +446,8 @@ internal fun HomeMonochromeSkeleton() {
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(horizontal = 16.dp, vertical = 14.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
+            .padding(horizontal = KuroSpacing.lg, vertical = KuroSpacing.lg),
+        verticalArrangement = Arrangement.spacedBy(KuroSpacing.md)
     ) {
         Box(
             modifier = Modifier
@@ -465,11 +467,11 @@ internal fun HomeMonochromeSkeleton() {
             ) {
                 Box(
                     modifier = Modifier
-                        .size(50.dp)
+                        .size(KuroSpacing.huge)
                         .drawBehind {
                             drawRoundRect(
                                 color = baseColor.copy(alpha = pulseAlpha),
-                                cornerRadius = CornerRadius(6.dp.toPx())
+                                cornerRadius = CornerRadius(KuroRadius.lg.toPx())
                             )
                         }
                 )
@@ -512,7 +514,7 @@ internal fun HomeMonochromeSkeleton() {
                         .drawBehind {
                             drawRoundRect(
                                 color = baseColor.copy(alpha = pulseAlpha * 0.85f),
-                                cornerRadius = CornerRadius(12.dp.toPx())
+                                cornerRadius = CornerRadius(KuroRadius.xl.toPx())
                             )
                         }
                 )
@@ -531,14 +533,14 @@ private fun SpeedDialSectionHeader(
         modifier = Modifier
             .fillMaxWidth()
             .clickable { onClick() }
-            .padding(start = 16.dp, end = 16.dp, top = 18.dp, bottom = 10.dp),
+            .padding(start = KuroSpacing.lg, end = KuroSpacing.lg, top = KuroSpacing.xl, bottom = KuroSpacing.sm),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Text(
             text = title,
             style = Typography.headlineSmall.copy(
                 fontSize = 20.sp,
-                fontWeight = FontWeight.Bold
+                fontWeight = FontWeight.SemiBold
             ),
             color = colors.textPrimary,
             maxLines = 1,
@@ -565,7 +567,7 @@ private fun SimilarToSectionHeader(
         modifier = Modifier
             .fillMaxWidth()
             .clickable { onClick() }
-            .padding(start = 16.dp, end = 16.dp, top = 22.dp, bottom = 10.dp),
+            .padding(start = KuroSpacing.lg, end = KuroSpacing.lg, top = KuroSpacing.xl, bottom = KuroSpacing.sm),
         verticalAlignment = Alignment.CenterVertically
     ) {
         if (!avatarUrl.isNullOrBlank()) {
@@ -583,7 +585,7 @@ private fun SimilarToSectionHeader(
         Column(modifier = Modifier.weight(1f)) {
             Text(
                 text = title,
-                style = Typography.headlineSmall.copy(fontSize = 20.sp, fontWeight = FontWeight.Bold),
+                style = Typography.headlineSmall.copy(fontSize = 20.sp, fontWeight = FontWeight.SemiBold),
                 color = colors.textPrimary,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
@@ -603,14 +605,14 @@ private fun HomeSectionHeader(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(start = 16.dp, end = 16.dp, top = 20.dp, bottom = 8.dp),
+            .padding(start = KuroSpacing.lg, end = KuroSpacing.lg, top = KuroSpacing.xl, bottom = KuroSpacing.sm),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
         Column(modifier = Modifier.weight(1f)) {
             Text(
                 text = title,
-                style = Typography.headlineSmall.copy(fontSize = 20.sp, fontWeight = FontWeight.Bold),
+                style = Typography.headlineSmall.copy(fontSize = 20.sp, fontWeight = FontWeight.SemiBold),
                 color = colors.textPrimary,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
@@ -629,14 +631,14 @@ private fun HomeSectionHeader(
             ) {
                 Text(
                     text = actionText,
-                    style = Typography.labelLarge.copy(fontWeight = FontWeight.Bold, fontSize = 13.sp),
+                    style = Typography.labelLarge.copy(fontWeight = FontWeight.SemiBold, fontSize = 12.sp),
                     color = colors.textMuted,
                     maxLines = 1,
                     softWrap = false
                 )
             }
         } else if (showChevron) {
-            IconButton(onClick = onActionClick, modifier = Modifier.size(32.dp)) {
+            IconButton(onClick = onActionClick, modifier = Modifier.size(KuroSpacing.huge)) {
                 Icon(
                     imageVector = Icons.Default.KeyboardArrowRight,
                     contentDescription = "Open section",

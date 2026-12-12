@@ -46,7 +46,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
@@ -64,6 +63,8 @@ import com.ayashii.kuro.ui.motion.KuroFlowEngine
 import com.ayashii.kuro.ui.motion.KuroFlowEngine.kuroElasticPress
 import com.ayashii.kuro.ui.motion.KuroMotion
 import com.ayashii.kuro.ui.theme.KuroAppTheme
+import com.ayashii.kuro.ui.theme.KuroRadius
+import com.ayashii.kuro.ui.theme.KuroSpacing
 import com.ayashii.kuro.ui.theme.Typography
 import kotlin.math.abs
 
@@ -109,8 +110,9 @@ fun MiniPlayer(
     )
 
     val liftProgress = ((-animatedOffsetY) / 140f).coerceIn(0f, 1f)
-    val dynamicCornerDp = (liftProgress * 18f).dp
-    val solidContainerColor = if (colors.isDark) Color(0xFF141414) else Color(0xFFF6F6F6)
+    val dynamicCornerDp = (liftProgress * 16f).dp
+    /* Surface token card (#181818 dark) agar terpisah dari background & navbar. */
+    val solidContainerColor = colors.card
 
     /* HERO MORPH: sharedBounds on the whole mini surface. Shared-element modifiers*/
     /* must come BEFORE size/clip/background so the bounds morph, then the visual*/
@@ -221,21 +223,22 @@ fun MiniPlayer(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(0.8.dp)
+                .height(1.dp)
                 .background(colors.border.copy(alpha = 0.55f))
         )
 
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 8.dp)
+                .height(KuroSpacing.giant)
+                .padding(horizontal = KuroSpacing.md)
                 .graphicsLayer {
                     translationX = animatedOffsetX * 0.42f
                 },
             verticalAlignment = Alignment.CenterVertically
         ) {
             Box(
-                modifier = Modifier.size(44.dp),
+                modifier = Modifier.size(KuroSpacing.huge),
                 contentAlignment = Alignment.Center
             ) {
                 AnimatedContent(
@@ -275,15 +278,15 @@ fun MiniPlayer(
                         model = artworkRequest,
                         contentDescription = animatedTrack.title,
                         modifier = artworkModifier
-                            .size(44.dp)
-                            .clip(RoundedCornerShape(8.dp))
+                            .size(KuroSpacing.huge)
+                            .clip(RoundedCornerShape(KuroRadius.lg))
                             .background(colors.card),
                         contentScale = ContentScale.Crop
                     )
                 }
             }
 
-            Spacer(modifier = Modifier.width(12.dp))
+            Spacer(modifier = Modifier.width(KuroSpacing.md))
 
             Column(
                 modifier = Modifier.weight(1f)
@@ -317,7 +320,7 @@ fun MiniPlayer(
                         Text(
                             text = animatedTrack.title,
                             style = Typography.titleSmall.copy(fontSize = 14.sp),
-                            fontWeight = FontWeight.Bold,
+                            fontWeight = FontWeight.SemiBold,
                             color = colors.textPrimary,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
@@ -344,7 +347,7 @@ fun MiniPlayer(
                         onFavoriteClick()
                     }
                 },
-                modifier = Modifier.size(38.dp)
+                modifier = Modifier.size(KuroSpacing.huge)
             ) {
                 Icon(
                     imageVector = Icons.Outlined.Speaker,
@@ -356,7 +359,7 @@ fun MiniPlayer(
 
             if (isLoading) {
                 Box(
-                    modifier = Modifier.size(40.dp),
+                    modifier = Modifier.size(KuroSpacing.huge),
                     contentAlignment = Alignment.Center
                 ) {
                     CircularProgressIndicator(
@@ -374,7 +377,7 @@ fun MiniPlayer(
                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         onPlayPauseClick()
                     },
-                    modifier = Modifier.size(40.dp)
+                    modifier = Modifier.size(KuroSpacing.huge)
                 ) {
                     AnimatedContent(
                         targetState = isPlaying,

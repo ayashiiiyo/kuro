@@ -113,6 +113,8 @@ import com.ayashii.kuro.ui.components.TrackItem
 import com.ayashii.kuro.ui.components.TrackOptionsBottomSheet
 import com.ayashii.kuro.ui.components.rememberReducedMotion
 import com.ayashii.kuro.ui.theme.KuroAppTheme
+import com.ayashii.kuro.ui.theme.KuroRadius
+import com.ayashii.kuro.ui.theme.KuroSpacing
 import com.ayashii.kuro.ui.motion.KuroFlowEngine.kuroElasticPress
 import com.ayashii.kuro.ui.motion.KuroMotion as MotionTokens
 import com.ayashii.kuro.ui.theme.KuroMotion
@@ -246,8 +248,8 @@ fun HomeScreen(
             "Workout" -> Color(0xFF3B241E)
             else -> dominantAmbient
         }
-        val blended = if (selectedGenre == "Semua") dominantAmbient else lerp(dominantAmbient, moodBoost, 0.55f)
-        blended.copy(alpha = if (colors.isDark) 0.36f else 0.14f)
+        val blended = if (selectedGenre == "Semua") dominantAmbient else lerp(dominantAmbient, moodBoost, 0.35f)
+        blended.copy(alpha = if (colors.isDark) 0.20f else 0.08f)
     }
 
     val onSmartItemTap: (Track, List<Track>) -> Unit = { item, sectionTracks ->
@@ -270,7 +272,7 @@ fun HomeScreen(
                     )
                 )
                 .statusBarsPadding()
-                .padding(top = 2.dp)
+                .padding(top = KuroSpacing.sm)
         ) {
             HomeTopBar(
                 currentAccount = currentAccount,
@@ -331,10 +333,7 @@ fun HomeScreen(
                     )
                     Box(
                         modifier = Modifier
-                            .height(32.dp)
-                            .clip(CircleShape)
-                            .background(chipBg)
-                            .border(1.dp, chipBorder, CircleShape)
+                            .height(KuroSpacing.huge)
                             .clickable {
                                 if (isResetChip || isSelected) {
                                     if (selectedGenre != "Semua") {
@@ -347,10 +346,18 @@ fun HomeScreen(
                                     selectedGenre = genreKey
                                     viewModel.loadGenreTracks(genreKey)
                                 }
-                            }
-                            .padding(horizontal = if (isResetChip) 10.dp else 14.dp),
+                            },
                         contentAlignment = Alignment.Center
                     ) {
+                        Box(
+                            modifier = Modifier
+                                .height(36.dp)
+                                .clip(RoundedCornerShape(KuroRadius.full))
+                                .background(chipBg)
+                                .border(1.dp, chipBorder, RoundedCornerShape(KuroRadius.full))
+                                .padding(horizontal = KuroSpacing.md),
+                            contentAlignment = Alignment.Center
+                        ) {
                         if (isResetChip) {
                             Icon(
                                 imageVector = Icons.Default.Close,
@@ -361,13 +368,15 @@ fun HomeScreen(
                         } else {
                             Text(
                                 text = genreLabel,
-                                style = Typography.labelMedium.copy(
-                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
+                                style = Typography.labelLarge.copy(
+                                    fontSize = 14.sp,
+                                    fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium
                                 ),
                                 color = chipContent,
                                 maxLines = 1,
                                 softWrap = false
                             )
+                        }
                         }
                     }
                 }
@@ -688,7 +697,7 @@ private fun HomeTopBar(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 4.dp)
+            .padding(horizontal = KuroSpacing.lg, vertical = KuroSpacing.xs)
             .graphicsLayer {
                 alpha = entrance.value
                 translationY = (1f - entrance.value) * (-6).dp.toPx()
@@ -701,46 +710,57 @@ private fun HomeTopBar(
                 account = currentAccount,
                 onClick = onProfileClick
             )
-            Spacer(modifier = Modifier.width(12.dp))
-            Icon(
-                painter = painterResource(id = R.drawable.ic_notification),
-                contentDescription = "Kuro",
-                tint = colors.textPrimary,
-                modifier = Modifier.size(24.dp)
-            )
-            Spacer(modifier = Modifier.width(6.dp))
-            Text(
-                text = "Kuro",
-                style = Typography.headlineMedium.copy(
-                    fontSize = 22.sp,
-                    fontWeight = FontWeight.Bold
-                ),
-                color = colors.textPrimary
-            )
+            Spacer(modifier = Modifier.width(KuroSpacing.md))
+            Column {
+                val hour = remember { java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY) }
+                Text(
+                    text = stringResource(
+                        when (hour) {
+                            in 5..10 -> R.string.greeting_morning
+                            in 11..14 -> R.string.greeting_afternoon
+                            in 15..18 -> R.string.greeting_evening
+                            else -> R.string.greeting_night
+                        }
+                    ),
+                    style = Typography.headlineMedium.copy(
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.SemiBold
+                    ),
+                    color = colors.textPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = "Kuro",
+                    style = Typography.bodySmall.copy(fontSize = 12.sp),
+                    color = colors.textMuted,
+                    maxLines = 1
+                )
+            }
         }
 
         Row(verticalAlignment = Alignment.CenterVertically) {
             IconButton(
                 onClick = onRecentsClick,
-                modifier = Modifier.size(36.dp)
+                modifier = Modifier.size(KuroSpacing.huge)
             ) {
                 Icon(
                     imageVector = Icons.Outlined.History,
                     contentDescription = "History",
                     tint = colors.textPrimary,
-                    modifier = Modifier.size(22.dp)
+                    modifier = Modifier.size(24.dp)
                 )
             }
             Spacer(modifier = Modifier.width(2.dp))
             IconButton(
                 onClick = onSearchClick,
-                modifier = Modifier.size(36.dp)
+                modifier = Modifier.size(KuroSpacing.huge)
             ) {
                 Icon(
                     imageVector = Icons.Default.Search,
                     contentDescription = "Search",
                     tint = colors.textPrimary,
-                    modifier = Modifier.size(22.dp)
+                    modifier = Modifier.size(24.dp)
                 )
             }
         }
@@ -767,7 +787,7 @@ fun AccountTopButton(
     val interaction = remember { MutableInteractionSource() }
     Box(
         modifier = Modifier
-            .size(34.dp)
+            .size(KuroSpacing.huge)
             .kuroElasticPress(interaction, pressedScale = 0.92f)
             .clip(CircleShape)
             .background(if (!showPhoto) colors.accent else colors.card)
@@ -785,7 +805,7 @@ fun AccountTopButton(
                 contentScale = ContentScale.Crop,
                 onError = { avatarLoadFailed = true },
                 modifier = Modifier
-                    .fillMaxSize()
+                    .size(40.dp)
                     .clip(CircleShape)
             )
         } else {

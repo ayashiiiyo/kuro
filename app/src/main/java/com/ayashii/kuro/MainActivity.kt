@@ -33,6 +33,7 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -83,6 +84,10 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -97,15 +102,15 @@ import com.ayashii.kuro.ui.components.MiniPlayer
 import com.ayashii.kuro.ui.components.UpdateDialog
 import com.ayashii.kuro.ui.components.rememberPlaybackProgressRatio
 import com.ayashii.kuro.ui.motion.KuroFlowEngine
-import com.ayashii.kuro.ui.motion.KuroFlowEngine.kuroElasticPress
 import com.ayashii.kuro.ui.motion.KuroFlowEngine.kuroFlowPagerTransition
 import com.ayashii.kuro.ui.motion.KuroMotion as FlowMotion
 import com.ayashii.kuro.ui.navigation.Screen
 import com.ayashii.kuro.ui.screens.HomeScreen
 import com.ayashii.kuro.ui.screens.LibraryScreen
 import com.ayashii.kuro.ui.screens.SearchScreen
-import com.ayashii.kuro.ui.screens.VibeScreen
 import com.ayashii.kuro.ui.theme.KuroAppTheme
+import com.ayashii.kuro.ui.theme.KuroRadius
+import com.ayashii.kuro.ui.theme.KuroSpacing
 import com.ayashii.kuro.ui.theme.KuroMotion as ThemeKuroMotion
 import com.ayashii.kuro.ui.theme.KuroTheme
 import com.ayashii.kuro.viewmodel.MusicViewModel
@@ -340,15 +345,15 @@ fun MainAppScreen(viewModel: MusicViewModel, onPageChanged: (Int) -> Unit = {}) 
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(0.8.dp)
-                            .background(Color.Transparent)
+                            .height(1.dp)
+                            .background(colors.border.copy(alpha = 0.5f))
                     )
                     BoxWithConstraints(
                         modifier = Modifier
                             .fillMaxWidth()
                             .navigationBarsPadding()
-                            .height(60.dp)
-                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                            .height(64.dp)
+                            .padding(horizontal = KuroSpacing.sm, vertical = KuroSpacing.xs)
                             .pointerInput(pagerState.currentPage) {
                                 detectHorizontalDragGestures(
                                     onDragStart = { navSwipeOffsetX = 0f },
@@ -374,16 +379,17 @@ fun MainAppScreen(viewModel: MusicViewModel, onPageChanged: (Int) -> Unit = {}) 
                         val density = LocalDensity.current
                         val tabWidthDp = maxWidth / navItems.size
                         val tabWidthPx = with(density) { tabWidthDp.toPx() }
+                        /* Pill aktif: surface step + hairline, tenang tanpa glow. */
                         val pillColor by animateColorAsState(
-                            targetValue = Color.Transparent,
-                            animationSpec = tween(220),
+                            targetValue = colors.card,
+                            animationSpec = tween(240, easing = KuroFlowEngine.EmphasizedDecelerate),
                             label = "nav_pill_color"
                         )
                         val livePage = (pagerState.currentPage + pagerState.currentPageOffsetFraction)
                             .coerceIn(0f, (navItems.size - 1).toFloat())
                         val animatedPage by animateFloatAsState(
                             targetValue = livePage,
-                            animationSpec = KuroFlowEngine.fluidSpring(),
+                            animationSpec = tween(260, easing = KuroFlowEngine.EmphasizedDecelerate),
                             label = "nav_pill_page"
                         )
 
@@ -395,9 +401,14 @@ fun MainAppScreen(viewModel: MusicViewModel, onPageChanged: (Int) -> Unit = {}) 
                                 .graphicsLayer {
                                     translationX = animatedPage * tabWidthPx
                                 }
-                                .padding(horizontal = 6.dp, vertical = 2.dp)
-                                .clip(RoundedCornerShape(18.dp))
+                                .padding(horizontal = KuroSpacing.xs, vertical = KuroSpacing.xxs)
+                                .clip(RoundedCornerShape(KuroRadius.xxl))
                                 .background(pillColor)
+                                .border(
+                                    1.dp,
+                                    colors.border.copy(alpha = 0.5f),
+                                    RoundedCornerShape(KuroRadius.xxl)
+                                )
                         )
 
                         Row(
@@ -408,13 +419,13 @@ fun MainAppScreen(viewModel: MusicViewModel, onPageChanged: (Int) -> Unit = {}) 
                             navItems.forEachIndexed { index, screen ->
                                 val selected = pagerState.currentPage == index
                                 val itemAlpha by animateFloatAsState(
-                                    targetValue = if (selected) 1f else 0.62f,
-                                    animationSpec = KuroFlowEngine.snappySpring(),
+                                    targetValue = if (selected) 1f else 0.72f,
+                                    animationSpec = tween(240, easing = KuroFlowEngine.EmphasizedDecelerate),
                                     label = "nav_item_alpha"
                                 )
                                 val iconScale by animateFloatAsState(
-                                    targetValue = if (selected) 1.08f else 0.96f,
-                                    animationSpec = KuroFlowEngine.elasticSpring(),
+                                    targetValue = if (selected) 1f else 0.98f,
+                                    animationSpec = tween(240, easing = KuroFlowEngine.EmphasizedDecelerate),
                                     label = "nav_item_scale"
                                 )
                                 val itemColor by animateColorAsState(
@@ -427,7 +438,10 @@ fun MainAppScreen(viewModel: MusicViewModel, onPageChanged: (Int) -> Unit = {}) 
                                     modifier = Modifier
                                         .weight(1f)
                                         .fillMaxHeight()
-                                        .kuroElasticPress(interactionSource, pressedScale = 0.92f)
+                                        .semantics {
+                                            role = Role.Tab
+                                            selected = pagerState.currentPage == index
+                                        }
                                         .clickable(
                                             interactionSource = interactionSource,
                                             indication = null
@@ -439,22 +453,22 @@ fun MainAppScreen(viewModel: MusicViewModel, onPageChanged: (Int) -> Unit = {}) 
                                     verticalArrangement = Arrangement.Center
                                 ) {
                                     Icon(
-                                        imageVector = screen.icon,
+                                        imageVector = if (selected) screen.selectedIcon else screen.icon,
                                         contentDescription = stringResource(screen.titleRes),
                                         tint = itemColor,
                                         modifier = Modifier
-                                            .size(22.dp)
+                                            .size(24.dp)
                                             .graphicsLayer {
                                                 alpha = itemAlpha
                                                 scaleX = iconScale
                                                 scaleY = iconScale
                                             }
                                     )
-                                    Spacer(modifier = Modifier.height(2.dp))
+                                    Spacer(modifier = Modifier.height(KuroSpacing.xxs))
                                     Text(
                                         text = stringResource(screen.titleRes),
-                                        fontSize = 11.sp,
-                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                        fontSize = 12.sp,
+                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                                         color = itemColor,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
@@ -504,7 +518,6 @@ fun MainAppScreen(viewModel: MusicViewModel, onPageChanged: (Int) -> Unit = {}) 
                                 viewModel = viewModel,
                                 pageOffsetProvider = pageOffsetProvider
                             )
-                            2 -> VibeScreen(viewModel = viewModel)
                             else -> LibraryScreen(viewModel = viewModel)
                         }
                     }

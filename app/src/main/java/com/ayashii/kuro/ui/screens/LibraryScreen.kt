@@ -2,6 +2,7 @@ package com.ayashii.kuro.ui.screens
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
@@ -9,6 +10,8 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -51,6 +54,7 @@ import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.outlined.BookmarkBorder
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.FavoriteBorder
+import androidx.compose.material.icons.outlined.GraphicEq
 import androidx.compose.material.icons.outlined.QueueMusic
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -148,6 +152,8 @@ fun LibraryScreen(
     var showQueueSheet by rememberSaveable { mutableStateOf(false) }
     var showSettingsDialog by rememberSaveable { mutableStateOf(false) }
     var showCreateDialog by rememberSaveable { mutableStateOf(false) }
+    /* Vibe bukan tab lagi: dibuka sebagai overlay penuh dari Library. */
+    var showVibe by rememberSaveable { mutableStateOf(false) }
     var playlistToDeleteId by rememberSaveable { mutableStateOf<String?>(null) }
     var newPlaylistName by rememberSaveable { mutableStateOf("") }
 
@@ -165,15 +171,19 @@ fun LibraryScreen(
         playlistToDeleteId?.let { id -> playlists.firstOrNull { it.id == id } }
     }
 
-    BackHandler(enabled = !isPlayerExpanded && selectedPlaylistId == null && selectedTab != 0) {
+    BackHandler(enabled = !isPlayerExpanded && !showVibe && selectedPlaylistId == null && selectedTab != 0) {
         selectedTab = 0
         coroutineScope.launch {
             libPagerState.animateScrollToPage(0, animationSpec = KuroMotion.appleFluidSpring())
         }
     }
 
-    BackHandler(enabled = !isPlayerExpanded && selectedPlaylistId != null) {
+    BackHandler(enabled = !isPlayerExpanded && !showVibe && selectedPlaylistId != null) {
         selectedPlaylistId = null
+    }
+
+    BackHandler(enabled = !isPlayerExpanded && showVibe) {
+        showVibe = false
     }
 
     val colors = KuroAppTheme.colors
@@ -354,6 +364,15 @@ fun LibraryScreen(
                                 when (tab) {
                                     0 -> {
                                         LazyColumn(modifier = Modifier.fillMaxSize()) {
+                                            item(key = "vibe_entry") {
+                                                PinnedLibraryCard(
+                                                    title = stringResource(R.string.tab_vibe),
+                                                    subtitle = stringResource(R.string.vibe_subtitle),
+                                                    icon = Icons.Outlined.GraphicEq,
+                                                    isPinned = false,
+                                                    onClick = { showVibe = true }
+                                                )
+                                            }
                                             item(key = "section_pinned") {
                                                 Text(
                                                     text = stringResource(R.string.lib_section_pinned),
@@ -659,6 +678,53 @@ fun LibraryScreen(
                         )
                     }
                 }            }
+        }
+    }
+
+    AnimatedVisibility(
+        visible = showVibe,
+        enter = slideInVertically(
+            animationSpec = tween(260, easing = KuroMotion.EmphasizedDecelerate),
+            initialOffsetY = { it }
+        ) + fadeIn(tween(200)),
+        exit = slideOutVertically(
+            animationSpec = tween(220, easing = KuroMotion.EmphasizedAccelerate),
+            targetOffsetY = { it }
+        ) + fadeOut(tween(160))
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(colors.background)
+                .statusBarsPadding()
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                IconButton(
+                    onClick = { showVibe = false },
+                    modifier = Modifier.size(48.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.ArrowBack,
+                        contentDescription = stringResource(R.string.tab_library),
+                        tint = colors.textPrimary,
+                        modifier = Modifier.size(24.dp)
+                    )
+                }
+                Text(
+                    text = stringResource(R.string.tab_library),
+                    style = Typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                    color = colors.textPrimary
+                )
+            }
+            VibeScreen(
+                viewModel = viewModel,
+                modifier = Modifier.weight(1f)
+            )
         }
     }
 
