@@ -109,23 +109,14 @@ jobs:
           VERSION_NAME: ${{ steps.apk.outputs.version }}
         run: |
           cat > RELEASE_NOTES.md <<'EOF'
-          ## Kuro v4.0.7 — Lyrics Scroll Polish & Cleaner Home
+          ## Kuro v4.0.9 — Calmer Home, Three-Tab Navigation & Design Polish
 
-          - **Lyrics (Spotify-style)**:
-            - New animated intro dots while the song is in its intro or an instrumental gap.
-            - Auto-scroll now lands the active line precisely (pixel-based) instead of jumping by item.
-            - Edge fades are drawn as a mask on the list itself — no more visible dark rectangles on the gradient.
-            - Inactive lines scale down slightly; active line pops with a spring.
-            - Background colour now animates smoothly between songs.
-            - Share chip is icon-only; language chip only appears when translation is on (with expand animation).
-            - Chips row scrolls horizontally instead of wrapping.
-          - **Home**:
-            - Genre chips are pill-shaped, slightly taller, with brighter inactive background.
-            - Speed dial tiles: label bolder, no idle border, smaller corner radius.
-            - "See all" action text is bolder and muted, no border.
-            - Account button moved to the left of the top bar.
-            - Bottom navigation: divider and pill removed, dimmer inactive tabs.
-          - **Typography**: labelSmall switched from monospace to Outfit for a cleaner chip look.
+          - **Navigation**: bottom bar is now Home, Search and Library. Vibe moved into Library as an entry card that opens the full Vibe screen, with a calmer GraphicEq icon instead of the sparkle.
+          - **Home**: greeting header based on time of day, consistent 16dp page padding and section rhythm, taller chips with proper touch targets, and quick-pick tiles whose artwork now bleeds into the tile with a gradient from the artwork's dominant color instead of looking pasted on. The playing indicator is a thin white hairline.
+          - **MiniPlayer**: 64dp bar, 48dp artwork and touch targets, clearer surface separation.
+          - **Search, FullPlayer & sheets**: unified spacing/radius tokens, locked type scale with line heights, no more ExtraBold, skeleton loading in Search and Library, sentence-case labels, and hardcoded copy moved into string resources.
+          - **Copy**: removed the "RUST ENGINE" badge, uppercase labels and exclamation marks from the interface.
+          - **Fixes**: playlist sync no longer wipes local playlists when a fetch fails, and offline downloads no longer delete unrelated files on name collisions.
           - Published signed release, per-ABI, and debug APKs.
           EOF
           gh release delete "$RELEASE_TAG" --yes --cleanup-tag 2>/dev/null || true
@@ -134,7 +125,7 @@ jobs:
             "${{ steps.apk.outputs.arm64_path }}" \
             "${{ steps.apk.outputs.arm32_path }}" \
             "${{ steps.apk.outputs.debug_path }}" \
-            --title "Kuro $RELEASE_TAG (Lyrics Scroll Polish & Cleaner Home)" \
+            --title "Kuro $RELEASE_TAG (Calmer Home & Three-Tab Navigation)" \
             --notes-file RELEASE_NOTES.md \
             --latest
 
