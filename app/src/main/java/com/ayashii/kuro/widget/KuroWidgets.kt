@@ -28,6 +28,7 @@ import coil.request.ImageRequest
 import coil.request.SuccessResult
 import com.ayashii.kuro.MainActivity
 import com.ayashii.kuro.R
+import com.ayashii.kuro.data.model.ArtworkUrls
 import com.ayashii.kuro.data.model.Track
 import com.ayashii.kuro.data.remote.MusicRepository
 import com.ayashii.kuro.service.PlaybackService
@@ -37,6 +38,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 private const val COMMAND_ACTION = "com.ayashii.kuro.widget.COMMAND"
@@ -48,6 +50,7 @@ private const val KEY_PLAYING = "playing"
 private const val KEY_POSITION = "position"
 private const val KEY_DURATION = "duration"
 private const val KEY_REPEAT_MODE = "repeat_mode"
+private const val KEY_ACCOUNT_FP = "account_fp"
 
 private object WidgetRenderer {
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -60,10 +63,97 @@ private object WidgetRenderer {
     @Volatile private var cachedBackdropKey: String? = null
     @Volatile private var cachedBackdropBitmap: Bitmap? = null
 
+    /* Finding 29: the widget providers are exported, so any app can send
+       APPWIDGET_UPDATE broadcasts. External updates are coalesced to at
+       most one render per interval (with one trailing render so the last
+       state still lands); in-app updates use updateNow and are not delayed. */
+    private const val EXTERNAL_UPDATE_MIN_INTERVAL_MS = 1_000L
+    private const val ARTWORK_RETRY_BASE_MS = 5_000L
+    private const val ARTWORK_RETRY_MAX_MS = 300_000L
+    @Volatile private var lastExternalUpdateMs = 0L
+    @Volatile private var pendingExternalUpdateJob: Job? = null
+    @Volatile private var artworkFailureTrackId: String? = null
+    @Volatile private var artworkFailureCount = 0
+    @Volatile private var artworkNextRetryMs = 0L
+
     fun update(context: Context) {
+        val appContext = context.applicationContext
+        val now = android.os.SystemClock.elapsedRealtime()
+        val waitMs = synchronized(stateLock) {
+            val elapsed = now - lastExternalUpdateMs
+            when {
+                elapsed >= EXTERNAL_UPDATE_MIN_INTERVAL_MS -> {
+                    lastExternalUpdateMs = now
+                    0L
+                }
+                pendingExternalUpdateJob?.isActive == true -> -1L
+                else -> EXTERNAL_UPDATE_MIN_INTERVAL_MS - elapsed
+            }
+        }
+        when {
+            waitMs == 0L -> updateNow(appContext)
+            waitMs > 0L -> {
+                synchronized(stateLock) {
+                    if (pendingExternalUpdateJob?.isActive != true) {
+                        pendingExternalUpdateJob = scope.launch {
+                            delay(waitMs)
+                            synchronized(stateLock) {
+                                lastExternalUpdateMs = android.os.SystemClock.elapsedRealtime()
+                                pendingExternalUpdateJob = null
+                            }
+                            updateNow(appContext)
+                        }
+                    }
+                }
+            }
+            /* else: a trailing update is already scheduled; drop this one */
+        }
+    }
+
+    fun updateNow(context: Context) {
         try {
             updateInternal(context)
         } catch (_: Exception) {}
+    }
+
+    private fun recordArtworkFailure(trackId: String) {
+        synchronized(stateLock) {
+            artworkFailureCount = if (artworkFailureTrackId == trackId) {
+                artworkFailureCount + 1
+            } else {
+                artworkFailureTrackId = trackId
+                1
+            }
+            val shift = (artworkFailureCount - 1).coerceAtMost(6)
+            val backoffMs = (ARTWORK_RETRY_BASE_MS shl shift).coerceAtMost(ARTWORK_RETRY_MAX_MS)
+            artworkNextRetryMs = android.os.SystemClock.elapsedRealtime() + backoffMs
+        }
+    }
+
+    private fun clearArtworkFailure() {
+        synchronized(stateLock) {
+            artworkFailureTrackId = null
+            artworkFailureCount = 0
+            artworkNextRetryMs = 0L
+        }
+    }
+
+    /* Logout / account switch: forget the previous account's artwork so a
+       neutral widget never renders it from the in-memory cache, and cancel
+       any artwork load still in flight for the old track. */
+    fun clearCachedState() {
+        artworkJob?.cancel()
+        pendingExternalUpdateJob?.cancel()
+        pendingExternalUpdateJob = null
+        clearArtworkFailure()
+        synchronized(stateLock) {
+            artworkLoadedFor = null
+            artworkLoadInProgressFor = null
+            cachedArtworkBitmap = null
+            cachedAccentColor = Color.parseColor("#1E1F24")
+            cachedBackdropKey = null
+            cachedBackdropBitmap = null
+        }
     }
 
     private fun updateInternal(context: Context) {
@@ -75,7 +165,12 @@ private object WidgetRenderer {
         if (compactIds.isEmpty() && squareIds.isEmpty()) return
 
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        val track = prefs.getString(KEY_TRACK, null)?.let(::decodeTrack)
+        val storedFp = prefs.getString(KEY_ACCOUNT_FP, null)?.takeIf { it.isNotBlank() }
+        val track = if (storedFp != null && storedFp != currentAccountFingerprint()) {
+            null
+        } else {
+            prefs.getString(KEY_TRACK, null)?.let(::decodeTrack)
+        }
         synchronized(stateLock) {
             if (track != null && artworkLoadedFor != track.id) {
                 cachedArtworkBitmap = null
@@ -91,7 +186,9 @@ private object WidgetRenderer {
         }
         track?.let {
             val shouldLoad = synchronized(stateLock) {
-                if (artworkLoadedFor != it.id && artworkLoadInProgressFor != it.id) {
+                val inBackoff = artworkFailureTrackId == it.id &&
+                    android.os.SystemClock.elapsedRealtime() < artworkNextRetryMs
+                if (!inBackoff && artworkLoadedFor != it.id && artworkLoadInProgressFor != it.id) {
                     artworkLoadInProgressFor = it.id
                     true
                 } else {
@@ -199,10 +296,25 @@ private object WidgetRenderer {
         artworkJob = scope.launch(Dispatchers.IO) {
             try {
                 val localThumb = com.ayashii.kuro.data.offline.OfflineMusicManager.getInstance(context).getLocalThumbnailUri(track.id)
-                val request = ImageRequest.Builder(context).data(localThumb ?: track.thumbnailUrlForDisplay(256)).allowHardware(false).build()
+                /* Findings 47/48: only allowlisted https artwork hosts or
+                   this app's own offline thumbnail file, decoded at a
+                   bounded 256px instead of the source dimensions. */
+                val artworkUrl = ArtworkUrls.sanitizedArtworkUrl(localThumb, context.filesDir)
+                    ?: ArtworkUrls.sanitizedArtworkUrl(track.thumbnailUrlForDisplay(256), context.filesDir)
+                if (artworkUrl == null) {
+                    recordArtworkFailure(track.id)
+                    if (artworkLoadInProgressFor == track.id) artworkLoadInProgressFor = null
+                    return@launch
+                }
+                val request = ImageRequest.Builder(context)
+                    .data(artworkUrl)
+                    .size(256, 256)
+                    .allowHardware(false)
+                    .build()
                 val result = Coil.imageLoader(context).execute(request) as? SuccessResult
                 val bitmap = (result?.drawable as? BitmapDrawable)?.bitmap
-                if (bitmap == null) {
+                if (bitmap == null || bitmap.width > 1024 || bitmap.height > 1024) {
+                    recordArtworkFailure(track.id)
                     if (artworkLoadInProgressFor == track.id) artworkLoadInProgressFor = null
                     return@launch
                 }
@@ -214,6 +326,7 @@ private object WidgetRenderer {
                 }
                 val rounded = roundedBitmap(bitmap)
                 val accentColor = extractWidgetAccentColor(bitmap)
+                clearArtworkFailure()
                 synchronized(stateLock) {
                     cachedArtworkBitmap = rounded
                     cachedAccentColor = accentColor
@@ -237,6 +350,7 @@ private object WidgetRenderer {
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
+                recordArtworkFailure(track.id)
                 synchronized(stateLock) {
                     if (artworkLoadInProgressFor == track.id) artworkLoadInProgressFor = null
                 }
@@ -367,7 +481,7 @@ class KuroWidgetActionReceiver : android.content.BroadcastReceiver() {
         fun finishOnce() {
             if (!finished.compareAndSet(false, true)) return
             try {
-                WidgetRenderer.update(appContext)
+                WidgetRenderer.updateNow(appContext)
             } catch (_: Exception) {}
             try {
                 pendingResult.finish()
@@ -435,6 +549,12 @@ class KuroWidgetActionReceiver : android.content.BroadcastReceiver() {
     }
 
     private fun toggleFavorite(context: Context, controller: MediaController) {
+        /* Bind the deferred remote write to the account that was current
+           when the user tapped, not whichever account is current when the
+           IO coroutine runs. */
+        val generation = runCatching {
+            com.ayashii.kuro.data.auth.AuthManager.getInstance().currentAccountGeneration()
+        }.getOrNull()
         val persisted = loadPersistedTrack(context)
         val metadata = controller.currentMediaItem?.mediaMetadata
         val id = controller.currentMediaItem?.mediaId?.takeIf { it.isNotBlank() } ?: persisted?.id ?: return
@@ -445,7 +565,8 @@ class KuroWidgetActionReceiver : android.content.BroadcastReceiver() {
         if (match != null) {
             val next = org.json.JSONArray()
             for (index in 0 until array.length()) if (index != match) next.put(array.getJSONObject(index))
-            prefs.edit().putString("fav_list", next.toString()).apply()
+            prefs.edit().putString("fav_list", next.toString())
+                .putString("fav_account_fp", currentAccountFingerprint().orEmpty()).apply()
         } else {
             val newEntry = org.json.JSONObject().apply {
                 put("id", id)
@@ -460,7 +581,8 @@ class KuroWidgetActionReceiver : android.content.BroadcastReceiver() {
             val next = org.json.JSONArray()
             next.put(newEntry)
             for (index in 0 until array.length()) next.put(array.getJSONObject(index))
-            prefs.edit().putString("fav_list", next.toString()).apply()
+            prefs.edit().putString("fav_list", next.toString())
+                .putString("fav_account_fp", currentAccountFingerprint().orEmpty()).apply()
         }
         if (persisted != null && persisted.id == id) {
             context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -470,7 +592,8 @@ class KuroWidgetActionReceiver : android.content.BroadcastReceiver() {
         }
         context.sendBroadcast(Intent(WIDGET_FAVORITES_CHANGED).setPackage(context.packageName))
         WidgetRenderer.scope.launch(Dispatchers.IO) {
-            MusicRepository.getInstance().setTrackLikeStatus(id, isLiked = isNowLiked)
+            MusicRepository.getInstance()
+                .setTrackLikeStatus(id, isLiked = isNowLiked, expectedGeneration = generation)
         }
     }
 }
@@ -490,7 +613,9 @@ internal fun persist(context: Context, controller: Player) {
             durationSeconds = controller.duration.takeIf { it > 0 }?.div(1000L) ?: 0,
             isFavorite = isFavorite(context, item.mediaId)
         )
-        prefs.edit().putString(KEY_TRACK, encodeTrack(track)).apply()
+        prefs.edit().putString(KEY_TRACK, encodeTrack(track))
+            .putString(KEY_ACCOUNT_FP, currentAccountFingerprint().orEmpty())
+            .apply()
     }
     prefs.edit().putBoolean(KEY_PLAYING, controller.playWhenReady)
         .putLong(KEY_POSITION, controller.currentPosition.coerceAtLeast(0))
@@ -514,9 +639,30 @@ private fun decodeTrack(raw: String): Track? = try {
     Track(data.getString("id"), data.optString("url"), data.optString("title"), data.optString("artist"), data.optString("thumbnailUrl"), data.optLong("durationSeconds"), isFavorite = data.optBoolean("isFavorite"))
 } catch (_: Exception) { null }
 
-fun updateKuroWidgets(context: Context) = WidgetRenderer.update(context)
+/* In-app updates (playback state, logout) render immediately; only the
+   exported providers' broadcasts go through the coalescing update(). */
+fun updateKuroWidgets(context: Context) = WidgetRenderer.updateNow(context)
 
-fun loadPersistedTrack(context: Context): Track? =
-    context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        .getString(KEY_TRACK, null)
-        ?.let(::decodeTrack)
+internal fun currentAccountFingerprint(): String? = runCatching {
+    com.ayashii.kuro.data.auth.AuthManager.getInstance().currentAccountFingerprint()
+}.getOrNull()
+
+/* Logout / account switch: wipe the persisted widget track and refresh all
+   widgets to their neutral placeholder state. */
+fun clearKuroWidgetState(context: Context) {
+    runCatching {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().clear().commit()
+    }
+    WidgetRenderer.clearCachedState()
+    updateKuroWidgets(context)
+}
+
+fun loadPersistedTrack(context: Context): Track? {
+    val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+    /* A track persisted under a different (or since logged-out) account is
+       not this session's to restore or act on. Untagged legacy rows are
+       still returned; the logout/switch clear removes them going forward. */
+    val storedFp = prefs.getString(KEY_ACCOUNT_FP, null)?.takeIf { it.isNotBlank() }
+    if (storedFp != null && storedFp != currentAccountFingerprint()) return null
+    return prefs.getString(KEY_TRACK, null)?.let(::decodeTrack)
+}

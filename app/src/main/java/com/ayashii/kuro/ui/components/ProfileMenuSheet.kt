@@ -56,6 +56,7 @@ import coil.compose.AsyncImage
 import com.ayashii.kuro.R
 import com.ayashii.kuro.data.auth.AuthManager
 import com.ayashii.kuro.data.auth.UserAccount
+import com.ayashii.kuro.data.model.ArtworkUrls
 import com.ayashii.kuro.ui.theme.KuroAppTheme
 import com.ayashii.kuro.ui.theme.Typography
 import com.ayashii.kuro.viewmodel.MusicViewModel
@@ -126,9 +127,10 @@ fun ProfileMenuSheet(
                         },
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    if (account?.avatarUrl != null && account.avatarUrl.isNotBlank() && !avatarError) {
+                    val validatedAvatarUrl = ArtworkUrls.sanitizedRemoteArtworkUrl(account?.avatarUrl)
+                    if (account != null && validatedAvatarUrl != null && !avatarError) {
                         AsyncImage(
-                            model = account.avatarUrl,
+                            model = validatedAvatarUrl,
                             contentDescription = account.name,
                             onError = { avatarError = true },
                             modifier = Modifier

@@ -28,9 +28,30 @@ object UiStateCache {
     private var lastSavedAtMs: Long = 0L
     /* Serialized pending save: null when no save is queued.*/
     private var pendingSave: UiSnapshot? = null
+    private var pendingEpoch: Long = 0L
     private var flushThread: Thread? = null
+    /* Bumped when the snapshot is cleared (logout / account switch). Saves
+       captured under an older epoch are dropped instead of writing the
+       previous account's personalized home back to disk after the delete. */
+    @Volatile
+    private var epoch: Long = 0L
+
+    fun clearSnapshot(context: Context) {
+        synchronized(saveLock) {
+            epoch += 1
+            pendingSave = null
+            lastSavedAtMs = 0L
+        }
+        runCatching {
+            synchronized(this) {
+                File(context.cacheDir, SNAPSHOT_FILE).delete()
+                File(context.cacheDir, "$SNAPSHOT_FILE.tmp").delete()
+            }
+        }
+    }
 
     fun saveSnapshot(context: Context, snapshot: UiSnapshot) {
+        val saveEpoch = epoch
         val enqueued: Boolean
         synchronized(saveLock) {
             /* Throttle: skip writing when a snapshot was persisted very recently and*/
@@ -38,6 +59,7 @@ object UiStateCache {
             val now = System.currentTimeMillis()
             if (pendingSave == null && now - lastSavedAtMs < MIN_SAVE_INTERVAL_MS) {
                 pendingSave = snapshot
+                pendingEpoch = saveEpoch
                 enqueueFlushLocked(context)
                 enqueued = false
             } else {
@@ -45,7 +67,7 @@ object UiStateCache {
             }
         }
         if (enqueued) {
-            writeSnapshotNow(context, snapshot)
+            writeSnapshotNow(context, snapshot, saveEpoch)
             synchronized(saveLock) {
                 lastSavedAtMs = System.currentTimeMillis()
                 pendingSave = null
@@ -60,12 +82,13 @@ object UiStateCache {
             try {
                 val waitMs = wakeAtMs - System.currentTimeMillis()
                 if (waitMs > 0) Thread.sleep(waitMs)
-                val pending = synchronized(saveLock) {
+                val pendingWithEpoch = synchronized(saveLock) {
                     val p = pendingSave
+                    val e = pendingEpoch
                     pendingSave = null
-                    p
+                    if (p == null) null else Pair(p, e)
                 } ?: return@Thread
-                writeSnapshotNow(context, pending)
+                writeSnapshotNow(context, pendingWithEpoch.first, pendingWithEpoch.second)
                 synchronized(saveLock) { lastSavedAtMs = System.currentTimeMillis() }
             } catch (_: InterruptedException) {
             } catch (_: Exception) {
@@ -73,7 +96,8 @@ object UiStateCache {
         }.also { it.isDaemon = true; it.start() }
     }
 
-    private fun writeSnapshotNow(context: Context, snapshot: UiSnapshot) {
+    private fun writeSnapshotNow(context: Context, snapshot: UiSnapshot, saveEpoch: Long) {
+        if (saveEpoch != epoch) return
         runCatching {
             val root = JSONObject().apply {
                 put("lastPage", snapshot.lastPage)
@@ -97,6 +121,7 @@ object UiStateCache {
             val file = File(context.cacheDir, SNAPSHOT_FILE)
             val tmp = File(context.cacheDir, "$SNAPSHOT_FILE.tmp")
             synchronized(this) {
+                if (saveEpoch != epoch) return@runCatching
                 tmp.writeText(root.toString())
                 if (!tmp.renameTo(file)) {
                     file.writeText(root.toString())

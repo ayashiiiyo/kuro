@@ -149,6 +149,15 @@ import com.ayashii.kuro.ui.theme.rememberDynamicDominantColor
 import com.ayashii.kuro.viewmodel.MusicViewModel
 import kotlinx.coroutines.delay
 
+/* Share links are rebuilt from a validated video id, never from the stored
+   or controller-supplied Track.url (which can be a signed stream URL or a
+   local content URI). */
+private val SHARE_VIDEO_ID_REGEX = Regex("^[A-Za-z0-9_-]{6,20}$")
+
+private fun canonicalTrackShareUrl(trackId: String): String? =
+    trackId.takeIf { SHARE_VIDEO_ID_REGEX.matches(it) }
+        ?.let { "https://www.youtube.com/watch?v=$it" }
+
 @OptIn(ExperimentalSharedTransitionApi::class)
 @Composable
 fun FullPlayerSheet(
@@ -807,8 +816,11 @@ fun FullPlayerSheet(
                             icon = Icons.Outlined.Share,
                             label = stringResource(R.string.player_share),
                             onClick = {
-                                try {
-                                    val shareTemplate = context.getString(R.string.player_share_text, track.title, track.artist, track.url)
+                                val shareUrl = canonicalTrackShareUrl(track.id)
+                                if (shareUrl != null) try {
+                                    val safeTitle = track.title.replace(Regex("\\s+"), " ").trim()
+                                    val safeArtist = track.artist.replace(Regex("\\s+"), " ").trim()
+                                    val shareTemplate = context.getString(R.string.player_share_text, safeTitle, safeArtist, shareUrl)
                                     val sendIntent = Intent(Intent.ACTION_SEND).apply {
                                         putExtra(Intent.EXTRA_TEXT, shareTemplate)
                                         type = "text/plain"
@@ -1270,6 +1282,8 @@ private fun RelatedTracksBottomSheet(
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val colors = KuroAppTheme.colors
+    /* Radio responses can repeat a track id; duplicate LazyColumn keys crash. */
+    val dedupedRelatedTracks = remember(relatedTracks) { relatedTracks.distinctBy { it.id } }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -1326,7 +1340,7 @@ private fun RelatedTracksBottomSheet(
 
             HorizontalDivider(color = colors.border.copy(alpha = 0.5f))
 
-            if (relatedTracks.isEmpty()) {
+            if (dedupedRelatedTracks.isEmpty()) {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1345,12 +1359,12 @@ private fun RelatedTracksBottomSheet(
                     modifier = Modifier.fillMaxWidth(),
                     contentPadding = PaddingValues(vertical = 8.dp)
                 ) {
-                    items(relatedTracks, key = { it.id }) { item ->
+                    items(dedupedRelatedTracks, key = { it.id }) { item ->
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clickable {
-                                    viewModel.playTrack(item, relatedTracks)
+                                    viewModel.playTrack(item, dedupedRelatedTracks)
                                     onDismiss()
                                 }
                                 .padding(horizontal = 18.dp, vertical = 8.dp),

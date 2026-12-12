@@ -19,6 +19,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.FileProvider
 import com.ayashii.kuro.BuildConfig
 import com.ayashii.kuro.R
+import com.ayashii.kuro.data.remote.readStringCapped
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
@@ -51,6 +52,7 @@ class UpdateManager private constructor(private val context: Context) {
         private const val NOTIFICATION_CHANNEL_UPDATE = "kuro_app_update_channel"
         private const val NOTIFICATION_ID_UPDATE = 2002
         private const val GITHUB_RELEASES_API_URL = "https://api.github.com/repos/ayashiiiyo/kuro/releases/latest"
+        private const val MAX_RELEASE_JSON_BYTES = 2L * 1024L * 1024L
 
         @Volatile
         private var instance: UpdateManager? = null
@@ -121,7 +123,7 @@ class UpdateManager private constructor(private val context: Context) {
             }
 
             val bodyString = try {
-                response.body?.string()
+                response.body.readStringCapped(MAX_RELEASE_JSON_BYTES)
             } finally {
                 response.close()
             } ?: return@withContext null
@@ -169,7 +171,10 @@ class UpdateManager private constructor(private val context: Context) {
                     }
                 }
 
-                if (downloadUrl != null && fileName != null) {
+                if (downloadUrl != null && fileName != null &&
+                    isTrustedUpdateDownloadUrl(downloadUrl) &&
+                    isSafeApkFileName(fileName)
+                ) {
                     return@withContext UpdateInfo(
                         versionName = tagName,
                         releaseNotes = cleanReleaseNotes(releaseNotes),
@@ -197,6 +202,12 @@ class UpdateManager private constructor(private val context: Context) {
      * When completed, verifies the download and prompts the package installer.
      */
     fun startDownloadAndInstall(updateInfo: UpdateInfo) {
+        if (!isTrustedUpdateDownloadUrl(updateInfo.downloadUrl) ||
+            !isSafeApkFileName(updateInfo.apkFileName)
+        ) {
+            Log.e(TAG, "Refusing update with untrusted download URL or file name")
+            return
+        }
         val downloadManager = context.getSystemService(Context.DOWNLOAD_SERVICE) as? DownloadManager
         if (downloadManager == null) {
             Log.e(TAG, "DownloadManager unavailable")
@@ -245,6 +256,12 @@ class UpdateManager private constructor(private val context: Context) {
                         showDownloadFailedNotification()
                         return
                     }
+                    if (!isVerifiedUpdateApk(destinationFile)) {
+                        Log.e(TAG, "Downloaded APK failed package/signer verification; discarding")
+                        runCatching { destinationFile.delete() }
+                        showDownloadFailedNotification()
+                        return
+                    }
                     if (hasInstallPermission()) {
                         showInstallNotification(updateInfo, destinationFile)
                         if (isAppForeground()) installApk(destinationFile)
@@ -277,7 +294,7 @@ class UpdateManager private constructor(private val context: Context) {
                 context,
                 onComplete,
                 IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE),
-                androidx.core.content.ContextCompat.RECEIVER_EXPORTED
+                androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED
             )
             receiverRegistered.set(true)
         } catch (e: Exception) {
@@ -303,6 +320,79 @@ class UpdateManager private constructor(private val context: Context) {
         }
         downloadIdRef.set(downloadId)
     }
+
+    /* The download URL comes from the GitHub API response; only the
+       project's own release assets over https may be downloaded. */
+    private fun isTrustedUpdateDownloadUrl(url: String): Boolean {
+        return try {
+            val uri = Uri.parse(url)
+            uri.scheme?.lowercase() == "https" &&
+                uri.host?.lowercase() == "github.com" &&
+                uri.path?.startsWith("/ayashiiiyo/kuro/releases/download/") == true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /* Asset names become a file name in the downloads directory; reject
+       anything that could traverse out of it. */
+    private fun isSafeApkFileName(name: String): Boolean =
+        name.length in 5..128 &&
+            name.endsWith(".apk", ignoreCase = true) &&
+            name.none { it == '/' || it == '\\' || it < ' ' } &&
+            !name.contains("..")
+
+    /* A downloaded APK is only offered for install when it is this app,
+       signed with exactly the installed app's certificate(s), and not a
+       downgrade. This runs before the install prompt/notification and
+       again in installApk, so a swapped or compromised release asset
+       cannot ride the update flow into the installer. Note debug builds
+       (applicationId suffix + debug signer) will reject release APKs,
+       which is the intended behavior. */
+    private fun isVerifiedUpdateApk(file: File): Boolean {
+        return try {
+            val pm = context.packageManager
+            val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES
+            } else {
+                @Suppress("DEPRECATION")
+                android.content.pm.PackageManager.GET_SIGNATURES
+            }
+            val archive = pm.getPackageArchiveInfo(file.absolutePath, flags) ?: return false
+            if (archive.packageName != context.packageName) return false
+            val installed = pm.getPackageInfo(context.packageName, flags)
+            val archiveSigners = signerDigests(archive)
+            val installedSigners = signerDigests(installed)
+            if (archiveSigners.isEmpty() || archiveSigners != installedSigners) return false
+            versionCodeOf(archive) >= versionCodeOf(installed)
+        } catch (e: Exception) {
+            Log.e(TAG, "APK verification failed: ${e.message}")
+            false
+        }
+    }
+
+    private fun signerDigests(info: android.content.pm.PackageInfo): Set<String> {
+        val signatures: Array<android.content.pm.Signature>? =
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                info.signingInfo?.apkContentsSigners
+            } else {
+                @Suppress("DEPRECATION")
+                info.signatures
+            }
+        return signatures.orEmpty().map { signature ->
+            java.security.MessageDigest.getInstance("SHA-256")
+                .digest(signature.toByteArray())
+                .joinToString("") { "%02x".format(it) }
+        }.toSet()
+    }
+
+    private fun versionCodeOf(info: android.content.pm.PackageInfo): Long =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            info.longVersionCode
+        } else {
+            @Suppress("DEPRECATION")
+            info.versionCode.toLong()
+        }
 
     private fun isDownloadSuccessful(downloadManager: DownloadManager, downloadId: Long): Boolean {
         return try {
@@ -435,7 +525,7 @@ class UpdateManager private constructor(private val context: Context) {
     }
 
     private fun installApk(file: File) {
-        if (!file.exists()) return
+        if (!file.exists() || !isVerifiedUpdateApk(file)) return
         try {
             context.startActivity(createInstallIntent(file))
         } catch (e: Exception) {

@@ -16,6 +16,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
@@ -26,6 +27,15 @@ import org.schabi.newpipe.extractor.stream.StreamInfoItem
 data class ResolvedStream(
     val url: String,
     val mimeType: String? = null
+)
+
+/* Result of a user-playlist sync fetch. [complete] is true only when the
+   account's playlist enumeration finished and every candidate playlist was
+   fetched successfully within the sync caps, so the caller may reconcile
+   deletions. A partial result must only be upserted. */
+data class UserPlaylistsSync(
+    val playlists: List<Triple<String, String, List<Track>>>,
+    val complete: Boolean
 )
 
 class MusicRepository {
@@ -53,6 +63,19 @@ class MusicRepository {
         private const val MAX_CONT_PAGES_INITIAL = 8
         private const val MAX_CONT_PAGES_REFRESH = 3
 
+        /* Hard bounds for one playlist sync run, so a malicious or broken
+           browse response cannot fan out into unbounded authenticated
+           fetches or accumulate unbounded tracks in memory. */
+        private const val MAX_SYNCED_PLAYLISTS = 100
+        private const val MAX_SYNCED_TRACKS_PER_PLAYLIST = 5_000
+        private const val MAX_SYNCED_TRACKS_TOTAL = 20_000
+        private const val MAX_LIKED_TRACKS = 10_000
+
+        /* Hard cap for InnerTube JSON bodies (search/browse/next/comments/
+           player). Real responses are a few MB at most; anything past this
+           is treated as a fetch failure instead of being buffered whole. */
+        private const val MAX_INNERTUBE_BYTES = 16L * 1024L * 1024L
+
         private val THUMB_WH_CHECK_REGEX = Regex("=w\\d+-h\\d+")
         private val THUMB_WH_REGEX = Regex("=w\\d+-h\\d+[^&?]*")
         private val THUMB_S_CHECK_REGEX = Regex("=s\\d+")
@@ -72,6 +95,9 @@ class MusicRepository {
         )
 
         private val streamUrlCache = LruCache<String, Pair<String, Long>>(60)
+        /* Keys of comment posts currently in flight, so a double-tap (or a
+           second caller) cannot submit the same comment twice. */
+        private val inFlightCommentPosts = HashSet<String>()
         private var homeCache: Pair<List<HomeSection>, Long>? = null
         private val homeCacheLock = Any()
         private val searchCache = LruCache<String, Pair<List<Track>, Long>>(30)
@@ -93,6 +119,22 @@ class MusicRepository {
         }
     }
 
+    /* Account-session generation helpers. Every personalized fetch/write
+       captures the generation at start; cache writes and remote writes are
+       dropped when it no longer matches, so work started under a previous
+       account cannot repopulate caches or act for the next account. Null
+       means AuthManager was not initialized (should not happen after
+       Application.onCreate) and is treated as "cannot tell". */
+    private fun accountGenerationOrNull(): Long? = runCatching {
+        com.ayashii.kuro.data.auth.AuthManager.getInstance().currentAccountGeneration()
+    }.getOrNull()
+
+    private fun isGenerationCurrent(generation: Long?): Boolean =
+        generation == null || accountGenerationOrNull() == generation
+
+    /* Clears every personalized cache, not just home/search: signed stream
+       URLs, personalized radio queues, visitor data and home chip tokens
+       are all account-scoped and must not survive logout/account switch. */
     fun invalidateHomeCache() {
         synchronized(homeCacheLock) {
             homeCache = null
@@ -100,10 +142,19 @@ class MusicRepository {
         synchronized(searchCache) {
             searchCache.evictAll()
         }
+        synchronized(radioCache) {
+            radioCache.evictAll()
+        }
+        synchronized(streamUrlCache) {
+            streamUrlCache.evictAll()
+        }
+        cachedVisitorData = null
+        homeChipTokens = emptyMap()
     }
 
     private fun ensureVisitorData(): String? {
         cachedVisitorData?.let { return it }
+        val generation = accountGenerationOrNull()
         return try {
             val req = okhttp3.Request.Builder()
                 .url("https://music.youtube.com/sw.js_data")
@@ -112,13 +163,13 @@ class MusicRepository {
                 .build()
             HttpClientProvider.baseClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return null
-                val raw = resp.body?.string().orEmpty()
+                val raw = resp.body.readStringCapped(MAX_INNERTUBE_BYTES).orEmpty()
                 val match = VISITOR_DATA_REGEX.find(raw)?.groupValues?.getOrNull(1)
                     ?: Regex("\"visitorData\"\\s*:\\s*\"([^\"]+)\"").find(raw)?.groupValues?.getOrNull(1)
-                if (!match.isNullOrBlank()) {
+                if (!match.isNullOrBlank() && isGenerationCurrent(generation)) {
                     cachedVisitorData = match
                 }
-                cachedVisitorData
+                if (isGenerationCurrent(generation)) cachedVisitorData else null
             }
         } catch (_: Exception) {
             null
@@ -344,6 +395,7 @@ class MusicRepository {
 
     suspend fun searchTracks(query: String): List<Track> = withContext(Dispatchers.IO) {
         if (query.isBlank()) return@withContext emptyList()
+        val generation = accountGenerationOrNull()
         val q = query.trim().lowercase()
         val now = System.currentTimeMillis()
         synchronized(searchCache) {
@@ -355,9 +407,9 @@ class MusicRepository {
         }
 
         val ytmTracks = coroutineScope {
-            val songsDeferred = async { searchYouTubeMusicByParams(query, YTM_PARAMS_SONGS) }
-            val generalDeferred = async { searchYouTubeMusicByParams(query, null) }
-            val videosDeferred = async { searchYouTubeMusicByParams(query, YTM_PARAMS_VIDEOS) }
+            val songsDeferred = async { searchYouTubeMusicByParams(query, YTM_PARAMS_SONGS, generation) }
+            val generalDeferred = async { searchYouTubeMusicByParams(query, null, generation) }
+            val videosDeferred = async { searchYouTubeMusicByParams(query, YTM_PARAMS_VIDEOS, generation) }
 
             val songsList = songsDeferred.await()
             val generalList = generalDeferred.await()
@@ -419,7 +471,9 @@ class MusicRepository {
         }
 
         val finalResults = combinedMap.values.toList()
-        if (finalResults.isNotEmpty()) {
+        /* A fetch that started under a previous account must not repopulate
+           the cache after invalidation; the caller discards the result. */
+        if (finalResults.isNotEmpty() && isGenerationCurrent(generation)) {
             synchronized(searchCache) { searchCache.put(q, Pair(finalResults, now)) }
         }
         finalResults
@@ -458,7 +512,7 @@ class MusicRepository {
         }
     }
 
-    private fun searchYouTubeMusicByParams(query: String, params: String?): List<Track> {
+    private fun searchYouTubeMusicByParams(query: String, params: String?, generation: Long? = accountGenerationOrNull()): List<Track> {
         return try {
             val auth = com.ayashii.kuro.data.auth.AuthManager.getInstance()
             val origin = "https://music.youtube.com"
@@ -497,13 +551,15 @@ class MusicRepository {
                 reqBuilder.header("X-Goog-Visitor-Id", visitorData)
             }
 
-            auth.applyAuthToRequest(reqBuilder, payload, origin)
+            if (!auth.applyAuthToRequest(reqBuilder, payload, origin, generation, "$origin/youtubei/v1/search")) {
+                return emptyList()
+            }
 
             val reqBody = payload.toString().toRequestBody("application/json".toMediaType())
             reqBuilder.post(reqBody)
 
             val response = client.newCall(reqBuilder.build()).execute()
-            val jsonStr = response.use { it.body?.string() } ?: return emptyList()
+            val jsonStr = response.use { it.body.readStringCapped(MAX_INNERTUBE_BYTES) } ?: return emptyList()
             val canUseNativeSongParser = params == null || params == YTM_PARAMS_SONGS || params == YTM_PARAMS_VIDEOS
             val nativeParsed = if (canUseNativeSongParser) {
                 com.ayashii.kuro.data.native.KuroNativeCore.parseYtmSearch(jsonStr)
@@ -674,6 +730,9 @@ class MusicRepository {
 
     suspend fun getSuggestions(query: String): List<String> = withContext(Dispatchers.IO) {
         if (query.isBlank()) return@withContext emptyList()
+        /* Suggestions include the account's search history; bind the whole
+           fetch to the initiating session. */
+        val generation = accountGenerationOrNull()
         try {
             val auth = com.ayashii.kuro.data.auth.AuthManager.getInstance()
             val origin = "https://music.youtube.com"
@@ -698,11 +757,13 @@ class MusicRepository {
                 .header("X-Origin", origin)
                 .header("X-YouTube-Client-Name", "67")
                 .header("X-YouTube-Client-Version", YTM_CLIENT_VERSION)
-            auth.applyAuthToRequest(reqBuilder, payload, origin)
+            if (!auth.applyAuthToRequest(reqBuilder, payload, origin, generation, "$origin/youtubei/v1/music/get_search_suggestions")) {
+                return@withContext emptyList()
+            }
             reqBuilder.post(payload.toString().toRequestBody("application/json".toMediaType()))
 
             val jsonStr = HttpClientProvider.client.newCall(reqBuilder.build()).execute().use { resp ->
-                if (resp.isSuccessful) resp.body?.string() else null
+                if (resp.isSuccessful) resp.body.readStringCapped(MAX_INNERTUBE_BYTES) else null
             }
             if (!jsonStr.isNullOrBlank()) {
                 val root = org.json.JSONObject(jsonStr)
@@ -739,7 +800,7 @@ class MusicRepository {
                             }
                         }
                     }
-                    if (out.isNotEmpty()) {
+                    if (out.isNotEmpty() && isGenerationCurrent(generation)) {
                         return@withContext out
                     }
                 }
@@ -756,6 +817,7 @@ class MusicRepository {
     fun getDiscoveredMoodChips(): Map<String, String> = homeChipTokens
 
     suspend fun getHomeShelves(forceRefresh: Boolean = false, filterParams: String? = null): List<HomeSection> = withContext(Dispatchers.IO) {
+        val generation = accountGenerationOrNull()
         val now = System.currentTimeMillis()
         if (!forceRefresh && filterParams.isNullOrBlank()) {
             synchronized(homeCacheLock) {
@@ -769,13 +831,13 @@ class MusicRepository {
         if (forceRefresh && !com.ayashii.kuro.data.auth.AuthManager.getInstance().isLoggedIn()) {
             cachedVisitorData = null
         }
-        val ytmShelves = fetchYouTubeMusicShelves(filterParams = filterParams, forceRefresh = forceRefresh)
+        val ytmShelves = fetchYouTubeMusicShelves(filterParams = filterParams, forceRefresh = forceRefresh, generation = generation)
         if (ytmShelves.isNotEmpty()) {
             /* A pull-to-refresh fetch skips FEmusic_explore, so its result is*/
             /* intentionally narrower than a full load. Only full (initial)*/
             /* fetches repopulate the shared cache; a refresh therefore never*/
             /* downgrades the shelves a later cold start would read.*/
-            if (filterParams.isNullOrBlank() && !forceRefresh) {
+            if (filterParams.isNullOrBlank() && !forceRefresh && isGenerationCurrent(generation)) {
                 synchronized(homeCacheLock) { homeCache = Pair(ytmShelves, now) }
             }
             return@withContext ytmShelves
@@ -802,7 +864,8 @@ class MusicRepository {
     }
 
     suspend fun getTrendingTracks(): List<Track> = withContext(Dispatchers.IO) {
-        searchTracks("Top Global Hits 2026")
+        /* Cap (finding 18): trending feeds the playback queue wholesale. */
+        searchTracks("Top Global Hits 2026").take(50)
     }
 
     suspend fun getPlaylistOrBrowseTracks(browseId: String?, playlistId: String?): List<Track> = withContext(Dispatchers.IO) {
@@ -973,6 +1036,7 @@ class MusicRepository {
     suspend fun getWatchPlaylistTracks(playlistId: String, videoId: String? = null): List<Track> = withContext(Dispatchers.IO) {
         if (playlistId.isBlank() && videoId.isNullOrBlank()) return@withContext emptyList()
         val cleanPid = playlistId.trim()
+        val generation = accountGenerationOrNull()
         try {
             val auth = com.ayashii.kuro.data.auth.AuthManager.getInstance()
             val origin = "https://music.youtube.com"
@@ -1014,12 +1078,14 @@ class MusicRepository {
                 reqBuilder.header("X-Goog-Visitor-Id", visitorData)
             }
 
-            auth.applyAuthToRequest(reqBuilder, payload, origin)
+            if (!auth.applyAuthToRequest(reqBuilder, payload, origin, generation, "$origin/youtubei/v1/next")) {
+                return@withContext emptyList()
+            }
             reqBuilder.post(payload.toString().toRequestBody("application/json".toMediaType()))
 
             val jsonStr = HttpClientProvider.client.newCall(reqBuilder.build()).execute().use { resp ->
                 if (!resp.isSuccessful) return@withContext emptyList()
-                resp.body?.string().orEmpty()
+                resp.body.readStringCapped(MAX_INNERTUBE_BYTES).orEmpty()
             }
             if (jsonStr.isBlank()) return@withContext emptyList()
 
@@ -1033,6 +1099,7 @@ class MusicRepository {
 
     suspend fun getRadioTracks(videoId: String, tunerSetting: String? = null, forceRefresh: Boolean = false): List<Track> = withContext(Dispatchers.IO) {
         if (videoId.isBlank()) return@withContext emptyList()
+        val generation = accountGenerationOrNull()
         val cacheKey = if (tunerSetting != null) "${videoId}_$tunerSetting" else videoId
         val now = System.currentTimeMillis()
         if (!forceRefresh) {
@@ -1076,20 +1143,23 @@ class MusicRepository {
                 .header("X-YouTube-Client-Name", "67")
                 .header("X-YouTube-Client-Version", YTM_CLIENT_VERSION)
 
-            auth.applyAuthToRequest(reqBuilder, payload, origin)
+            if (!auth.applyAuthToRequest(reqBuilder, payload, origin, generation, "$origin/youtubei/v1/next")) {
+                return@withContext emptyList()
+            }
 
             val reqBody = payload.toString().toRequestBody("application/json".toMediaType())
             reqBuilder.post(reqBody)
 
             val jsonStr = client.newCall(reqBuilder.build()).execute().use { resp ->
                 if (!resp.isSuccessful) return@withContext emptyList()
-                resp.body?.string().orEmpty()
+                resp.body.readStringCapped(MAX_INNERTUBE_BYTES).orEmpty()
             }
             if (jsonStr.isBlank()) return@withContext emptyList()
 
             val nativeParsed = com.ayashii.kuro.data.native.KuroNativeCore.parseAutomix(jsonStr, videoId)
+                ?.take(50)
             if (nativeParsed != null && nativeParsed.isNotEmpty()) {
-                synchronized(radioCache) { radioCache.put(cacheKey, Pair(nativeParsed, now)) }
+                if (isGenerationCurrent(generation)) synchronized(radioCache) { radioCache.put(cacheKey, Pair(nativeParsed, now)) }
                 return@withContext nativeParsed
             }
 
@@ -1119,6 +1189,7 @@ class MusicRepository {
 
             val radioList = mutableListOf<Track>()
             for (i in 0 until items.length()) {
+                if (radioList.size >= 50) break
                 val rawItem = items.optJSONObject(i) ?: continue
                 val unwrapped = rawItem.optJSONObject("playlistPanelVideoWrapperRenderer")
                     ?.optJSONObject("primaryRenderer") ?: rawItem
@@ -1148,15 +1219,15 @@ class MusicRepository {
                 )
             }
             if (radioList.isNotEmpty()) {
-                synchronized(radioCache) { radioCache.put(cacheKey, Pair(radioList, now)) }
+                if (isGenerationCurrent(generation)) synchronized(radioCache) { radioCache.put(cacheKey, Pair(radioList, now)) }
                 return@withContext radioList
             }
         } catch (e: Exception) {
             Log.e("MusicRepository", "getRadioTracks error: ${e.message}")
         }
-        val npRelated = fetchNewPipeRelatedTracks(videoId)
+        val npRelated = fetchNewPipeRelatedTracks(videoId).take(50)
         if (npRelated.isNotEmpty()) {
-            synchronized(radioCache) { radioCache.put(cacheKey, Pair(npRelated, now)) }
+            if (isGenerationCurrent(generation)) synchronized(radioCache) { radioCache.put(cacheKey, Pair(npRelated, now)) }
         }
         npRelated
     }
@@ -1287,7 +1358,7 @@ class MusicRepository {
         }
     }
 
-    private suspend fun fetchYouTubeMusicShelves(filterParams: String? = null, forceRefresh: Boolean = false): List<HomeSection> = withContext(Dispatchers.IO) {
+    private suspend fun fetchYouTubeMusicShelves(filterParams: String? = null, forceRefresh: Boolean = false, generation: Long? = accountGenerationOrNull()): List<HomeSection> = withContext(Dispatchers.IO) {
         val result = mutableListOf<HomeSection>()
         try {
             val auth = com.ayashii.kuro.data.auth.AuthManager.getInstance()
@@ -1331,12 +1402,14 @@ class MusicRepository {
                     reqBuilder.header("X-Goog-Visitor-Id", visitorData)
                 }
 
-                auth.applyAuthToRequest(reqBuilder, payload, origin)
+                if (!auth.applyAuthToRequest(reqBuilder, payload, origin, generation, "$origin/youtubei/v1/browse")) {
+                    return null
+                }
                 reqBuilder.post(payload.toString().toRequestBody("application/json".toMediaType()))
 
                 client.newCall(reqBuilder.build()).execute().use { resp ->
                     if (resp.isSuccessful) {
-                        val body = resp.body?.string() ?: return null
+                        val body = resp.body.readStringCapped(MAX_INNERTUBE_BYTES) ?: return null
                         return org.json.JSONObject(body)
                     }
                 }
@@ -1356,7 +1429,7 @@ class MusicRepository {
 
                 val defaultHomeTitle = getLocString(com.ayashii.kuro.R.string.home_quick_picks_title, "Quick Picks")
                 if (homeJson != null) {
-                    if (filterParams.isNullOrBlank()) {
+                    if (filterParams.isNullOrBlank() && isGenerationCurrent(generation)) {
                         extractHomeMoodChips(homeJson)
                     }
                     result.addAll(parseYtmSections(homeJson, defaultHomeTitle))
@@ -1704,12 +1777,13 @@ class MusicRepository {
         quality: com.ayashii.kuro.data.settings.AudioQuality = com.ayashii.kuro.data.settings.AudioQuality.HIGH,
         subQualityOverride: com.ayashii.kuro.data.settings.AudioSubQuality? = null
     ): String? = withContext(Dispatchers.IO) {
+        val generation = accountGenerationOrNull()
         val subQuality = subQualityOverride ?: resolveActiveSubQuality(quality)
         val cacheKey = "$url#${quality.name}#${subQuality.name}"
         val now = System.currentTimeMillis()
         synchronized(streamUrlCache) {
             streamUrlCache.get(cacheKey)?.let { (cachedUrl, timestamp) ->
-                if (now - timestamp < CACHE_EXPIRY_MS) {
+                if (now - timestamp < CACHE_EXPIRY_MS && TrustedHosts.isStreamUrl(cachedUrl)) {
                     return@withContext cachedUrl
                 }
             }
@@ -1718,7 +1792,10 @@ class MusicRepository {
         try {
             val streamInfo = StreamInfo.getInfo(service, url)
             val audioStreams = streamInfo.audioStreams
-            val httpAudios = audioStreams.filter { it.content != null && it.content.startsWith("http") }
+            /* Only https streams on googlevideo/youtube hosts may reach the
+               player or downloader; an http or internal-host URL from a
+               compromised stream-info response is discarded. */
+            val httpAudios = audioStreams.filter { it.content != null && TrustedHosts.isStreamUrl(it.content) }
 
             val opusStreams = httpAudios.filter {
                 it.format == org.schabi.newpipe.extractor.MediaFormat.WEBMA_OPUS ||
@@ -1782,10 +1859,10 @@ class MusicRepository {
 
             val resolved = chosenAudio?.content ?: run {
                 streamInfo.videoStreams
-                    .filter { it.content != null && it.content.startsWith("http") }
+                    .filter { it.content != null && TrustedHosts.isStreamUrl(it.content) }
                     .firstOrNull()?.content
             }
-            if (resolved != null) {
+            if (resolved != null && isGenerationCurrent(generation)) {
                 synchronized(streamUrlCache) {
                     streamUrlCache.put(cacheKey, Pair(resolved, now))
                 }
@@ -1840,7 +1917,7 @@ class MusicRepository {
         try {
             val streamInfo = StreamInfo.getInfo(service, url)
             val audioStreams = streamInfo.audioStreams
-            val httpAudios = audioStreams.filter { it.content != null && it.content.startsWith("http") }
+            val httpAudios = audioStreams.filter { it.content != null && TrustedHosts.isStreamUrl(it.content) }
             val opusStream = httpAudios.filter {
                 it.format == org.schabi.newpipe.extractor.MediaFormat.WEBMA_OPUS ||
                 it.format == org.schabi.newpipe.extractor.MediaFormat.WEBMA ||
@@ -1857,10 +1934,14 @@ class MusicRepository {
      * Two-way YouTube Music Like/Unlike synchronization via InnerTube API.
      * Mutates the user's official YouTube Music "Liked Music" library when logged in.
      */
-    suspend fun reportPlaybackToYouTubeMusic(videoId: String): Boolean = withContext(Dispatchers.IO) {
+    suspend fun reportPlaybackToYouTubeMusic(
+        videoId: String,
+        expectedGeneration: Long? = accountGenerationOrNull()
+    ): Boolean = withContext(Dispatchers.IO) {
         if (videoId.isBlank()) return@withContext false
         val auth = com.ayashii.kuro.data.auth.AuthManager.getInstance()
         if (!auth.isLoggedIn() || auth.getCookie().isNullOrBlank()) return@withContext false
+        if (!isGenerationCurrent(expectedGeneration)) return@withContext false
 
         try {
             val origin = "https://music.youtube.com"
@@ -1897,12 +1978,14 @@ class MusicRepository {
                 .header("X-YouTube-Client-Name", "67")
                 .header("X-YouTube-Client-Version", YTM_CLIENT_VERSION)
 
-            auth.applyAuthToRequest(reqBuilder, payload, origin)
+            if (!auth.applyAuthToRequest(reqBuilder, payload, origin, expectedGeneration, "$origin/youtubei/v1/player")) {
+                return@withContext false
+            }
             reqBuilder.post(payload.toString().toRequestBody("application/json".toMediaType()))
 
             val playerJsonStr = HttpClientProvider.client.newCall(reqBuilder.build()).execute().use { resp ->
                 if (!resp.isSuccessful) return@withContext false
-                resp.body?.string().orEmpty()
+                resp.body.readStringCapped(MAX_INNERTUBE_BYTES).orEmpty()
             }
             if (playerJsonStr.isBlank()) return@withContext false
 
@@ -1917,44 +2000,67 @@ class MusicRepository {
                 ?.optString("baseUrl", "")
                 .orEmpty()
 
-            if (trackingUrl.startsWith("http")) {
-                val sep = if (trackingUrl.contains("?")) "&" else "?"
-                val finalTrackingUrl = "${trackingUrl}${sep}ver=2&c=WEB_REMIX&cpn=$cpn&el=detailpage"
+            /* The tracking/watchtime pings are separate authenticated
+               requests: if the account changed since playback started, they
+               must not be sent with the new account's cookie. Their URLs
+               come from the player response body, so each one is pinged
+               only when it parses as https on a youtube.com host;
+               applyAuthToRequest re-checks the same allowlist before
+               attaching credentials. An untrusted tracking URL is skipped
+               (not fetched unauthenticated either: it could point inside
+               the user's LAN) without blocking the watchtime ping. */
+            if (!isGenerationCurrent(expectedGeneration)) return@withContext false
+
+            fun ping(rawUrl: String, extraParams: List<Pair<String, String>>): Boolean {
+                if (!TrustedHosts.isTrackingUrl(rawUrl)) return false
+                if (!isGenerationCurrent(expectedGeneration)) return false
+                val parsed = rawUrl.toHttpUrlOrNull() ?: return false
+                val urlBuilder = parsed.newBuilder()
+                for ((name, value) in extraParams) {
+                    urlBuilder.addQueryParameter(name, value)
+                }
+                val finalUrl = urlBuilder.build().toString()
                 val pingBuilder = okhttp3.Request.Builder()
-                    .url(finalTrackingUrl)
+                    .url(finalUrl)
                     .header("User-Agent", YTM_USER_AGENT)
                     .header("Origin", origin)
                     .header("Referer", "$origin/")
                     .get()
-                auth.applyAuthToRequest(pingBuilder, null, origin)
-                HttpClientProvider.client.newCall(pingBuilder.build()).execute().close()
-
-                if (watchtimeUrl.startsWith("http")) {
-                    val wSep = if (watchtimeUrl.contains("?")) "&" else "?"
-                    val finalWatchUrl = "${watchtimeUrl}${wSep}ver=2&c=WEB_REMIX&cpn=$cpn&el=detailpage&st=0&et=30&cmt=30&state=playing"
-                    val watchBuilder = okhttp3.Request.Builder()
-                        .url(finalWatchUrl)
-                        .header("User-Agent", YTM_USER_AGENT)
-                        .header("Origin", origin)
-                        .header("Referer", "$origin/")
-                        .get()
-                    auth.applyAuthToRequest(watchBuilder, null, origin)
-                    HttpClientProvider.client.newCall(watchBuilder.build()).execute().close()
+                if (!auth.applyAuthToRequest(pingBuilder, null, origin, expectedGeneration, finalUrl)) {
+                    return false
                 }
-                return@withContext true
+                HttpClientProvider.client.newCall(pingBuilder.build()).execute().close()
+                return true
             }
-            false
+
+            val trackingSent = ping(
+                trackingUrl,
+                listOf("ver" to "2", "c" to "WEB_REMIX", "cpn" to cpn, "el" to "detailpage")
+            )
+            ping(
+                watchtimeUrl,
+                listOf(
+                    "ver" to "2", "c" to "WEB_REMIX", "cpn" to cpn, "el" to "detailpage",
+                    "st" to "0", "et" to "30", "cmt" to "30", "state" to "playing"
+                )
+            )
+            trackingSent
         } catch (e: Exception) {
             Log.d("MusicRepository", "Playback reporting skipped: ${e.message}")
             false
         }
     }
 
-    suspend fun setTrackLikeStatus(videoId: String, isLiked: Boolean): Boolean = withContext(Dispatchers.IO) {
+    suspend fun setTrackLikeStatus(
+        videoId: String,
+        isLiked: Boolean,
+        expectedGeneration: Long? = accountGenerationOrNull()
+    ): Boolean = withContext(Dispatchers.IO) {
         if (videoId.isBlank()) return@withContext false
         val auth = com.ayashii.kuro.data.auth.AuthManager.getInstance()
         val cookie = auth.getCookie()
         if (cookie.isNullOrBlank()) return@withContext false
+        if (!isGenerationCurrent(expectedGeneration)) return@withContext false
 
         try {
             val origin = "https://music.youtube.com"
@@ -1985,7 +2091,9 @@ class MusicRepository {
                 .header("X-YouTube-Client-Name", "67")
                 .header("X-YouTube-Client-Version", YTM_CLIENT_VERSION)
 
-            auth.applyAuthToRequest(reqBuilder, payload, origin)
+            if (!auth.applyAuthToRequest(reqBuilder, payload, origin, expectedGeneration, "$origin/youtubei/v1/$endpoint")) {
+                return@withContext false
+            }
             val reqBody = payload.toString().toRequestBody("application/json".toMediaType())
             val req = reqBuilder.post(reqBody).build()
 
@@ -1998,7 +2106,12 @@ class MusicRepository {
         }
     }
 
-    private fun postYtmBrowse(browseId: String, continuation: String? = null, allowAnonymous: Boolean = false): org.json.JSONObject? {
+    private fun postYtmBrowse(
+        browseId: String,
+        continuation: String? = null,
+        allowAnonymous: Boolean = false,
+        generation: Long? = accountGenerationOrNull()
+    ): org.json.JSONObject? {
         val auth = com.ayashii.kuro.data.auth.AuthManager.getInstance()
         val cookie = auth.getCookie()
         if (!allowAnonymous && cookie.isNullOrBlank()) return null
@@ -2039,13 +2152,17 @@ class MusicRepository {
             reqBuilder.header("X-Goog-Visitor-Id", visitorData)
         }
 
-        auth.applyAuthToRequest(reqBuilder, payload, origin)
+        /* Every page of a paginated fetch passes the generation captured at
+           the start, so pagination can never drift onto a new account. */
+        if (!auth.applyAuthToRequest(reqBuilder, payload, origin, generation, "$origin/youtubei/v1/browse")) {
+            return null
+        }
         val reqBody = payload.toString().toRequestBody("application/json".toMediaType())
         reqBuilder.post(reqBody)
 
         client.newCall(reqBuilder.build()).execute().use { resp ->
             if (!resp.isSuccessful) return null
-            val body = resp.body?.string() ?: return null
+            val body = resp.body.readStringCapped(MAX_INNERTUBE_BYTES) ?: return null
             return org.json.JSONObject(body)
         }
     }
@@ -2054,7 +2171,8 @@ class MusicRepository {
         firstJson: org.json.JSONObject,
         browseId: String,
         markFavorite: Boolean = false,
-        maxPages: Int = 25
+        maxPages: Int = 25,
+        generation: Long? = accountGenerationOrNull()
     ): List<Track> {
         val trackList = mutableListOf<Track>()
         val seenIds = HashSet<String>()
@@ -2099,7 +2217,7 @@ class MusicRepository {
         var continuation = extractContinuationToken(shelf)
         var pageCount = 1
         while (continuation != null && pageCount < maxPages) {
-            val nextJson = postYtmBrowse(browseId, continuation, allowAnonymous = true) ?: break
+            val nextJson = postYtmBrowse(browseId, continuation, allowAnonymous = true, generation = generation) ?: break
             val contShelf = nextJson.optJSONObject("continuationContents")
                 ?.optJSONObject("musicPlaylistShelfContinuation")
                 ?: nextJson.optJSONObject("continuationContents")
@@ -2170,12 +2288,14 @@ class MusicRepository {
     private fun fetchBrowseTrackListPaginated(
         browseId: String,
         markFavorite: Boolean = false,
-        maxPages: Int = 25
+        maxPages: Int = 25,
+        generation: Long? = accountGenerationOrNull(),
+        maxTracks: Int = Int.MAX_VALUE
     ): List<Track>? {
         val trackList = mutableListOf<Track>()
         val seenIds = HashSet<String>()
 
-        val firstJson = postYtmBrowse(browseId) ?: return null
+        val firstJson = postYtmBrowse(browseId, generation = generation) ?: return null
         val contentsObj = firstJson.optJSONObject("contents")
         val contents = contentsObj
             ?.optJSONObject("singleColumnBrowseResultsRenderer")
@@ -2220,7 +2340,7 @@ class MusicRepository {
         while (continuation != null && pageCount < maxPages) {
             /* A failed continuation page means the list is incomplete;
                returning the partial tracks would truncate the local copy. */
-            val nextJson = postYtmBrowse(browseId, continuation) ?: return null
+            val nextJson = postYtmBrowse(browseId, continuation, generation = generation) ?: return null
             val contShelf = nextJson.optJSONObject("continuationContents")
                 ?.optJSONObject("musicPlaylistShelfContinuation")
                 ?: nextJson.optJSONObject("continuationContents")
@@ -2254,23 +2374,42 @@ class MusicRepository {
                     if (nextToken != null) break
                 }
             }
+            if (trackList.size > maxTracks) return null
             if (nextToken == continuation) break
             continuation = nextToken
             pageCount++
         }
 
+        /* Page cap reached with a continuation outstanding: the list is
+           incomplete. Returning the partial tracks would silently truncate
+           the local copy on sync, so report failure instead and let the
+           caller keep its existing copy. */
+        if (continuation != null) return null
+        if (trackList.size > maxTracks) return null
         return trackList
     }
 
-    suspend fun getLikedTracks(): List<Track> = withContext(Dispatchers.IO) {
+    /* Null means the fetch failed or was incomplete (caller must keep local
+       favorites untouched); an empty list means the account's liked list is
+       verified empty. The distinction matters on account switch: a new
+       account with no liked songs must replace inherited favorites, while a
+       failed fetch must not wipe them. */
+    suspend fun getLikedTracks(): List<Track>? = withContext(Dispatchers.IO) {
         val auth = com.ayashii.kuro.data.auth.AuthManager.getInstance()
         val cookie = auth.getCookie()
-        if (cookie.isNullOrBlank()) return@withContext emptyList()
+        if (cookie.isNullOrBlank()) return@withContext null
+        val generation = accountGenerationOrNull()
 
         try {
-            val tracks = fetchBrowseTrackListPaginated("FEmusic_liked_videos", markFavorite = true, maxPages = 30)
-            if (!tracks.isNullOrEmpty()) {
-                return@withContext tracks
+            val tracks = fetchBrowseTrackListPaginated(
+                "FEmusic_liked_videos",
+                markFavorite = true,
+                maxPages = 50,
+                generation = generation,
+                maxTracks = MAX_LIKED_TRACKS
+            )
+            if (tracks != null) {
+                return@withContext if (isGenerationCurrent(generation)) tracks else null
             }
         } catch (e: CancellationException) {
             throw e
@@ -2278,6 +2417,7 @@ class MusicRepository {
             Log.e("MusicRepository", "Liked songs InnerTube fetch error: ${e.message}", e)
         }
 
+        if (!isGenerationCurrent(generation)) return@withContext null
         try {
             val playlistExtractor = service.getPlaylistExtractor("https://www.youtube.com/playlist?list=LL")
             playlistExtractor.fetchPage()
@@ -2306,25 +2446,39 @@ class MusicRepository {
                         )
                     }
                 }
+                if (allTracks.size > MAX_LIKED_TRACKS) return@withContext null
                 if (!page.hasNextPage() || fallbackPages >= 20) break
                 page = playlistExtractor.getPage(page.nextPage)
                 fallbackPages++
             }
-            allTracks
+            /* A capped fallback page with more pages outstanding is a partial
+               list; treating it as server truth would drop favorites. */
+            if (page.hasNextPage()) return@withContext null
+            if (allTracks.isEmpty()) {
+                null
+            } else if (isGenerationCurrent(generation)) {
+                allTracks
+            } else {
+                null
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             Log.e("MusicRepository", "Failed to fetch liked tracks via NewPipe: ${e.message}")
-            emptyList()
+            null
         }
     }
 
-    suspend fun getUserPlaylists(): List<Triple<String, String, List<Track>>> = withContext(Dispatchers.IO) {
+    suspend fun getUserPlaylists(): UserPlaylistsSync = withContext(Dispatchers.IO) {
         val auth = com.ayashii.kuro.data.auth.AuthManager.getInstance()
-        if (auth.getCookie().isNullOrBlank()) return@withContext emptyList()
+        if (auth.getCookie().isNullOrBlank()) {
+            return@withContext UserPlaylistsSync(emptyList(), complete = false)
+        }
+        val generation = accountGenerationOrNull()
 
         try {
-            val json = postYtmBrowse("FEmusic_liked_playlists") ?: return@withContext emptyList()
+            val json = postYtmBrowse("FEmusic_liked_playlists", generation = generation)
+                ?: return@withContext UserPlaylistsSync(emptyList(), complete = false)
             val sections = json.optJSONObject("contents")
                 ?.optJSONObject("singleColumnBrowseResultsRenderer")
                 ?.optJSONArray("tabs")
@@ -2332,7 +2486,8 @@ class MusicRepository {
                 ?.optJSONObject("tabRenderer")
                 ?.optJSONObject("content")
                 ?.optJSONObject("sectionListRenderer")
-                ?.optJSONArray("contents") ?: return@withContext emptyList()
+                ?.optJSONArray("contents")
+                ?: return@withContext UserPlaylistsSync(emptyList(), complete = false)
 
             val candidates = mutableListOf<Pair<String, String>>()
             val seenBrowseIds = HashSet<String>()
@@ -2376,9 +2531,31 @@ class MusicRepository {
                 }
             }
 
+            /* Bound the fan-out: at most MAX_SYNCED_PLAYLISTS playlists and
+               MAX_SYNCED_TRACKS_TOTAL tracks per run, however many entries
+               the browse response contains. Hitting a cap makes the result
+               partial, so deletions are not reconciled from it. */
+            val cappedCandidates = candidates.take(MAX_SYNCED_PLAYLISTS)
+            /* An empty candidate list only counts as verified-empty when the
+               response still has a recognizable playlist section; otherwise
+               a layout change would be mistaken for "all playlists deleted". */
+            val hasRecognizableSection = (0 until sections.length()).any { idx ->
+                val sec = sections.optJSONObject(idx)
+                sec != null && (sec.has("gridRenderer") || sec.has("musicShelfRenderer"))
+            }
+            var complete = candidates.size <= MAX_SYNCED_PLAYLISTS &&
+                (candidates.isNotEmpty() || hasRecognizableSection)
             val playlistResults = mutableListOf<Triple<String, String, List<Track>>>()
+            var totalTracks = 0
             /* Parallel fetch, bounded to 4 concurrent playlist requests per batch.*/
-            for (chunk in candidates.chunked(4)) {
+            for (chunk in cappedCandidates.chunked(4)) {
+                if (!isGenerationCurrent(generation)) {
+                    return@withContext UserPlaylistsSync(emptyList(), complete = false)
+                }
+                if (totalTracks >= MAX_SYNCED_TRACKS_TOTAL) {
+                    complete = false
+                    break
+                }
                 val deferred = chunk.map { (browseId, title) ->
                     async {
                         val normalizedId = if (browseId.startsWith("VL")) browseId else "VL$browseId"
@@ -2388,8 +2565,13 @@ class MusicRepository {
                            that fetched fine (including verified-empty ones)
                            still sync. */
                         try {
-                            fetchBrowseTrackListPaginated(normalizedId, markFavorite = false, maxPages = 15)
-                                ?.let { tracks -> Triple(browseId, title, tracks) }
+                            fetchBrowseTrackListPaginated(
+                                normalizedId,
+                                markFavorite = false,
+                                maxPages = 50,
+                                generation = generation,
+                                maxTracks = MAX_SYNCED_TRACKS_PER_PLAYLIST
+                            )?.let { tracks -> Triple(browseId, title, tracks) }
                         } catch (e: CancellationException) {
                             throw e
                         } catch (e: Exception) {
@@ -2398,14 +2580,26 @@ class MusicRepository {
                         }
                     }
                 }
-                playlistResults.addAll(deferred.awaitAll().filterNotNull())
+                val fetched = deferred.awaitAll()
+                if (fetched.any { it == null }) complete = false
+                for (result in fetched.filterNotNull()) {
+                    if (totalTracks + result.third.size > MAX_SYNCED_TRACKS_TOTAL) {
+                        complete = false
+                        continue
+                    }
+                    totalTracks += result.third.size
+                    playlistResults.add(result)
+                }
             }
-            playlistResults
+            if (!isGenerationCurrent(generation)) {
+                return@withContext UserPlaylistsSync(emptyList(), complete = false)
+            }
+            UserPlaylistsSync(playlistResults, complete)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             Log.e("MusicRepository", "Failed to fetch user playlists: ${e.message}", e)
-            emptyList()
+            UserPlaylistsSync(emptyList(), complete = false)
         }
     }
 
@@ -2611,6 +2805,7 @@ class MusicRepository {
 
     suspend fun getTrackComments(videoId: String): CommentsResult = withContext(Dispatchers.IO) {
         if (videoId.isBlank()) return@withContext CommentsResult()
+        val generation = accountGenerationOrNull()
         val commentsList = mutableListOf<YtmComment>()
         val seenIds = HashSet<String>()
         var commentCountText = ""
@@ -2655,11 +2850,13 @@ class MusicRepository {
                     reqBuilder.header("X-Goog-Visitor-Id", visitorData)
                 }
 
-                auth.applyAuthToRequest(reqBuilder, payload, origin)
+                if (!auth.applyAuthToRequest(reqBuilder, payload, origin, generation, "$origin/youtubei/v1/next")) {
+                    return null
+                }
                 reqBuilder.post(payload.toString().toRequestBody("application/json".toMediaType()))
                 HttpClientProvider.client.newCall(reqBuilder.build()).execute().use { resp ->
                     if (!resp.isSuccessful) return null
-                    val body = resp.body?.string() ?: return null
+                    val body = resp.body.readStringCapped(MAX_INNERTUBE_BYTES) ?: return null
                     return Pair(org.json.JSONObject(body), body)
                 }
             }
@@ -2810,11 +3007,16 @@ class MusicRepository {
         )
     }
 
-    suspend fun saveRemotePlaylistToLibrary(playlistId: String, isSaved: Boolean): Boolean = withContext(Dispatchers.IO) {
+    suspend fun saveRemotePlaylistToLibrary(
+        playlistId: String,
+        isSaved: Boolean,
+        expectedGeneration: Long? = accountGenerationOrNull()
+    ): Boolean = withContext(Dispatchers.IO) {
         val cleanId = playlistId.removePrefix("VL").trim()
         if (cleanId.isBlank()) return@withContext false
         val auth = com.ayashii.kuro.data.auth.AuthManager.getInstance()
         if (!auth.isLoggedIn() || auth.getCookie().isNullOrBlank()) return@withContext false
+        if (!isGenerationCurrent(expectedGeneration)) return@withContext false
 
         try {
             val origin = "https://music.youtube.com"
@@ -2844,7 +3046,9 @@ class MusicRepository {
                 .header("X-YouTube-Client-Name", "67")
                 .header("X-YouTube-Client-Version", YTM_CLIENT_VERSION)
 
-            auth.applyAuthToRequest(reqBuilder, payload, origin)
+            if (!auth.applyAuthToRequest(reqBuilder, payload, origin, expectedGeneration, "$origin/youtubei/v1/$endpoint")) {
+                return@withContext false
+            }
             reqBuilder.post(payload.toString().toRequestBody("application/json".toMediaType()))
             HttpClientProvider.client.newCall(reqBuilder.build()).execute().use { resp ->
                 resp.isSuccessful
@@ -2855,11 +3059,21 @@ class MusicRepository {
         }
     }
 
-    suspend fun postTrackComment(videoId: String, createCommentParams: String?, commentText: String): Boolean = withContext(Dispatchers.IO) {
+    suspend fun postTrackComment(
+        videoId: String,
+        createCommentParams: String?,
+        commentText: String,
+        expectedGeneration: Long? = accountGenerationOrNull()
+    ): Boolean = withContext(Dispatchers.IO) {
         if (videoId.isBlank() || commentText.isBlank()) return@withContext false
         val auth = com.ayashii.kuro.data.auth.AuthManager.getInstance()
         if (!auth.isLoggedIn() || auth.getCookie().isNullOrBlank()) return@withContext false
+        if (!isGenerationCurrent(expectedGeneration)) return@withContext false
 
+        val postKey = "$expectedGeneration|$videoId|${commentText.trim().hashCode()}"
+        synchronized(inFlightCommentPosts) {
+            if (!inFlightCommentPosts.add(postKey)) return@withContext false
+        }
         try {
             val fetchedParams = if (!createCommentParams.isNullOrBlank()) {
                 createCommentParams
@@ -2880,6 +3094,9 @@ class MusicRepository {
 
             for (paramsToUse in candidateParams) {
                 for ((targetIdx, target) in targets.withIndex()) {
+                    /* Re-check before every attempt: a comment initiated
+                       under one account must never post as another. */
+                    if (!isGenerationCurrent(expectedGeneration)) return@withContext false
                     val (origin, clientName, verAndId) = target
                     if (targetIdx > 0) delay(300L) /* brief backoff between retry attempts*/
                     val (clientVer, clientIdNum) = verAndId
@@ -2912,31 +3129,58 @@ class MusicRepository {
                         reqBuilder.header("X-Goog-Visitor-Id", visitorData)
                     }
 
-                    auth.applyAuthToRequest(reqBuilder, payload, origin)
+                    if (!auth.applyAuthToRequest(reqBuilder, payload, origin, expectedGeneration, "$origin/youtubei/v1/comment/create_comment")) {
+                        return@withContext false
+                    }
                     reqBuilder.post(payload.toString().toRequestBody("application/json".toMediaType()))
 
-                    val ok = HttpClientProvider.client.newCall(reqBuilder.build()).execute().use { resp ->
-                        val bodyStr = resp.body?.string().orEmpty()
-                        if (!resp.isSuccessful || bodyStr.isBlank()) {
-                            false
-                        } else {
-                            runCatching {
-                                val json = JSONObject(bodyStr)
-                                !json.has("error") && (
+                    /* create_comment has no idempotency key, so the retry
+                       loop may only continue after a definite failure
+                       (explicit error payload or HTTP 4xx). A 2xx whose
+                       shape we do not recognize, or a 5xx, is ambiguous:
+                       the comment may already exist, and retrying with
+                       the next params/origin would post a duplicate
+                       under the user's account. Stop instead. */
+                    val outcome = HttpClientProvider.client.newCall(reqBuilder.build()).execute().use { resp ->
+                        val bodyStr = resp.body.readStringCapped(MAX_INNERTUBE_BYTES).orEmpty()
+                        val hasError = runCatching {
+                            bodyStr.isNotBlank() && JSONObject(bodyStr).has("error")
+                        }.getOrDefault(false)
+                        when {
+                            resp.isSuccessful && !hasError -> {
+                                val recognized = runCatching {
+                                    val json = JSONObject(bodyStr)
                                     json.has("actions") ||
                                         json.has("actionResults") ||
                                         json.has("frameworkUpdates")
-                                    )
-                            }.getOrDefault(false)
+                                }.getOrDefault(false)
+                                if (recognized) "posted" else "ambiguous-ok"
+                            }
+                            hasError || resp.code in 400..499 -> "failed"
+                            else -> "ambiguous-fail"
                         }
                     }
-                    if (ok) return@withContext true
+                    when (outcome) {
+                        "posted" -> return@withContext true
+                        /* Ambiguous 2xx almost certainly posted; report
+                           success rather than inviting a manual repost.
+                           Ambiguous 5xx reports failure but still stops. */
+                        "ambiguous-ok" -> return@withContext true
+                        "ambiguous-fail" -> return@withContext false
+                        else -> Unit /* definite failure: try next candidate */
+                    }
                 }
             }
             false
         } catch (e: Exception) {
+            /* A network failure mid-post is ambiguous too; it propagates
+               out of the retry loop instead of trying the next candidate. */
             Log.e("MusicRepository", "postTrackComment failed: ${e.message}")
             false
+        } finally {
+            synchronized(inFlightCommentPosts) {
+                inFlightCommentPosts.remove(postKey)
+            }
         }
     }
 }

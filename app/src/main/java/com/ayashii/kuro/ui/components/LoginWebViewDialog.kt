@@ -47,28 +47,57 @@ import com.ayashii.kuro.data.auth.AuthManager
 import com.ayashii.kuro.ui.theme.KuroAppTheme
 import com.ayashii.kuro.ui.theme.Typography
 
-private fun isTrustedGoogleAuthHost(url: String?): Boolean {
-    if (url.isNullOrBlank()) return false
-    val host = try {
-        Uri.parse(url).host?.lowercase() ?: return false
+/* Exact hosts the sign-in flow may navigate to. This used to be a suffix
+   allowlist (any *.google.com / *.googleusercontent.com / *.gstatic.com),
+   which includes user-content hosts; a page there could run script in the
+   login WebView and reach the JS bridge / completion path. Subresources
+   (avatars, scripts from gstatic) are not main-frame navigations and are
+   unaffected. accounts.youtube.com is required: Google's sign-in sets
+   YouTube cookies through it (RotateCookiesPage). */
+private val TRUSTED_LOGIN_HOSTS = setOf(
+    "accounts.google.com",
+    "myaccount.google.com",
+    "consent.google.com",
+    "www.google.com",
+    "google.com",
+    "accounts.youtube.com",
+    "consent.youtube.com",
+    "music.youtube.com",
+    "www.youtube.com",
+    "m.youtube.com",
+    "youtube.com"
+)
+
+private fun parseHttpsHost(url: String?): String? {
+    if (url.isNullOrBlank()) return null
+    return try {
+        val uri = Uri.parse(url)
+        if (uri.scheme?.lowercase() != "https") return null
+        uri.host?.lowercase()?.trimEnd('.')
     } catch (_: Exception) {
-        return false
+        null
     }
-    return host == "google.com" ||
-        host.endsWith(".google.com") ||
-        host == "youtube.com" ||
-        host.endsWith(".youtube.com") ||
-        host.endsWith(".gstatic.com") ||
-        host.endsWith(".googleapis.com") ||
-        host.endsWith(".googleusercontent.com")
 }
+
+private fun isTrustedGoogleAuthHost(url: String?): Boolean =
+    parseHttpsHost(url) in TRUSTED_LOGIN_HOSTS
+
+/* Login completes only on the exact YouTube Music host over https, never
+   on a URL that merely contains the string somewhere. */
+private fun isMusicYouTubeHost(url: String?): Boolean =
+    parseHttpsHost(url) == "music.youtube.com"
 
 private fun isInitialSignInEntryUrl(url: String?): Boolean {
     if (url.isNullOrBlank()) return true
-    val lower = url.lowercase()
-    return lower.contains("accounts.google.com/servicelogin") ||
-        lower.contains("accounts.google.com/v3/signin/identifier") ||
-        lower.contains("accounts.google.com/signin/v2/identifier")
+    if (parseHttpsHost(url) != "accounts.google.com") return false
+    val path = try {
+        Uri.parse(url).path?.lowercase().orEmpty()
+    } catch (_: Exception) {
+        ""
+    }
+    return path.startsWith("/servicelogin") ||
+        path.startsWith("/v3/signin/identifier") ||
+        path.startsWith("/signin/v2/identifier")
 }
 
 private fun mergeCookieStrings(vararg cookieParts: String?): String {
@@ -113,7 +142,6 @@ fun LoginWebViewDialog(
             pendingCheckRunnable = null
             if (wv != null) {
                 wv.stopLoading()
-                wv.removeJavascriptInterface("KuroBridge")
                 (wv.parent as? android.view.ViewGroup)?.removeView(wv)
                 wv.destroy()
             }
@@ -215,6 +243,8 @@ fun LoginWebViewDialog(
                                 databaseEnabled = true
                                 allowFileAccess = false
                                 allowContentAccess = false
+                                mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                                safeBrowsingEnabled = true
                                 setSupportZoom(true)
                                 builtInZoomControls = true
                                 displayZoomControls = false
@@ -223,29 +253,38 @@ fun LoginWebViewDialog(
                                 userAgentString = "Mozilla/5.0 (Linux; Android $osVersion; $deviceModel) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36"
                             }
 
-                            addJavascriptInterface(object {
-                                @android.webkit.JavascriptInterface
-                                fun onUserData(name: String?, email: String?, avatarUrl: String?) {
-                                    if (!name.isNullOrBlank() || !avatarUrl.isNullOrBlank()) {
-                                        AuthManager.getInstance().updateProfile(name ?: "", email ?: "", avatarUrl ?: "")
-                                    }
-                                }
-                            }, "KuroBridge")
+                            /* No JavaScript bridge is exposed to the login
+                               page: any script in any frame could call it
+                               with no origin check, and it wrote profile
+                               data onto whichever account was current.
+                               Profile data is read from the
+                               evaluateJavascript result below instead and
+                               handed to handleLoginSuccess together with
+                               the cookies, so it is bound to the new
+                               session by construction. */
 
                             fun extractAndFinalizeLogin(view: WebView?, currentUrl: String) {
                                 if (hasCompletedLogin) return
+                                if (!isMusicYouTubeHost(currentUrl)) return
                                 cookieManager.flush()
+                                /* Only the fixed YouTube cookie jars are read
+                                   (never the current page's jar), and the
+                                   music.youtube.com jar is merged last so it
+                                   wins over www/m instead of being overridden
+                                   by them. */
                                 val cookies = mergeCookieStrings(
-                                    cookieManager.getCookie("https://music.youtube.com"),
-                                    cookieManager.getCookie("https://www.youtube.com"),
                                     cookieManager.getCookie("https://m.youtube.com"),
-                                    cookieManager.getCookie(currentUrl)
+                                    cookieManager.getCookie("https://www.youtube.com"),
+                                    cookieManager.getCookie("https://music.youtube.com")
                                 )
-                                val hasAuth = cookies.contains("SAPISID=") ||
-                                    cookies.contains("__Secure-3PAPISID=") ||
-                                    cookies.contains("__Secure-1PAPISID=")
+                                val cookieKeys = cookies.split(";")
+                                    .map { it.substringBefore("=").trim() }
+                                    .toSet()
+                                val hasAuth = "SAPISID" in cookieKeys ||
+                                    "__Secure-3PAPISID" in cookieKeys ||
+                                    "__Secure-1PAPISID" in cookieKeys
 
-                                if (!hasAuth || !currentUrl.contains("music.youtube.com")) {
+                                if (!hasAuth) {
                                     return
                                 }
 
@@ -292,9 +331,6 @@ fun LoginWebViewDialog(
                                                         name = rawLabel;
                                                     }
                                                 }
-                                            }
-                                            if (window.KuroBridge) {
-                                                window.KuroBridge.onUserData(name, email, avatar);
                                             }
                                             return JSON.stringify({
                                                 avatar: avatar || '',
@@ -367,7 +403,7 @@ fun LoginWebViewDialog(
                                     val currentUrl = url ?: ""
                                     canNavigateBack = view?.canGoBack() == true && !isInitialSignInEntryUrl(currentUrl)
                                     if (!isTrustedGoogleAuthHost(currentUrl)) return
-                                    if (currentUrl.contains("music.youtube.com") && !isDisposed) {
+                                    if (isMusicYouTubeHost(currentUrl) && !isDisposed) {
                                         pendingCheckRunnable?.let { view?.removeCallbacks(it) }
                                         val r = Runnable {
                                             if (!isDisposed && !hasCompletedLogin) {

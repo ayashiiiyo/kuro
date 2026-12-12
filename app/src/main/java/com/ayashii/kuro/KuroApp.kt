@@ -12,9 +12,11 @@ import coil.disk.DiskCache
 import coil.memory.MemoryCache
 import coil.request.CachePolicy
 import com.ayashii.kuro.data.auth.AuthManager
+import com.ayashii.kuro.data.model.ArtworkUrls
 import com.ayashii.kuro.data.remote.KuroDownloader
 import okhttp3.OkHttpClient
 import org.schabi.newpipe.extractor.NewPipe
+import java.io.IOException
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 
@@ -58,6 +60,18 @@ class KuroApp : Application(), ImageLoaderFactory {
         }
         val allowHardwareBitmaps = is64BitRuntime && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
         val imageHttpClient = com.ayashii.kuro.data.remote.HttpClientProvider.baseClient.newBuilder()
+            /* Findings 38/42/43/45/48: this loader only ever fetches
+               artwork/avatars. A network interceptor runs again for every
+               redirect hop, so an allowlisted host cannot bounce Coil to
+               an arbitrary, private or loopback destination. Local
+               offline-thumbnail files never reach OkHttp. */
+            .addNetworkInterceptor { chain ->
+                val url = chain.request().url
+                if (url.scheme != "https" || !ArtworkUrls.isAllowedRemoteArtworkHost(url.host)) {
+                    throw IOException("Blocked non-allowlisted artwork URL host: ${url.host}")
+                }
+                chain.proceed(chain.request())
+            }
             .addInterceptor { chain ->
                 val req = chain.request().newBuilder()
                     .header(

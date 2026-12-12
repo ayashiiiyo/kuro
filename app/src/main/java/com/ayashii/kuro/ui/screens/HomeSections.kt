@@ -102,6 +102,7 @@ import com.ayashii.kuro.R
 import com.ayashii.kuro.data.auth.UserAccount
 import com.ayashii.kuro.data.model.HomeSection
 import com.ayashii.kuro.data.model.HomeSectionType
+import com.ayashii.kuro.data.model.ArtworkUrls
 import com.ayashii.kuro.data.model.Track
 import com.ayashii.kuro.ui.components.AddToPlaylistDialog
 import com.ayashii.kuro.ui.components.LoginWebViewDialog
@@ -570,9 +571,10 @@ private fun SimilarToSectionHeader(
             .padding(start = KuroSpacing.lg, end = KuroSpacing.lg, top = KuroSpacing.xl, bottom = KuroSpacing.sm),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        if (!avatarUrl.isNullOrBlank()) {
+        val validatedAvatarUrl = ArtworkUrls.sanitizedArtworkUrl(avatarUrl)
+        if (validatedAvatarUrl != null) {
             AsyncImage(
-                model = avatarUrl,
+                model = validatedAvatarUrl,
                 contentDescription = title,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier

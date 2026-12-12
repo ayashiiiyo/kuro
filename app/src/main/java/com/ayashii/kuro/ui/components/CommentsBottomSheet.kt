@@ -65,6 +65,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.ayashii.kuro.R
+import com.ayashii.kuro.data.model.ArtworkUrls
 import com.ayashii.kuro.data.model.Track
 import com.ayashii.kuro.ui.theme.KuroAppTheme
 import com.ayashii.kuro.ui.theme.Typography
@@ -86,8 +87,10 @@ fun CommentsBottomSheet(
     val currentAccount by viewModel.authState.collectAsState()
     val keyboardController = LocalSoftwareKeyboardController.current
 
-    var commentDraft by remember { mutableStateOf("") }
-    var statusBanner by remember { mutableStateOf<String?>(null) }
+    /* Draft is bound to the track the sheet shows: auto-advance to another
+       track clears it instead of retargeting the text to that track. */
+    var commentDraft by remember(track.id) { mutableStateOf("") }
+    var statusBanner by remember(track.id) { mutableStateOf<String?>(null) }
     val likedCommentIds = remember(track.id) { mutableStateListOf<String>() }
 
     LaunchedEffect(track.id) {
@@ -124,6 +127,7 @@ fun CommentsBottomSheet(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                Column(modifier = Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
                         text = stringResource(R.string.comments_title),
@@ -138,6 +142,14 @@ fun CommentsBottomSheet(
                             color = colors.textMuted
                         )
                     }
+                }
+                Text(
+                    text = track.title,
+                    style = Typography.bodySmall,
+                    color = colors.textMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     IconButton(
@@ -267,9 +279,11 @@ fun CommentsBottomSheet(
                                         .border(1.dp, colors.border.copy(alpha = 0.4f), CircleShape),
                                     contentAlignment = Alignment.Center
                                 ) {
-                                    if (comment.authorAvatarUrl.isNotBlank()) {
+                                    val validatedAvatarUrl =
+                                        ArtworkUrls.sanitizedRemoteArtworkUrl(comment.authorAvatarUrl)
+                                    if (validatedAvatarUrl != null) {
                                         AsyncImage(
-                                            model = comment.authorAvatarUrl,
+                                            model = validatedAvatarUrl,
                                             contentDescription = comment.authorName,
                                             contentScale = ContentScale.Crop,
                                             modifier = Modifier.fillMaxSize()
@@ -394,7 +408,7 @@ fun CommentsBottomSheet(
                             keyboardController?.hide()
                             val toSend = commentDraft
                             statusBanner = null
-                            viewModel.postCommentOnCurrentTrack(toSend) { ok ->
+                            viewModel.postCommentOnCurrentTrack(toSend, expectedTrackId = track.id) { ok ->
                                 if (ok) {
                                     commentDraft = ""
                                     statusBanner = "Comment posted to YouTube."

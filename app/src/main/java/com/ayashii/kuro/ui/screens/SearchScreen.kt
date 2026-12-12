@@ -132,6 +132,14 @@ import kotlinx.coroutines.delay
 
 private const val DEFAULT_DISCOVER_HEADER = "Discover something new"
 
+/* Externally supplied queries (suggestions, voice results, stored recents)
+   are capped before they reach saved instance state, persistent recents,
+   or network search, so an oversized string cannot bloat storage or break
+   saved-state marshalling. */
+private const val MAX_SEARCH_QUERY_LENGTH = 200
+
+private fun cappedSearchQuery(raw: String): String = raw.take(MAX_SEARCH_QUERY_LENGTH)
+
 data class SearchCategoryItem(
     val titleRes: Int,
     val searchQuery: String,
@@ -237,7 +245,7 @@ fun SearchScreen(
         contract = ActivityResultContracts.StartActivityForResult()
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK) {
-            val spoken = result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()?.trim()
+            val spoken = result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()?.trim()?.let { cappedSearchQuery(it) }
             if (!spoken.isNullOrBlank()) {
                 searchQuery = spoken
                 isSearchActive = true
@@ -453,9 +461,10 @@ fun SearchScreen(
                                     BasicTextField(
                                         value = searchQuery,
                                         onValueChange = {
-                                            searchQuery = it
-                                            lastTypedQuery = it
-                                            viewModel.loadSuggestions(it)
+                                            val capped = cappedSearchQuery(it)
+                                            searchQuery = capped
+                                            lastTypedQuery = capped
+                                            viewModel.loadSuggestions(capped)
                                         },
                                         singleLine = true,
                                         textStyle = Typography.bodyLarge.copy(
@@ -625,12 +634,13 @@ fun SearchScreen(
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .clickable {
-                                                searchQuery = suggestion
+                                                val capped = cappedSearchQuery(suggestion)
+                                                searchQuery = capped
                                                 lastTypedQuery = null
                                                 focusManager.clearFocus()
                                                 keyboardController?.hide()
-                                                viewModel.recordSearchQuery(suggestion)
-                                                viewModel.searchWithFilter(suggestion, selectedFilterChip)
+                                                viewModel.recordSearchQuery(capped)
+                                                viewModel.searchWithFilter(capped, selectedFilterChip)
                                             }
                                             .padding(horizontal = KuroSpacing.lg, vertical = KuroSpacing.md),
                                         verticalAlignment = Alignment.CenterVertically
@@ -855,13 +865,14 @@ fun SearchScreen(
                                             .fillMaxWidth()
                                             .clip(RoundedCornerShape(8.dp))
                                             .clickable {
-                                                searchQuery = recentQuery
+                                                val capped = cappedSearchQuery(recentQuery)
+                                                searchQuery = capped
                                                 isSearchActive = true
                                                 lastTypedQuery = null
                                                 focusManager.clearFocus()
                                                 keyboardController?.hide()
-                                                viewModel.recordSearchQuery(recentQuery)
-                                                viewModel.searchWithFilter(recentQuery, selectedFilterChip)
+                                                viewModel.recordSearchQuery(capped)
+                                                viewModel.searchWithFilter(capped, selectedFilterChip)
                                             }
                                             .padding(horizontal = 18.dp, vertical = 12.dp),
                                         verticalAlignment = Alignment.CenterVertically
@@ -981,13 +992,14 @@ fun SearchScreen(
                                                                     isSearchActive = true
                                                                 }
                                                             } else {
-                                                                searchQuery = queryTarget
+                                                                val capped = cappedSearchQuery(queryTarget)
+                                                                searchQuery = capped
                                                                 isSearchActive = true
                                                                 lastTypedQuery = null
                                                                 focusManager.clearFocus()
                                                                 keyboardController?.hide()
-                                                                viewModel.recordSearchQuery(queryTarget)
-                                                                viewModel.searchWithFilter(queryTarget, selectedFilterChip)
+                                                                viewModel.recordSearchQuery(capped)
+                                                                viewModel.searchWithFilter(capped, selectedFilterChip)
                                                             }
                                                         }
                                                         .padding(horizontal = 14.dp, vertical = 13.dp),
@@ -1030,13 +1042,14 @@ fun SearchScreen(
                                             .fillMaxWidth()
                                             .clip(RoundedCornerShape(8.dp))
                                             .clickable {
-                                                searchQuery = recentQuery
+                                                val capped = cappedSearchQuery(recentQuery)
+                                                searchQuery = capped
                                                 isSearchActive = true
                                                 lastTypedQuery = null
                                                 focusManager.clearFocus()
                                                 keyboardController?.hide()
-                                                viewModel.recordSearchQuery(recentQuery)
-                                                viewModel.searchWithFilter(recentQuery, selectedFilterChip)
+                                                viewModel.recordSearchQuery(capped)
+                                                viewModel.searchWithFilter(capped, selectedFilterChip)
                                             }
                                             .padding(vertical = 8.dp, horizontal = 4.dp),
                                         verticalAlignment = Alignment.CenterVertically
@@ -1098,13 +1111,14 @@ fun SearchScreen(
                                                         .background(colors.card)
                                                         .border(1.dp, colors.border.copy(alpha = 0.55f), RoundedCornerShape(8.dp))
                                                         .clickable {
-                                                            searchQuery = category.searchQuery
+                                                            val capped = cappedSearchQuery(category.searchQuery)
+                                                            searchQuery = capped
                                                             isSearchActive = true
                                                             lastTypedQuery = null
                                                             focusManager.clearFocus()
                                                             keyboardController?.hide()
-                                                            viewModel.recordSearchQuery(category.searchQuery)
-                                                            viewModel.searchWithFilter(category.searchQuery, selectedFilterChip)
+                                                            viewModel.recordSearchQuery(capped)
+                                                            viewModel.searchWithFilter(capped, selectedFilterChip)
                                                         },
                                                     verticalAlignment = Alignment.CenterVertically
                                                 ) {

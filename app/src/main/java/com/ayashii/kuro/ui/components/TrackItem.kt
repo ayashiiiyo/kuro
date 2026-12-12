@@ -69,6 +69,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import com.ayashii.kuro.data.model.ArtworkUrls
 import com.ayashii.kuro.data.model.Track
 import com.ayashii.kuro.ui.motion.KuroFlowEngine
 import com.ayashii.kuro.ui.motion.KuroMotion
@@ -161,7 +162,10 @@ fun TrackItem(
 
     val imageModel = remember(track.id, track.thumbnailUrl) {
         ImageRequest.Builder(context)
-            .data(track.thumbnailUrlForDisplay(160))
+            /* Finding 42: validated artwork URL + explicit decode bound
+               for this small slot. */
+            .data(ArtworkUrls.sanitizedArtworkUrl(track.thumbnailUrlForDisplay(160)))
+            .size(160, 160)
             .crossfade(false)
             .build()
     }

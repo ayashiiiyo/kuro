@@ -8,6 +8,8 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.io.IOException
 
 sealed interface YtmLyricsOutcome {
     data class Found(val data: LyricsData) : YtmLyricsOutcome
@@ -29,6 +31,11 @@ object YtmLyricsSource {
     private const val YTM_USER_AGENT =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
     private const val MPLYT_PREFIX = "MPLYt"
+    /* Body/depth bounds (finding 11, primitive 10): /next payloads are the
+       largest legitimate responses here, hence 8 MB; real Innertube JSON
+       nests a few dozen levels, far below the depth cap. */
+    private const val MAX_RESPONSE_BYTES = 8L * 1024L * 1024L
+    private const val MAX_JSON_DEPTH = 128
 
     private val VISITOR_DATA_REGEX = Regex("\"VISITOR_DATA\"\\s*:\\s*\"([^\"]+)\"")
 
@@ -47,8 +54,9 @@ object YtmLyricsSource {
             val plainText = fetchPlainLyricsText(browseId)
                 ?: return@withContext YtmLyricsOutcome.NotFound
             val rawLines = plainText.lineSequence()
-                .map { it.trim() }
+                .map { it.trim().take(LrcParser.MAX_LYRIC_TEXT_LENGTH) }
                 .filter { it.isNotEmpty() && !isNonLyricFooter(it) }
+                .take(LrcParser.MAX_LYRIC_LINES)
                 .toList()
             if (rawLines.isEmpty()) return@withContext YtmLyricsOutcome.NotFound
             YtmLyricsOutcome.Found(
@@ -60,6 +68,9 @@ object YtmLyricsSource {
                     isSynced = false
                 )
             )
+        } catch (_: StackOverflowError) {
+            /* Deeply nested server JSON must not crash the app (primitive 10). */
+            YtmLyricsOutcome.Unavailable
         } catch (_: Exception) {
             YtmLyricsOutcome.Unavailable
         }
@@ -87,7 +98,7 @@ object YtmLyricsSource {
                 val ids = mutableListOf<String>()
                 collectMplytBrowseIds(responsiveRenderer, ids)
                 for (id in ids) {
-                    if (!fallbackIds.contains(id)) fallbackIds.add(id)
+                    if (fallbackIds.size < 64 && !fallbackIds.contains(id)) fallbackIds.add(id)
                 }
                 if (navVideoId == videoId && targeted == null && ids.isNotEmpty()) {
                     targeted = ids.first()
@@ -97,7 +108,7 @@ object YtmLyricsSource {
                 val ids = mutableListOf<String>()
                 collectMplytBrowseIds(obj, ids)
                 for (id in ids) {
-                    if (!fallbackIds.contains(id)) fallbackIds.add(id)
+                    if (fallbackIds.size < 64 && !fallbackIds.contains(id)) fallbackIds.add(id)
                 }
                 if (targeted == null && ids.isNotEmpty()) {
                     targeted = ids.first()
@@ -133,6 +144,7 @@ object YtmLyricsSource {
                 val runs = textNode.optJSONArray("runs")
                 if (runs != null) {
                     for (i in 0 until runs.length()) {
+                        if (sb.length >= 512 * 1024) break
                         sb.append(runs.optJSONObject(i)?.optString("text", "") ?: "")
                     }
                 } else {
@@ -145,7 +157,8 @@ object YtmLyricsSource {
         return result.ifEmpty { null }
     }
 
-    private fun collectMplytBrowseIds(node: Any?, out: MutableList<String>) {
+    private fun collectMplytBrowseIds(node: Any?, out: MutableList<String>, depth: Int = 0) {
+        if (depth > MAX_JSON_DEPTH || out.size >= 64) return
         when (node) {
             is JSONObject -> {
                 val browseId = node.optString("browseId", "")
@@ -154,32 +167,81 @@ object YtmLyricsSource {
                 }
                 val keys = node.keys()
                 while (keys.hasNext()) {
-                    collectMplytBrowseIds(node.opt(keys.next()), out)
+                    collectMplytBrowseIds(node.opt(keys.next()), out, depth + 1)
                 }
             }
             is JSONArray -> {
                 for (i in 0 until node.length()) {
-                    collectMplytBrowseIds(node.opt(i), out)
+                    collectMplytBrowseIds(node.opt(i), out, depth + 1)
                 }
             }
         }
     }
 
-    private fun walkJsonObjects(node: Any?, visit: (JSONObject) -> Unit) {
+    private fun walkJsonObjects(node: Any?, depth: Int = 0, visit: (JSONObject) -> Unit) {
+        if (depth > MAX_JSON_DEPTH) return
         when (node) {
             is JSONObject -> {
                 visit(node)
                 val keys = node.keys()
                 while (keys.hasNext()) {
-                    walkJsonObjects(node.opt(keys.next()), visit)
+                    walkJsonObjects(node.opt(keys.next()), depth + 1, visit)
                 }
             }
             is JSONArray -> {
                 for (i in 0 until node.length()) {
-                    walkJsonObjects(node.opt(i), visit)
+                    walkJsonObjects(node.opt(i), depth + 1, visit)
                 }
             }
         }
+    }
+
+    /* org.json parses recursively, so reject over-nested bodies before
+       handing them to JSONObject (primitive 10). String contents and
+       escapes are skipped so brackets inside lyric text don't count. */
+    private fun jsonDepthExceeds(text: String, maxDepth: Int): Boolean {
+        var depth = 0
+        var inString = false
+        var escaped = false
+        for (c in text) {
+            if (inString) {
+                when {
+                    escaped -> escaped = false
+                    c == '\\' -> escaped = true
+                    c == '"' -> inString = false
+                }
+            } else {
+                when (c) {
+                    '"' -> inString = true
+                    '{', '[' -> if (++depth > maxDepth) return true
+                    '}', ']' -> if (depth > 0) depth--
+                }
+            }
+        }
+        return false
+    }
+
+    private fun readBodyCapped(body: okhttp3.ResponseBody?): String {
+        if (body == null) return ""
+        if (body.contentLength() > MAX_RESPONSE_BYTES) {
+            throw IOException("YTM response exceeds $MAX_RESPONSE_BYTES bytes")
+        }
+        val out = ByteArrayOutputStream()
+        body.byteStream().use { input ->
+            val buf = ByteArray(16 * 1024)
+            var total = 0L
+            while (true) {
+                val read = input.read(buf)
+                if (read == -1) break
+                total += read
+                if (total > MAX_RESPONSE_BYTES) {
+                    throw IOException("YTM response exceeds $MAX_RESPONSE_BYTES bytes")
+                }
+                out.write(buf, 0, read)
+            }
+        }
+        val charset = body.contentType()?.charset(Charsets.UTF_8) ?: Charsets.UTF_8
+        return String(out.toByteArray(), charset)
     }
 
     private fun buildPayload(videoId: String? = null, browseId: String? = null): JSONObject {
@@ -222,7 +284,12 @@ object YtmLyricsSource {
                 reqBuilder.header("X-Goog-Visitor-Id", visitorData)
             }
             HttpClientProvider.client.newCall(reqBuilder.build()).execute().use { resp ->
-                if (!resp.isSuccessful) null else JSONObject(resp.body?.string().orEmpty())
+                if (!resp.isSuccessful) {
+                    null
+                } else {
+                    val raw = readBodyCapped(resp.body)
+                    if (jsonDepthExceeds(raw, MAX_JSON_DEPTH)) null else JSONObject(raw)
+                }
             }
         } catch (_: Exception) {
             null
@@ -239,7 +306,7 @@ object YtmLyricsSource {
                 .build()
             HttpClientProvider.baseClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return null
-                val raw = resp.body?.string().orEmpty()
+                val raw = readBodyCapped(resp.body)
                 val match = VISITOR_DATA_REGEX.find(raw)?.groupValues?.getOrNull(1)
                     ?: Regex("\"visitorData\"\\s*:\\s*\"([^\"]+)\"").find(raw)?.groupValues?.getOrNull(1)
                 if (!match.isNullOrBlank()) {

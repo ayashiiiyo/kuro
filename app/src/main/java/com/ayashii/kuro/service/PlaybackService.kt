@@ -53,6 +53,7 @@ import coil.request.ImageRequest
 import coil.request.SuccessResult
 import com.ayashii.kuro.MainActivity
 import com.ayashii.kuro.R
+import com.ayashii.kuro.data.model.ArtworkUrls
 import com.ayashii.kuro.data.model.Track
 import com.ayashii.kuro.data.player.PlayerQueueManager
 import androidx.media3.database.StandaloneDatabaseProvider
@@ -66,6 +67,7 @@ import java.io.File
 import com.ayashii.kuro.data.remote.MusicRepository
 import com.ayashii.kuro.data.settings.SettingsManager
 import com.ayashii.kuro.widget.WIDGET_SOURCE_URL_KEY
+import com.ayashii.kuro.widget.clearKuroWidgetState
 import com.ayashii.kuro.widget.loadPersistedTrack
 import com.ayashii.kuro.widget.persist
 import com.ayashii.kuro.widget.updateKuroWidgets
@@ -98,13 +100,44 @@ private class KuroNotificationBitmapLoader(
     }
     private val inFlightRequests = HashMap<String, ListenableFuture<Bitmap>>()
 
+    private companion object {
+        const val MAX_EMBEDDED_ARTWORK_BYTES = 8 * 1024 * 1024
+        const val MAX_ARTWORK_DIMENSION = 16_384
+        const val MAX_ARTWORK_DECODE_PX = 512
+    }
+
     override fun supportsMimeType(mimeType: String): Boolean = true
 
     override fun decodeBitmap(data: ByteArray): ListenableFuture<Bitmap> {
         val future = SettableFuture.create<Bitmap>()
         scope.launch(Dispatchers.IO) {
             try {
-                val bmp = BitmapFactory.decodeByteArray(data, 0, data.size)
+                /* Finding 39: embedded artwork is attacker-influencable.
+                   Cap the input bytes, read bounds first, and sample down
+                   to the 512px the notification actually uses so a
+                   huge-dimension image cannot OOM the service. */
+                if (data.isEmpty() || data.size > MAX_EMBEDDED_ARTWORK_BYTES) {
+                    future.setException(IllegalArgumentException("Embedded artwork size out of bounds"))
+                    return@launch
+                }
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeByteArray(data, 0, data.size, bounds)
+                if (bounds.outWidth <= 0 || bounds.outHeight <= 0 ||
+                    bounds.outWidth > MAX_ARTWORK_DIMENSION ||
+                    bounds.outHeight > MAX_ARTWORK_DIMENSION
+                ) {
+                    future.setException(IllegalArgumentException("Embedded artwork dimensions out of bounds"))
+                    return@launch
+                }
+                /* Sample by the larger dimension so extreme aspect ratios
+                   are bounded too, not just square images. */
+                var sampleSize = 1
+                val maxDimension = maxOf(bounds.outWidth, bounds.outHeight)
+                while (maxDimension / (sampleSize * 2) >= MAX_ARTWORK_DECODE_PX) {
+                    sampleSize *= 2
+                }
+                val decodeOptions = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+                val bmp = BitmapFactory.decodeByteArray(data, 0, data.size, decodeOptions)
                 if (bmp != null) {
                     future.set(badgeNotificationArtwork(bmp))
                 } else {
@@ -119,9 +152,14 @@ private class KuroNotificationBitmapLoader(
 
     override fun loadBitmap(uri: Uri): ListenableFuture<Bitmap> {
         val future = SettableFuture.create<Bitmap>()
-        val url = uri.toString()
-        if (url.isBlank()) {
-            future.setException(IllegalArgumentException("Empty artwork URI"))
+        /* Finding 38: artworkUri comes from remote track metadata (or a
+           controller-set media item). Only allowlisted https artwork
+           hosts and this app's own offline thumbnail file may be loaded;
+           file/content/LAN/loopback targets are rejected. Redirect hops
+           are re-checked by the image loader in KuroApp. */
+        val url = ArtworkUrls.sanitizedArtworkUrl(uri.toString(), context.filesDir)
+        if (url.isNullOrBlank()) {
+            future.setException(IllegalArgumentException("Artwork URI not allowed"))
             return future
         }
         synchronized(bitmapCache) {
@@ -182,6 +220,7 @@ private class KuroNotificationBitmapLoader(
         }
 
         for (candidate in candidates.distinct()) {
+            if (ArtworkUrls.sanitizedArtworkUrl(candidate, context.filesDir) == null) continue
             try {
                 val req = ImageRequest.Builder(context)
                     .data(candidate)
@@ -344,6 +383,7 @@ class PlaybackService : MediaSessionService() {
         private const val KEY_QUEUE_INDEX = "queue_index"
         private const val KEY_QUEUE_REPEAT = "queue_repeat"
         private const val KEY_QUEUE_SHUFFLE = "queue_shuffle"
+        private const val KEY_QUEUE_ACCOUNT_FP = "queue_account_fp"
         private const val QUEUE_PERSIST_DEBOUNCE_MS = 800L
     }
 
@@ -353,6 +393,31 @@ class PlaybackService : MediaSessionService() {
         val repeatMode: Int,
         val shuffle: Boolean
     )
+
+    /**
+     * Finding 8: the service is exported so the system (media notification,
+     * Bluetooth/media-button routing, Android Auto) can reach it, but that
+     * must not hand full playback + favorite control to any installed app.
+     *
+     * - Own UID (app UI, widgets, Media3's internal fallback controller):
+     *   full commands, as before.
+     * - Trusted controllers (ControllerInfo.isTrusted: system UI/media
+     *   controls, Bluetooth and other holders of media-control trust) and
+     *   the system UID: transport + the notification custom actions only.
+     *   They cannot set/change media items, so they cannot make Kuro play
+     *   an arbitrary http/file/content URI. The favorite/repeat custom
+     *   actions stay available here because the media notification's
+     *   buttons are dispatched by the trusted system controller.
+     * - Everyone else: rejected in onGetSession/onConnect.
+     */
+    @OptIn(UnstableApi::class)
+    private fun isOwnController(controller: MediaSession.ControllerInfo): Boolean =
+        controller.uid == android.os.Process.myUid() ||
+            (controller.packageName == packageName && controller.isTrusted)
+
+    @OptIn(UnstableApi::class)
+    private fun isTrustedSystemController(controller: MediaSession.ControllerInfo): Boolean =
+        controller.isTrusted || controller.uid == android.os.Process.SYSTEM_UID
 
     @OptIn(UnstableApi::class)
     override fun onCreate() {
@@ -639,17 +704,52 @@ class PlaybackService : MediaSessionService() {
                     session: MediaSession,
                     controller: MediaSession.ControllerInfo
                 ): MediaSession.ConnectionResult {
+                    val own = isOwnController(controller)
+                    if (!own && !isTrustedSystemController(controller)) {
+                        Log.w(TAG, "Rejecting untrusted media controller: ${controller.packageName}")
+                        return MediaSession.ConnectionResult.reject()
+                    }
                     val sessionCommands = MediaSession.ConnectionResult.DEFAULT_SESSION_COMMANDS.buildUpon()
                         .add(SessionCommand(CUSTOM_ACTION_PLAY_CURRENT, Bundle.EMPTY))
                         .add(SessionCommand(CUSTOM_ACTION_FAVORITE, Bundle.EMPTY))
                         .add(SessionCommand(CUSTOM_ACTION_REPEAT, Bundle.EMPTY))
                         .build()
-                    val playerCommands = MediaSession.ConnectionResult.DEFAULT_PLAYER_COMMANDS.buildUpon()
-                        .add(Player.COMMAND_SEEK_TO_NEXT)
-                        .add(Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
-                        .add(Player.COMMAND_SEEK_TO_PREVIOUS)
-                        .add(Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM)
-                        .build()
+                    val playerCommands = if (own) {
+                        MediaSession.ConnectionResult.DEFAULT_PLAYER_COMMANDS.buildUpon()
+                            .add(Player.COMMAND_SEEK_TO_NEXT)
+                            .add(Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
+                            .add(Player.COMMAND_SEEK_TO_PREVIOUS)
+                            .add(Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM)
+                            .build()
+                    } else {
+                        /* Trusted system controllers get transport only:
+                           no COMMAND_SET_MEDIA_ITEM / CHANGE_MEDIA_ITEMS /
+                           SET_PLAYLIST_METADATA, so they cannot inject
+                           arbitrary URIs or rewrite the queue. */
+                        Player.Commands.Builder()
+                            .add(Player.COMMAND_PLAY_PAUSE)
+                            .add(Player.COMMAND_PREPARE)
+                            .add(Player.COMMAND_STOP)
+                            .add(Player.COMMAND_SEEK_TO_DEFAULT_POSITION)
+                            .add(Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM)
+                            .add(Player.COMMAND_SEEK_TO_MEDIA_ITEM)
+                            .add(Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM)
+                            .add(Player.COMMAND_SEEK_TO_PREVIOUS)
+                            .add(Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
+                            .add(Player.COMMAND_SEEK_TO_NEXT)
+                            .add(Player.COMMAND_SEEK_BACK)
+                            .add(Player.COMMAND_SEEK_FORWARD)
+                            .add(Player.COMMAND_SET_SPEED_AND_PITCH)
+                            .add(Player.COMMAND_SET_SHUFFLE_MODE)
+                            .add(Player.COMMAND_SET_REPEAT_MODE)
+                            .add(Player.COMMAND_GET_CURRENT_MEDIA_ITEM)
+                            .add(Player.COMMAND_GET_TIMELINE)
+                            .add(Player.COMMAND_GET_METADATA)
+                            .add(Player.COMMAND_GET_AUDIO_ATTRIBUTES)
+                            .add(Player.COMMAND_GET_VOLUME)
+                            .add(Player.COMMAND_SET_VOLUME)
+                            .build()
+                    }
                     return MediaSession.ConnectionResult.AcceptedResultBuilder(session)
                         .setAvailableSessionCommands(sessionCommands)
                         .setAvailablePlayerCommands(playerCommands)
@@ -663,6 +763,11 @@ class PlaybackService : MediaSessionService() {
                     customCommand: SessionCommand,
                     args: Bundle
                 ): ListenableFuture<SessionResult> {
+                    if (!isOwnController(controller) && !isTrustedSystemController(controller)) {
+                        return Futures.immediateFuture(
+                            SessionResult(SessionResult.RESULT_ERROR_PERMISSION_DENIED)
+                        )
+                    }
                     when (customCommand.customAction) {
                         CUSTOM_ACTION_PLAY_CURRENT -> {
                             requestPlayCurrent()
@@ -714,6 +819,44 @@ class PlaybackService : MediaSessionService() {
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "queueState collector failed: ${e.message}")
+            }
+        }
+        /* Logout / account switch must stop playback and drop the queue even
+           when no UI controller is connected to do it. Login from an
+           anonymous session (previous fingerprint null) and re-authenticating
+           as the same account keep the queue. */
+        serviceScope.launch {
+            try {
+                val auth = AuthManager.getInstance()
+                var lastGeneration = auth.currentAccountGeneration()
+                var lastFingerprint = auth.currentAccountFingerprint()
+                auth.authState.collect { account ->
+                    val generation = auth.currentAccountGeneration()
+                    if (generation == lastGeneration) return@collect
+                    val previousFingerprint = lastFingerprint
+                    val newFingerprint = auth.accountFingerprint(account)
+                    lastGeneration = generation
+                    lastFingerprint = newFingerprint
+                    if (previousFingerprint != null && previousFingerprint != newFingerprint) {
+                        servicePlayJob?.cancel()
+                        queuePersistJob?.cancel()
+                        pendingPlayCurrentRequest = false
+                        try {
+                            player?.stop()
+                            player?.clearMediaItems()
+                        } catch (_: Throwable) {}
+                        PlayerQueueManager.setQueue(emptyList())
+                        queuePopulatedThisProcess = true
+                        runCatching {
+                            getSharedPreferences(QUEUE_PREFS, Context.MODE_PRIVATE)
+                                .edit().clear().commit()
+                        }
+                        clearKuroWidgetState(this@PlaybackService)
+                        updateNotificationCustomLayout()
+                    }
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "authState collector failed: ${e.message}")
             }
         }
         /* Removing the currently playing queue item must immediately switch*/
@@ -783,6 +926,9 @@ class PlaybackService : MediaSessionService() {
     }
 
     private fun toggleCurrentTrackFavoriteFromNotification() {
+        val generation = runCatching {
+            AuthManager.getInstance().currentAccountGeneration()
+        }.getOrNull()
         val activePlayer = player
         val current = PlayerQueueManager.currentTrack.value
         val persisted = loadPersistedTrack(this)
@@ -801,7 +947,8 @@ class PlaybackService : MediaSessionService() {
             for (index in 0 until array.length()) {
                 if (index != match) next.put(array.getJSONObject(index))
             }
-            prefs.edit().putString("fav_list", next.toString()).apply()
+            prefs.edit().putString("fav_list", next.toString())
+                .putString("fav_account_fp", currentAccountFingerprint().orEmpty()).apply()
         } else {
             val newEntry = JSONObject().apply {
                 put("id", id)
@@ -827,7 +974,8 @@ class PlaybackService : MediaSessionService() {
             for (index in 0 until array.length()) {
                 next.put(array.getJSONObject(index))
             }
-            prefs.edit().putString("fav_list", next.toString()).apply()
+            prefs.edit().putString("fav_list", next.toString())
+                .putString("fav_account_fp", currentAccountFingerprint().orEmpty()).apply()
         }
 
         if (current != null && current.id == id) {
@@ -836,9 +984,13 @@ class PlaybackService : MediaSessionService() {
         sendBroadcast(Intent(WIDGET_FAVORITES_CHANGED).setPackage(packageName))
         syncNotificationAndWidgets()
         serviceScope.launch(Dispatchers.IO) {
-            repository.setTrackLikeStatus(id, isLiked = isNowLiked)
+            repository.setTrackLikeStatus(id, isLiked = isNowLiked, expectedGeneration = generation)
         }
     }
+
+    private fun currentAccountFingerprint(): String? = runCatching {
+        AuthManager.getInstance().currentAccountFingerprint()
+    }.getOrNull()
 
     private fun syncNotificationAndWidgets() {
         val activePlayer = player ?: return
@@ -944,6 +1096,12 @@ class PlaybackService : MediaSessionService() {
             notifyPlaybackStalled()
             return
         }
+        val generation = runCatching {
+            AuthManager.getInstance().currentAccountGeneration()
+        }.getOrNull()
+        fun stillSameAccount(): Boolean = generation == null || runCatching {
+            AuthManager.getInstance().isCurrentAccountGeneration(generation)
+        }.getOrDefault(false)
         servicePlayJob?.cancel()
         servicePlayJob = serviceScope.launch {
             val pm = getSystemService(android.content.Context.POWER_SERVICE) as? android.os.PowerManager
@@ -957,7 +1115,7 @@ class PlaybackService : MediaSessionService() {
                 val radioTracks = withContext(Dispatchers.IO) {
                     repository.getRadioTracks(current.id)
                 }.filter { it.id != current.id }
-                if (radioTracks.isNotEmpty()) {
+                if (radioTracks.isNotEmpty() && stillSameAccount()) {
                     appendUniqueRadioTracks(radioTracks)
                     val fetchedNext = PlayerQueueManager.getNextTrack(userInitiated = userInitiated, isErrorRecovery = isErrorRecovery)
                     if (fetchedNext != null) {
@@ -968,7 +1126,7 @@ class PlaybackService : MediaSessionService() {
                 val fallbackPool = withContext(Dispatchers.IO) {
                     repository.getTrendingTracks()
                 }.filter { it.id != current.id }
-                if (fallbackPool.isNotEmpty()) {
+                if (fallbackPool.isNotEmpty() && stillSameAccount()) {
                     appendUniqueRadioTracks(fallbackPool)
                     val fallbackNext = PlayerQueueManager.getNextTrack(userInitiated = userInitiated, isErrorRecovery = isErrorRecovery)
                     if (fallbackNext != null) {
@@ -1080,6 +1238,9 @@ class PlaybackService : MediaSessionService() {
     }
 
     private fun playTrack(track: Track) {
+        val generation = runCatching {
+            AuthManager.getInstance().currentAccountGeneration()
+        }.getOrNull()
         servicePlayJob?.cancel()
         lastFallbackTriedTrackId = null
         lastRequestedPlayTrackId = track.id
@@ -1138,10 +1299,20 @@ class PlaybackService : MediaSessionService() {
                     mimeType = resolved.mimeType
                 )
                 PlayerQueueManager.updateCurrentTrack(updatedTrack)
-                HistoryStore.getInstance(this@PlaybackService).recordTrackPlayed(updatedTrack)
-                if (offlineUri == null && AuthManager.getInstance().isLoggedIn()) {
+                /* History and YouTube reporting belong to the account that
+                   started this track; after a switch the history was just
+                   cleared and must not be repopulated by this resolve. */
+                val stillSameAccount = generation == null || runCatching {
+                    AuthManager.getInstance().isCurrentAccountGeneration(generation)
+                }.getOrDefault(false)
+                if (stillSameAccount) {
+                    HistoryStore.getInstance(this@PlaybackService).recordTrackPlayed(updatedTrack)
+                }
+                if (offlineUri == null && stillSameAccount && AuthManager.getInstance().isLoggedIn()) {
                     launch(Dispatchers.IO) {
-                        runCatching { repository.reportPlaybackToYouTubeMusic(updatedTrack.id) }
+                        runCatching {
+                            repository.reportPlaybackToYouTubeMusic(updatedTrack.id, generation)
+                        }
                     }
                 }
 
@@ -1171,7 +1342,14 @@ class PlaybackService : MediaSessionService() {
                         val remaining = queueSnapshot.size - curIdx
                         if (queueSnapshot.size <= 2 || remaining <= 3) {
                             val radioTracks = repository.getRadioTracks(track.id)
-                            if (radioTracks.isNotEmpty()) {
+                            /* Never append a previous account's radio queue
+                               into the queue that replaced it. */
+                            val stillSameAccount = generation == null || runCatching {
+                                AuthManager.getInstance().isCurrentAccountGeneration(generation)
+                            }.getOrDefault(false)
+                            if (radioTracks.isNotEmpty() && stillSameAccount &&
+                                PlayerQueueManager.currentTrack.value?.id == track.id
+                            ) {
                                 appendUniqueRadioTracks(radioTracks)
                             }
                         }
@@ -1245,6 +1423,10 @@ class PlaybackService : MediaSessionService() {
                     }
                 } ?: return@launch
 
+                /* Queue was cleared (logout/switch) while resolving: do not
+                   resurrect the previous account's track. */
+                if (PlayerQueueManager.currentTrack.value?.id != track.id) return@launch
+
                 val metadata = buildTrackMediaMetadata(track)
 
                 val builder = MediaItem.Builder()
@@ -1288,6 +1470,15 @@ class PlaybackService : MediaSessionService() {
     private fun loadPersistedQueue(): PersistedQueue? {
         return try {
             val prefs = getSharedPreferences(QUEUE_PREFS, Context.MODE_PRIVATE)
+            /* A queue persisted under a different (or since logged-out)
+               account must not restore into this session. Untagged legacy
+               queues still restore; logout/switch clears them going
+               forward and new persists are tagged. */
+            val storedFp = prefs.getString(KEY_QUEUE_ACCOUNT_FP, null)?.takeIf { it.isNotBlank() }
+            if (storedFp != null && storedFp != currentAccountFingerprint()) {
+                prefs.edit().clear().commit()
+                return null
+            }
             val raw = prefs.getString(KEY_QUEUE, null) ?: return null
             val array = JSONArray(raw)
             val tracks = ArrayList<Track>(array.length())
@@ -1330,7 +1521,7 @@ class PlaybackService : MediaSessionService() {
                 /* Only clear the snapshot after this process actually emptied a*/
                 /* queue it had populated itself.*/
                 if (queuePopulatedThisProcess) {
-                    prefs.edit().remove(KEY_QUEUE).apply()
+                    prefs.edit().clear().commit()
                 }
                 return
             }
@@ -1351,6 +1542,7 @@ class PlaybackService : MediaSessionService() {
                 .putInt(KEY_QUEUE_INDEX, PlayerQueueManager.currentIndex.value)
                 .putInt(KEY_QUEUE_REPEAT, PlayerQueueManager.repeatMode.value)
                 .putBoolean(KEY_QUEUE_SHUFFLE, PlayerQueueManager.isShuffle.value)
+                .putString(KEY_QUEUE_ACCOUNT_FP, currentAccountFingerprint().orEmpty())
                 .apply()
         } catch (e: Exception) {
             Log.w(TAG, "Unable to persist queue: ${e.message}")
@@ -1366,22 +1558,27 @@ class PlaybackService : MediaSessionService() {
     }
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? {
+        /* Finding 8: do not even hand the session to untrusted apps.
+           Own UID and trusted system controllers (notification, Bluetooth,
+           media buttons) keep working; see isOwnController. */
+        if (!isOwnController(controllerInfo) && !isTrustedSystemController(controllerInfo)) {
+            Log.w(TAG, "Rejecting untrusted media controller: ${controllerInfo.packageName}")
+            return null
+        }
         return mediaSession
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        /* Finding 8: start-service intents carry no verifiable sender, so
+           the exported service must not execute ACTION_PLAY_PAUSE /
+           ACTION_PLAY_CURRENT / ACTION_NEXT / ACTION_PREV from them: any
+           app could send those explicit intents. Own-app requests go
+           through the authenticated MediaController instead
+           (CUSTOM_ACTION_PLAY_CURRENT; MusicViewModel re-triggers it once
+           its controller connects if it had to start the service first).
+           super still handles system media-button intents. The ACTION_*
+           constants remain for the in-app broadcast receiver. */
         super.onStartCommand(intent, flags, startId)
-        when (intent?.action) {
-            ACTION_PLAY_PAUSE -> player?.let { if (it.playWhenReady) it.pause() else it.play() }
-            ACTION_PLAY_CURRENT -> {
-                /* Guard with the same atomic flag as session restore to avoid a*/
-                /* double resolve+play when both paths fire together. A request*/
-                /* arriving while the guard is held is queued, never dropped.*/
-                requestPlayCurrent()
-            }
-            ACTION_NEXT -> player?.seekToNext()
-            ACTION_PREV -> player?.seekToPrevious()
-        }
         return START_STICKY
     }
 

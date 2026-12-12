@@ -33,6 +33,7 @@ import com.ayashii.kuro.data.remote.MusicRepository
 import com.ayashii.kuro.service.PlaybackService
 import com.ayashii.kuro.widget.WIDGET_FAVORITES_CHANGED
 import com.ayashii.kuro.widget.WIDGET_SOURCE_URL_KEY
+import com.ayashii.kuro.widget.clearKuroWidgetState
 import com.ayashii.kuro.widget.updateKuroWidgets
 import com.google.common.util.concurrent.ListenableFuture
 import com.google.common.util.concurrent.MoreExecutors
@@ -132,10 +133,23 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     /* Optimistic likes whose server write has not been confirmed yet. Remote*/
     /* sync must never delete these. */
     private val pendingLikedIds = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    /* Serializes favorites persistence (finding 24): snapshots write in
+       launch order on one thread, so an older snapshot can no longer land
+       after a newer one in kuro_favorites. */
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    private val favoritesPersistDispatcher = Dispatchers.IO.limitedParallelism(1)
     /* Likes confirmed by the server; remote truth may delete anything else. */
     private val confirmedLikedIds = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
     private fun loadStoredFavorites(): List<Track> {
+        /* Favorites persisted under a different (or since logged-out) account
+           must not load into this session, even if a logout clear did not
+           reach disk. Untagged rows are anonymous/local favorites. */
+        val storedFp = favPrefs.getString("fav_account_fp", null)?.takeIf { it.isNotBlank() }
+        if (storedFp != null && storedFp != currentAccountFingerprint()) {
+            favPrefs.edit().remove("fav_list").remove("fav_account_fp").commit()
+            return emptyList()
+        }
         val jsonStr = favPrefs.getString("fav_list", null) ?: return emptyList()
         return try {
             val arr = JSONArray(jsonStr)
@@ -163,7 +177,12 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun saveStoredFavorites(list: List<Track>, onSaved: (() -> Unit)? = null) {
-        viewModelScope.launch(Dispatchers.IO) {
+        val generation = currentAccountGeneration()
+        val fingerprint = currentAccountFingerprint()
+        viewModelScope.launch(favoritesPersistDispatcher) {
+            /* A save queued before logout/switch must not write the previous
+               account's favorites back after they were cleared. */
+            if (!isCurrentAccountGeneration(generation)) return@launch
             try {
                 val arr = JSONArray()
                 list.forEach { t ->
@@ -177,8 +196,12 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     arr.put(obj)
                 }
-                favPrefs.edit().putString("fav_list", arr.toString()).apply()
-                if (onSaved != null) {
+                if (!isCurrentAccountGeneration(generation)) return@launch
+                favPrefs.edit()
+                    .putString("fav_list", arr.toString())
+                    .putString("fav_account_fp", fingerprint.orEmpty())
+                    .commit()
+                if (onSaved != null && isCurrentAccountGeneration(generation)) {
                     withContext(Dispatchers.Main.immediate) {
                         onSaved.invoke()
                     }
@@ -203,6 +226,18 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     val consecutiveErrors: StateFlow<Int> = queueManager.consecutiveErrors
 
     val authState = com.ayashii.kuro.data.auth.AuthManager.getInstance().authState
+
+    /* Account-session generation: captured when async work starts, checked
+       before its result is published or persisted. See AuthManager. */
+    private fun currentAccountGeneration(): Long =
+        com.ayashii.kuro.data.auth.AuthManager.getInstance().currentAccountGeneration()
+
+    private fun isCurrentAccountGeneration(generation: Long): Boolean =
+        com.ayashii.kuro.data.auth.AuthManager.getInstance()
+            .isCurrentAccountGeneration(generation)
+
+    private fun currentAccountFingerprint(): String? =
+        com.ayashii.kuro.data.auth.AuthManager.getInstance().currentAccountFingerprint()
 
     val settingsManager = com.ayashii.kuro.data.settings.SettingsManager.getInstance()
     val themeMode = settingsManager.themeMode
@@ -386,6 +421,8 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     private var radioJob: Job? = null
     private var browseDetailsJob: Job? = null
     private var commentsJob: Job? = null
+    private var likedSyncJob: Job? = null
+    private var playlistSyncJob: Job? = null
     private var lastCommentsVideoId: String? = null
     private var hasPendingServicePlay = false
     private var lastLyricsLoadedForId: String? = null
@@ -403,10 +440,17 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun reloadFavoritesFromPrefs() {
         val latest = loadStoredFavorites()
-        _favorites.value = latest
+        /* Merge optimistic likes whose save has not landed in prefs yet
+           instead of replacing them wholesale (finding 24). */
+        val latestIds = latest.mapTo(HashSet()) { it.id }
+        val pending = _favorites.value.filter {
+            it.id in pendingLikedIds && it.id !in latestIds
+        }
+        val merged = pending + latest
+        _favorites.value = merged
         val current = _currentTrack.value
         if (current != null) {
-            val favorite = latest.any { it.id == current.id }
+            val favorite = merged.any { it.id == current.id }
             if (current.isFavorite != favorite) {
                 val updated = current.copy(isFavorite = favorite)
                 _currentTrack.value = updated
@@ -452,9 +496,14 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         val position = controller.currentPosition.coerceAtLeast(0L)
         val duration = controller.duration.coerceAtLeast(0L)
         val repeatMode = queueManager.repeatMode.value
+        val generation = currentAccountGeneration()
+        val fingerprint = currentAccountFingerprint()
         val appContext = getApplication<Application>().applicationContext
         viewModelScope.launch(Dispatchers.IO) {
             try {
+                /* Do not write the previous account's track back into widget
+                   state after logout/switch cleared it. */
+                if (!isCurrentAccountGeneration(generation)) return@launch
                 val prefs = appContext.getSharedPreferences("kuro_widget_state", Context.MODE_PRIVATE)
                 if (track != null) {
                     val obj = JSONObject().apply {
@@ -466,7 +515,9 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                         put("durationSeconds", track.durationSeconds)
                         put("isFavorite", track.isFavorite)
                     }
-                    prefs.edit().putString("track", obj.toString()).apply()
+                    prefs.edit().putString("track", obj.toString())
+                        .putString("account_fp", fingerprint.orEmpty())
+                        .apply()
                 }
                 prefs.edit().putBoolean("playing", playing)
                     .putLong("position", position)
@@ -505,8 +556,16 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun triggerLyricsAndRadioForTrack(track: Track) {
-        if (lastLyricsLoadedForId == track.id) return
+        /* Lyrics opt-out: no automatic third-party fetch (and no stale
+           lyrics from the previous track) when the user turned it off.
+           lastLyricsLoadedForId stays unset so re-enabling can refetch. */
+        if (!settingsManager.lyricsFetchEnabled.value) {
+            lyricsJob?.cancel()
+            _currentLyrics.value = null
+            _isLoadingLyrics.value = false
+        } else if (lastLyricsLoadedForId != track.id) {
         lastLyricsLoadedForId = track.id
+        val generation = currentAccountGeneration()
 
         lyricsJob?.cancel()
         lyricsJob = viewModelScope.launch(Dispatchers.IO) {
@@ -520,6 +579,11 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                     durationSeconds = track.durationSeconds,
                     autoTranslate = false
                 )
+                if (!isCurrentAccountGeneration(generation) ||
+                    _currentTrack.value?.id != track.id
+                ) {
+                    return@launch
+                }
                 _currentLyrics.value = data
 
                 if (data != null && data.lines.isNotEmpty() && settingsManager.autoTranslate.value) {
@@ -534,6 +598,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 _isLoadingLyrics.value = false
             }
         }
+        }
 
         radioJob?.cancel()
         radioJob = viewModelScope.launch(Dispatchers.IO) {
@@ -541,7 +606,9 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 delay(1800L)
                 if (_currentTrack.value?.id != track.id) return@launch
                 val radioTracks = repository.getRadioTracks(track.id)
-                if (_currentTrack.value?.id != track.id) return@launch
+                if (_currentTrack.value?.id != track.id ||
+                    !isCurrentAccountGeneration(generation)
+                ) return@launch
                 /* Related tracks are UI-only now. Queue replenishment (autoplay)*/
                 /* has a single owner: PlaybackService, so two delayed jobs can no*/
                 /* longer append the same radio set twice from stale snapshots.*/
@@ -576,23 +643,34 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         }
-        fun accountIdentityKey(acc: com.ayashii.kuro.data.auth.UserAccount?): String? {
-            if (acc == null) return null
-            return "${acc.email}|${acc.authUser}|${acc.pageId}"
-        }
-        var lastAccountKey = accountIdentityKey(com.ayashii.kuro.data.auth.AuthManager.getInstance().authState.value)
+        /* React to account-session changes via the AuthManager generation,
+           not profile fields: profile refreshes and cookie merges emit new
+           auth states but must not be mistaken for an account switch.
+           Clearing happens when a signed-in account is replaced by logout
+           or a different account. Login from an anonymous session keeps
+           local data (favorites/history/queue built while logged out), and
+           re-authenticating as the same account keeps everything. */
+        var lastAccountGeneration = currentAccountGeneration()
+        var lastAccountFingerprint = currentAccountFingerprint()
         viewModelScope.launch {
             authState.collect { account ->
-                val curKey = accountIdentityKey(account)
-                if (account != null && curKey != lastAccountKey) {
-                    lastAccountKey = curKey
-                    repository.invalidateHomeCache()
-                    loadTrending()
+                val generation = currentAccountGeneration()
+                if (generation == lastAccountGeneration) return@collect
+                val previousFingerprint = lastAccountFingerprint
+                val newFingerprint =
+                    com.ayashii.kuro.data.auth.AuthManager.getInstance()
+                        .accountFingerprint(account)
+                lastAccountGeneration = generation
+                lastAccountFingerprint = newFingerprint
+                if (previousFingerprint != null && previousFingerprint != newFingerprint) {
+                    clearAccountScopedState()
+                }
+                repository.invalidateHomeCache()
+                /* Force: a still-running home load from the previous session
+                   must be replaced, not block this one. */
+                loadTrending(force = true)
+                if (account != null) {
                     syncLikedSongs()
-                } else if (account == null && lastAccountKey != null) {
-                    lastAccountKey = null
-                    repository.invalidateHomeCache()
-                    loadTrending()
                 }
             }
         }
@@ -619,9 +697,12 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         }
+        val initGeneration = currentAccountGeneration()
         viewModelScope.launch(Dispatchers.IO) {
             val storedFavs = loadStoredFavorites()
-            if (storedFavs.isNotEmpty() && _favorites.value.isEmpty()) {
+            if (storedFavs.isNotEmpty() && _favorites.value.isEmpty() &&
+                isCurrentAccountGeneration(initGeneration)
+            ) {
                 _favorites.value = storedFavs
             }
         }
@@ -639,6 +720,94 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 ContextCompat.RECEIVER_NOT_EXPORTED
             )
         } catch (_: Exception) {}
+    }
+
+    /* Logout / account switch: drop every piece of account-scoped state so
+       the next user starts clean. Local, non-account data is preserved:
+       user-created playlists, Watch Later and offline downloads stay.
+       In-flight async work is cancelled where it has a job handle and is
+       generation-guarded everywhere else, so nothing from the previous
+       account can repopulate what is cleared here. */
+    private fun clearAccountScopedState() {
+        suggestJob?.cancel()
+        searchJob?.cancel()
+        genreJob?.cancel()
+        browseDetailsJob?.cancel()
+        commentsJob?.cancel()
+        radioJob?.cancel()
+        lyricsJob?.cancel()
+        likedSyncJob?.cancel()
+        playlistSyncJob?.cancel()
+        trendingJob?.cancel()
+        homeRefreshJob?.cancel()
+        homeEnrichmentJob?.cancel()
+        sleepTimerJob?.cancel()
+        _sleepTimerMinutes.value = null
+        queueManager.sleepTimerEndOfTrack = false
+
+        activeSearchEcho = null
+        lastCommentsVideoId = null
+        lastLyricsLoadedForId = null
+        _suggestions.value = emptyList()
+        _searchResults.value = emptyList()
+        _genreTracks.value = emptyList()
+        _genreSections.value = emptyList()
+        _relatedTracks.value = emptyList()
+        _activeBrowseDetails.value = null
+        _trackComments.value = CommentsResult()
+        _currentLyrics.value = null
+        _homeSections.value = emptyList()
+        _trendingTracks.value = emptyList()
+        _isSearching.value = false
+        _isLoadingGenre.value = false
+        _isLoadingBrowseDetails.value = false
+        _isLoadingComments.value = false
+        _isLoadingLyrics.value = false
+        _isRefreshingHome.value = false
+
+        _favorites.value = emptyList()
+        pendingLikedIds.clear()
+        confirmedLikedIds.clear()
+        runCatching {
+            favPrefs.edit().remove("fav_list").remove("fav_account_fp").commit()
+        }
+
+        historyStore.clearAll()
+        UiStateCache.clearSnapshot(getApplication())
+        playlistManager.clearSyncedPlaylists()
+
+        /* Stop playback and drop the queue, in memory and persisted. The
+           service does the same on its own auth collector in case no UI
+           controller is connected here. */
+        try {
+            mediaController?.stop()
+            mediaController?.clearMediaItems()
+        } catch (_: Exception) {}
+        queueManager.setQueue(emptyList())
+        runCatching {
+            getApplication<Application>()
+                .getSharedPreferences("kuro_playback_queue", Context.MODE_PRIVATE)
+                .edit().clear().commit()
+        }
+        _currentTrack.value = null
+        _isPlaying.value = false
+        _isLoadingTrack.value = false
+        _playbackPosition.value = 0L
+        _bufferedPosition.value = 0L
+        _duration.value = 0L
+        _isPlayerExpanded.value = false
+        stopProgressTracking()
+
+        clearKuroWidgetState(getApplication())
+
+        /* Cached artwork/avatar images of the previous account. */
+        runCatching {
+            val imageLoader = coil.Coil.imageLoader(getApplication())
+            imageLoader.memoryCache?.clear()
+            viewModelScope.launch(Dispatchers.IO) {
+                runCatching { imageLoader.diskCache?.clear() }
+            }
+        }
     }
 
     private fun initializeMediaController() {
@@ -696,7 +865,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                                         _duration.value = d
                                         val currentLrc = _currentLyrics.value
                                         val currentTrk = _currentTrack.value
-                                        if (currentTrk != null && (currentLrc == null || !currentLrc.isSynced)) {
+                                        if (currentTrk != null && settingsManager.lyricsFetchEnabled.value && (currentLrc == null || !currentLrc.isSynced)) {
                                             val realDurSec = d / 1000L
                                             if (realDurSec > 0 && realDurSec != currentTrk.durationSeconds) {
                                                 lyricsJob?.cancel()
@@ -1210,6 +1379,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         if (_isRefreshingHome.value) return
         homeLoadGeneration += 1
         val generation = homeLoadGeneration
+        val accountGeneration = currentAccountGeneration()
         trendingJob?.cancel()
         homeEnrichmentJob?.cancel()
         homeRefreshJob?.cancel()
@@ -1218,7 +1388,9 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 val token = buildHomeRefreshToken()
                 val ytmShelves = repository.getHomeShelves(forceRefresh = true)
-                if (generation != homeLoadGeneration) return@launch
+                if (generation != homeLoadGeneration ||
+                    !isCurrentAccountGeneration(accountGeneration)
+                ) return@launch
 
                 val baseSongs = ytmShelves.flatMap { it.tracks }
                 val seed = selectRotatingHomeSeed(baseSongs)
@@ -1230,7 +1402,9 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                     /* /next request on every swipe.*/
                     repository.getRadioTracks(seed.id, tunerSetting = tuner, forceRefresh = false)
                 } else emptyList()
-                if (generation != homeLoadGeneration) return@launch
+                if (generation != homeLoadGeneration ||
+                    !isCurrentAccountGeneration(accountGeneration)
+                ) return@launch
 
                 if (ytmShelves.isNotEmpty() || freshRadio.isNotEmpty()) {
                     val personalized = personalizeHomeShelves(
@@ -1240,13 +1414,17 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                         seedTrack = seed,
                         refreshToken = token
                     )
-                    if (generation == homeLoadGeneration) {
+                    if (generation == homeLoadGeneration &&
+                        isCurrentAccountGeneration(accountGeneration)
+                    ) {
                         _homeSections.value = personalized
                         _trendingTracks.value = personalized.flatMap { it.tracks }.distinctBy { it.id }
                     }
                 } else {
                     val fallback = repository.getTrendingTracks()
-                    if (generation == homeLoadGeneration && fallback.isNotEmpty()) {
+                    if (generation == homeLoadGeneration &&
+                        isCurrentAccountGeneration(accountGeneration) && fallback.isNotEmpty()
+                    ) {
                         _trendingTracks.value = fallback
                     }
                 }
@@ -1264,6 +1442,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         if (!force && trendingJob?.isActive == true) return
         homeLoadGeneration += 1
         val generation = homeLoadGeneration
+        val accountGeneration = currentAccountGeneration()
         homeRefreshJob?.cancel()
         homeEnrichmentJob?.cancel()
         _isRefreshingHome.value = false
@@ -1272,7 +1451,9 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             _isLoadingTrending.value = true
             try {
                 val ytmShelves = repository.getHomeShelves()
-                if (generation != homeLoadGeneration) return@launch
+                if (generation != homeLoadGeneration ||
+                    !isCurrentAccountGeneration(accountGeneration)
+                ) return@launch
 
                 val baseSongs = ytmShelves.flatMap { it.tracks }
                 val seed = selectRotatingHomeSeed(baseSongs)
@@ -1284,7 +1465,9 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                         seedTrack = seed
                     )
                 }
-                if (generation != homeLoadGeneration) return@launch
+                if (generation != homeLoadGeneration ||
+                    !isCurrentAccountGeneration(accountGeneration)
+                ) return@launch
                 if (initialPersonalized.isNotEmpty()) {
                     _homeSections.value = initialPersonalized
                 }
@@ -1293,7 +1476,9 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 } else {
                     repository.getTrendingTracks()
                 }
-                if (generation != homeLoadGeneration) return@launch
+                if (generation != homeLoadGeneration ||
+                    !isCurrentAccountGeneration(accountGeneration)
+                ) return@launch
                 if (tracks.isNotEmpty()) {
                     _trendingTracks.value = tracks
                 }
@@ -1312,7 +1497,9 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                                 tunerSetting = tuner,
                                 forceRefresh = false
                             )
-                            if (freshRadio.isNotEmpty() && generation == homeLoadGeneration) {
+                            if (freshRadio.isNotEmpty() && generation == homeLoadGeneration &&
+                                isCurrentAccountGeneration(accountGeneration)
+                            ) {
                                 val enriched = withContext(Dispatchers.Default) {
                                     personalizeHomeShelves(
                                         shelves = ytmShelves,
@@ -1321,7 +1508,9 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                                         seedTrack = seed
                                     )
                                 }
-                                if (generation == homeLoadGeneration) {
+                                if (generation == homeLoadGeneration &&
+                                    isCurrentAccountGeneration(accountGeneration)
+                                ) {
                                     _homeSections.value = enriched
                                     _trendingTracks.value = enriched.flatMap { it.tracks }.distinctBy { it.id }
                                 }
@@ -1336,7 +1525,9 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
                 viewModelScope.launch(Dispatchers.IO) {
                     delay(2000)
-                    if (generation != homeLoadGeneration) return@launch
+                    if (generation != homeLoadGeneration ||
+                        !isCurrentAccountGeneration(accountGeneration)
+                    ) return@launch
                     tracks.firstOrNull { it.browseId == null && it.playlistId == null }?.let {
                         repository.getAudioStreamUrl(it.url, settingsManager.audioQuality.value)
                     }
@@ -1369,10 +1560,13 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         activeSearchEcho = query
         _searchResults.value = emptyList()
         _isSearching.value = true
+        val accountGeneration = currentAccountGeneration()
         suggestJob = viewModelScope.launch {
             delay(180)
             val list = repository.getSuggestions(query)
-            if (activeSearchEcho == query) {
+            /* Suggestions can contain the previous account's search history;
+               never publish them after a switch, even for the same query. */
+            if (activeSearchEcho == query && isCurrentAccountGeneration(accountGeneration)) {
                 _suggestions.value = list
             }
         }
@@ -1380,11 +1574,11 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 delay(360)
                 val results = repository.searchTracks(query)
-                if (activeSearchEcho == query) {
+                if (activeSearchEcho == query && isCurrentAccountGeneration(accountGeneration)) {
                     _searchResults.value = results
                 }
             } finally {
-                if (activeSearchEcho == query) {
+                if (activeSearchEcho == query && isCurrentAccountGeneration(accountGeneration)) {
                     _isSearching.value = false
                 }
             }
@@ -1400,14 +1594,17 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             _isSearching.value = false
             return
         }
+        val accountGeneration = currentAccountGeneration()
         searchJob = viewModelScope.launch {
             _isSearching.value = true
             val results = repository.searchTracks(query)
+            if (!isCurrentAccountGeneration(accountGeneration)) return@launch
             _searchResults.value = results
             _isSearching.value = false
 
             launch(Dispatchers.IO) {
                 delay(1500)
+                if (!isCurrentAccountGeneration(accountGeneration)) return@launch
                 results.take(2).forEach {
                     repository.getAudioStreamUrl(it.url, settingsManager.audioQuality.value)
                 }
@@ -1424,6 +1621,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             _isSearching.value = false
             return
         }
+        val accountGeneration = currentAccountGeneration()
         searchJob = viewModelScope.launch {
             _isSearching.value = true
             val results = if (filterType == "All") {
@@ -1431,6 +1629,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             } else {
                 repository.searchByCategoryFilter(query, filterType)
             }
+            if (!isCurrentAccountGeneration(accountGeneration)) return@launch
             _searchResults.value = results
             _isSearching.value = false
         }
@@ -1449,11 +1648,13 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         _genreTracks.value = emptyList()
         _genreSections.value = emptyList()
         _isLoadingGenre.value = true
+        val accountGeneration = currentAccountGeneration()
         genreJob = viewModelScope.launch {
             _isLoadingGenre.value = true
             try {
                 if (genre.startsWith("FEmusic_")) {
                     val exploreShelves = repository.getExploreShelves(genre)
+                    if (!isCurrentAccountGeneration(accountGeneration)) return@launch
                     _genreSections.value = exploreShelves.distinctBy { it.title.trim().lowercase() }
                     val flat = exploreShelves.flatMap { it.tracks }
                         .filter { !it.isCollection && !it.isArtistProfile }
@@ -1469,6 +1670,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
                 if (!matchedToken.isNullOrBlank()) {
                     val moodShelves = repository.getHomeShelves(forceRefresh = true, filterParams = matchedToken)
+                    if (!isCurrentAccountGeneration(accountGeneration)) return@launch
                     if (moodShelves.isNotEmpty()) {
                         _genreSections.value = moodShelves.distinctBy { it.title.trim().lowercase() }
                         _genreTracks.value = moodShelves.flatMap { it.tracks }
@@ -1486,6 +1688,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 } else {
                     emptyList()
                 }
+                if (!isCurrentAccountGeneration(accountGeneration)) return@launch
                 val combined = ArrayList<Track>(results.size + ytmRadio.size)
                 for (t in (results.take(5) + ytmRadio + results.drop(5))) {
                     if (combined.none { com.ayashii.kuro.data.native.KuroNativeCore.isDuplicateOrVariantTrack(t, it) }) {
@@ -1509,6 +1712,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     fun openBrowseItemDetails(item: Track) {
         browseDetailsJob?.cancel()
+        val accountGeneration = currentAccountGeneration()
         browseDetailsJob = viewModelScope.launch {
             _isLoadingBrowseDetails.value = true
             _activeBrowseDetails.value = PlaylistBrowseDetails(
@@ -1527,7 +1731,9 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                     fallbackSubtitle = item.artist,
                     fallbackThumb = item.thumbnailUrl
                 )
-                _activeBrowseDetails.value = details
+                if (isCurrentAccountGeneration(accountGeneration)) {
+                    _activeBrowseDetails.value = details
+                }
             } catch (e: CancellationException) {
                 throw e
             } finally {
@@ -1547,14 +1753,18 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     fun saveBrowseDetailsAsPlaylist(details: PlaylistBrowseDetails) {
         if (details.tracks.isEmpty()) return
-        val newPl = playlistManager.createPlaylist(details.title)
-        details.tracks.forEach { trk ->
-            playlistManager.addTrackToPlaylist(newPl.id, trk)
-        }
+        /* One batch mutation/persist, capped (finding 25), instead of a
+           full-library serialization per track. */
+        playlistManager.createPlaylistWithTracks(details.title, details.tracks.take(1000))
         val remoteTarget = details.playlistId ?: details.browseId
-        if (!remoteTarget.isNullOrBlank()) {
+        if (!remoteTarget.isNullOrBlank() && authState.value != null) {
+            val accountGeneration = currentAccountGeneration()
             viewModelScope.launch(Dispatchers.IO) {
-                repository.saveRemotePlaylistToLibrary(remoteTarget, isSaved = true)
+                repository.saveRemotePlaylistToLibrary(
+                    remoteTarget,
+                    isSaved = true,
+                    expectedGeneration = accountGeneration
+                )
             }
         }
     }
@@ -1569,11 +1779,14 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             lastCommentsVideoId = videoId
             _trackComments.value = CommentsResult()
         }
+        val accountGeneration = currentAccountGeneration()
         commentsJob = viewModelScope.launch {
             _isLoadingComments.value = true
             try {
                 val fetched = repository.getTrackComments(videoId)
-                if (lastCommentsVideoId == videoId) {
+                if (lastCommentsVideoId == videoId &&
+                    isCurrentAccountGeneration(accountGeneration)
+                ) {
                     if (fetched.comments.isNotEmpty() || _trackComments.value.comments.isEmpty()) {
                         _trackComments.value = fetched
                     }
@@ -1586,14 +1799,33 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun postCommentOnCurrentTrack(commentText: String, onComplete: (Boolean) -> Unit = {}) {
+    fun postCommentOnCurrentTrack(
+        commentText: String,
+        expectedTrackId: String? = null,
+        onComplete: (Boolean) -> Unit = {}
+    ) {
         val cur = _currentTrack.value ?: return
         val text = commentText.trim()
         if (text.isBlank() || _isPostingComment.value) return
+        val accountGeneration = currentAccountGeneration()
+        /* The sheet binds its draft to a track; if playback has moved on,
+           refuse rather than publish the draft on the new track. */
+        if (expectedTrackId != null && expectedTrackId != cur.id) {
+            onComplete(false)
+            return
+        }
         viewModelScope.launch {
             _isPostingComment.value = true
             try {
-                val currentParams = _trackComments.value.createCommentParams
+                /* createCommentParams determine the real comment target, so
+                   only reuse them when they were fetched for this track;
+                   otherwise pass null and let the repository refetch. */
+                val commentsBelongToTrack = lastCommentsVideoId == cur.id
+                val currentParams = if (commentsBelongToTrack) {
+                    _trackComments.value.createCommentParams
+                } else {
+                    null
+                }
                 /* Optimistic: surface the comment immediately, roll back if the server rejects it.*/
                 val acc = authState.value
                 val newComment = YtmComment(
@@ -1604,12 +1836,25 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                     text = text,
                     likeCountText = "0"
                 )
-                val before = _trackComments.value
-                _trackComments.value = before.copy(
-                    comments = listOf(newComment) + before.comments
+                if (commentsBelongToTrack) {
+                    val before = _trackComments.value
+                    _trackComments.value = before.copy(
+                        comments = listOf(newComment) + before.comments
+                    )
+                }
+                val ok = repository.postTrackComment(
+                    cur.id,
+                    currentParams,
+                    text,
+                    expectedGeneration = accountGeneration
                 )
-                val ok = repository.postTrackComment(cur.id, currentParams, text)
-                if (!ok) {
+                if (!isCurrentAccountGeneration(accountGeneration)) {
+                    /* Account changed mid-post: comments were already cleared;
+                       do not roll back into or report into the new session. */
+                    onComplete(false)
+                    return@launch
+                }
+                if (!ok && commentsBelongToTrack && lastCommentsVideoId == cur.id) {
                     val current = _trackComments.value
                     _trackComments.value = current.copy(
                         comments = current.comments.filterNot { it.id == newComment.id }
@@ -1815,6 +2060,8 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun toggleFavorite(track: Track) {
+        val accountGeneration = currentAccountGeneration()
+        val loggedInAtStart = authState.value != null
         val previousFavs = _favorites.value
         val previousFavoriteFlag = track.isFavorite
         val currentFavs = previousFavs.toMutableList()
@@ -1846,39 +2093,51 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         /* be reverted instead of leaving one-way local state).*/
         if (newLikeState) pendingLikedIds.add(track.id) else pendingLikedIds.remove(track.id)
 
+        if (!loggedInAtStart) {
+            /* Local-only favorite: never write it to whichever account might
+               sign in after this toggle. */
+            pendingLikedIds.remove(track.id)
+            return
+        }
         viewModelScope.launch(Dispatchers.IO) {
-            val loggedIn = com.ayashii.kuro.data.auth.AuthManager.getInstance().isLoggedIn()
+            if (!isCurrentAccountGeneration(accountGeneration)) return@launch
             val success = runCatching {
-                repository.setTrackLikeStatus(track.id, isLiked = newLikeState)
+                repository.setTrackLikeStatus(
+                    track.id,
+                    isLiked = newLikeState,
+                    expectedGeneration = accountGeneration
+                )
             }.getOrDefault(false)
+            /* If the account changed while the write was in flight, local
+               state was already cleared/replaced; applying confirmation or
+               rollback now would resurrect the previous account's favorite
+               into the new session. */
+            if (!isCurrentAccountGeneration(accountGeneration)) return@launch
             if (success) {
                 if (newLikeState) confirmedLikedIds.add(track.id) else confirmedLikedIds.remove(track.id)
                 pendingLikedIds.remove(track.id)
                 repository.invalidateHomeCache()
             } else {
                 pendingLikedIds.remove(track.id)
-                /* Only roll back when a real remote account exists: local-only*/
-                /* favorites (logged out) must keep working offline.*/
-                if (loggedIn) {
-                    withContext(Dispatchers.Main.immediate) {
-                        val reverted = _favorites.value.filterNot { it.id == track.id }.toMutableList()
-                        if (previousFavoriteFlag || previousFavs.any { it.id == track.id }) {
-                            val restored = previousFavs.firstOrNull { it.id == track.id }
-                                ?: track.copy(isFavorite = true)
-                            reverted.add(0, restored)
-                        }
-                        _favorites.value = reverted
-                        saveStoredFavorites(reverted) { syncWidgetState() }
-                        val cur = _currentTrack.value
-                        if (cur != null && cur.id == track.id) {
-                            val restoredFlag = reverted.any { it.id == track.id }
-                            val undoTrack = cur.copy(isFavorite = restoredFlag)
-                            _currentTrack.value = undoTrack
-                            queueManager.updateCurrentTrack(undoTrack)
-                        }
+                withContext(Dispatchers.Main.immediate) {
+                    if (!isCurrentAccountGeneration(accountGeneration)) return@withContext
+                    val reverted = _favorites.value.filterNot { it.id == track.id }.toMutableList()
+                    if (previousFavoriteFlag || previousFavs.any { it.id == track.id }) {
+                        val restored = previousFavs.firstOrNull { it.id == track.id }
+                            ?: track.copy(isFavorite = true)
+                        reverted.add(0, restored)
                     }
-                    Log.w("KuroVM", "Reverted favorite toggle for ${track.id}: server write failed")
+                    _favorites.value = reverted
+                    saveStoredFavorites(reverted) { syncWidgetState() }
+                    val cur = _currentTrack.value
+                    if (cur != null && cur.id == track.id) {
+                        val restoredFlag = reverted.any { it.id == track.id }
+                        val undoTrack = cur.copy(isFavorite = restoredFlag)
+                        _currentTrack.value = undoTrack
+                        queueManager.updateCurrentTrack(undoTrack)
+                    }
                 }
+                Log.w("KuroVM", "Reverted favorite toggle for ${track.id}: server write failed")
             }
         }
     }
@@ -1888,11 +2147,15 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun syncLikedSongs() {
-        viewModelScope.launch {
-            val liked = runCatching { repository.getLikedTracks() }.getOrNull() ?: return@launch
-            /* An empty remote response may be a failed/partial fetch; treating it*/
-            /* as truth would wipe every favorite, so keep local state untouched.*/
-            if (liked.isEmpty()) return@launch
+        if (authState.value == null) return
+        val accountGeneration = currentAccountGeneration()
+        likedSyncJob?.cancel()
+        likedSyncJob = viewModelScope.launch {
+            /* Null = failed/incomplete fetch: keep local favorites. An empty
+               list is a verified-empty account and replaces them below. */
+            val liked = runCatching { repository.getLikedTracks() }.getOrNull()
+                ?: return@launch
+            if (!isCurrentAccountGeneration(accountGeneration)) return@launch
             val remoteIds = liked.mapTo(HashSet()) { it.id }
             val currentFavs = _favorites.value
             val existingById = currentFavs.associateBy { it.id }
@@ -1917,6 +2180,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 confirmedLikedIds.remove(localTrack.id)
             }
             confirmedLikedIds.retainAll(remoteIds)
+            if (!isCurrentAccountGeneration(accountGeneration)) return@launch
             _favorites.value = merged
             saveStoredFavorites(merged)
             val cur = _currentTrack.value
@@ -1932,16 +2196,34 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun syncUserPlaylists() {
-        viewModelScope.launch {
-            val remotePlaylists = repository.getUserPlaylists()
-            if (remotePlaylists.isNotEmpty()) {
-                playlistManager.upsertSyncedPlaylists(remotePlaylists)
+        if (authState.value == null) return
+        val accountGeneration = currentAccountGeneration()
+        playlistSyncJob?.cancel()
+        playlistSyncJob = viewModelScope.launch {
+            val sync = repository.getUserPlaylists()
+            /* Playlists fetched for a previous account must never be written
+               into the next account's library. */
+            if (!isCurrentAccountGeneration(accountGeneration)) return@launch
+            if (sync.complete) {
+                /* Verified-complete enumeration: also removes synced
+                   playlists deleted/un-saved on the account. */
+                playlistManager.reconcileSyncedPlaylists(sync.playlists)
+            } else if (sync.playlists.isNotEmpty()) {
+                playlistManager.upsertSyncedPlaylists(sync.playlists)
             }
         }
     }
 
     fun logout() {
+        val hadAccount = currentAccountFingerprint() != null
         com.ayashii.kuro.data.auth.AuthManager.getInstance().logout()
+        /* Clear synchronously as well as via the auth collector, so the
+           account-scoped data is gone even if the process dies before the
+           collector runs. The collector clear that follows is idempotent. */
+        if (hadAccount) {
+            clearAccountScopedState()
+            repository.invalidateHomeCache()
+        }
     }
 
     fun onAppBackgrounded(currentPage: Int) {
@@ -1951,8 +2233,11 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             homeSections = _homeSections.value,
             trendingTracks = _trendingTracks.value
         )
+        val accountGeneration = currentAccountGeneration()
         viewModelScope.launch(Dispatchers.IO) {
-            UiStateCache.saveSnapshot(getApplication(), snapshot)
+            if (isCurrentAccountGeneration(accountGeneration)) {
+                UiStateCache.saveSnapshot(getApplication(), snapshot)
+            }
         }
         progressJob?.cancel()
         if (lyricsJob?.isActive == true || _currentLyrics.value == null) {
@@ -1965,9 +2250,10 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun onAppForegrounded() {
+        val accountGeneration = currentAccountGeneration()
         viewModelScope.launch(Dispatchers.IO) {
             val snapshot = UiStateCache.loadSnapshot(getApplication())
-            if (snapshot != null) {
+            if (snapshot != null && isCurrentAccountGeneration(accountGeneration)) {
                 if (_homeSections.value.isEmpty() && snapshot.homeSections.isNotEmpty()) {
                     _homeSections.value = snapshot.homeSections
                 }
@@ -1983,7 +2269,9 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             val now = System.currentTimeMillis()
             val recentlyLoaded = lastHomeLoadedAtMs > 0L && (now - lastHomeLoadedAtMs) < 5 * 60 * 1000L
             val snapshotStale = snapshot == null || (now - snapshot.savedAtMs) > 5 * 60 * 1000L
-            if (!recentlyLoaded && (snapshotStale || _homeSections.value.isEmpty()) && trendingJob?.isActive != true) {
+            if (isCurrentAccountGeneration(accountGeneration) &&
+                !recentlyLoaded && (snapshotStale || _homeSections.value.isEmpty()) && trendingJob?.isActive != true
+            ) {
                 loadTrending()
             }
         }
@@ -2003,6 +2291,8 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         trendingJob?.cancel()
         homeRefreshJob?.cancel()
         homeEnrichmentJob?.cancel()
+        likedSyncJob?.cancel()
+        playlistSyncJob?.cancel()
         controllerFuture?.let { MediaController.releaseFuture(it) }
     }
 }

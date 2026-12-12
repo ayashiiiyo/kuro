@@ -82,7 +82,27 @@ class HistoryStore private constructor(context: Context) {
     fun clearRecents() {
         _searchRecents.value = emptyList()
         scope.launch {
-            runCatching { prefs.edit().putString(KEY_SEARCH_RECENTS, "[]").apply() }
+            runCatching { prefs.edit().putString(KEY_SEARCH_RECENTS, "[]").commit() }
+        }
+    }
+
+    /* Logout / account switch: listening history and search queries are
+       account-scoped and must not carry over to the next user. The clear is
+       queued on the same single-thread scope as every save, so an earlier
+       in-flight save cannot resurrect the lists after the clear. */
+    @Synchronized
+    fun clearAll() {
+        _recentlyPlayed.value = emptyList()
+        _searchRecents.value = emptyList()
+        lastRecordedId = null
+        lastRecordedAt = 0L
+        scope.launch {
+            runCatching {
+                prefs.edit()
+                    .putString(KEY_RECENTS, "[]")
+                    .putString(KEY_SEARCH_RECENTS, "[]")
+                    .commit()
+            }
         }
     }
 
@@ -101,7 +121,7 @@ class HistoryStore private constructor(context: Context) {
                         put("durationSeconds", t.durationSeconds)
                     })
                 }
-                prefs.edit().putString(key, arr.toString()).apply()
+                prefs.edit().putString(key, arr.toString()).commit()
             }
         }
     }
@@ -114,7 +134,7 @@ class HistoryStore private constructor(context: Context) {
                 for (q in snapshot) {
                     arr.put(q)
                 }
-                prefs.edit().putString(KEY_SEARCH_RECENTS, arr.toString()).apply()
+                prefs.edit().putString(KEY_SEARCH_RECENTS, arr.toString()).commit()
             }
         }
     }

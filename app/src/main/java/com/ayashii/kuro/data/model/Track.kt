@@ -44,15 +44,17 @@ data class Track(
 
     val highResThumbnailUrl: String
         get() {
-            if (thumbnailUrl.isBlank()) return thumbnailUrl
-            var u = thumbnailUrl.trim()
-            if (u.startsWith("file://") || u.startsWith("content://")) {
-                return u
+            /* Findings 42/43: only allowlisted https artwork hosts and this
+               app's own offline thumbnail file may reach the image loader.
+               Anything else (file/content from remote metadata, arbitrary
+               hosts, LAN/loopback) renders as no artwork. */
+            val u = ArtworkUrls.sanitizedArtworkUrl(thumbnailUrl) ?: return ""
+            val host = try {
+                java.net.URI(u).host?.lowercase().orEmpty()
+            } catch (_: Exception) {
+                ""
             }
-            if (u.startsWith("//")) {
-                u = "https:$u"
-            }
-            if (u.contains("googleusercontent.com")) {
+            if (host == "googleusercontent.com" || host.endsWith(".googleusercontent.com")) {
                 val queryIdx = u.indexOf('?')
                 val pathPart = if (queryIdx >= 0) u.substring(0, queryIdx) else u
                 val queryPart = if (queryIdx >= 0) u.substring(queryIdx) else ""
@@ -67,7 +69,7 @@ data class Track(
                 }
                 return resizedPath + queryPart
             }
-            if (u.contains("ytimg.com")) {
+            if (host == "ytimg.com" || host.endsWith(".ytimg.com")) {
                 return u
                     .replace("/default.jpg", "/hqdefault.jpg")
                     .replace("/default.webp", "/hqdefault.webp")
@@ -81,7 +83,12 @@ data class Track(
     fun thumbnailUrlForDisplay(maxPixels: Int): String {
         val boundedSize = maxPixels.coerceIn(96, 1080)
         val highRes = highResThumbnailUrl
-        return if (highRes.contains("googleusercontent.com")) {
+        val host = try {
+            java.net.URI(highRes).host?.lowercase().orEmpty()
+        } catch (_: Exception) {
+            ""
+        }
+        return if (host == "googleusercontent.com" || host.endsWith(".googleusercontent.com")) {
             highRes.replace(THUMB_WH_REGEX, "=w$boundedSize-h$boundedSize-l90-rj")
         } else {
             highRes

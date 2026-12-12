@@ -90,6 +90,18 @@ import com.ayashii.kuro.ui.theme.KuroAppTheme
 import com.ayashii.kuro.ui.theme.Typography
 import kotlinx.coroutines.launch
 
+/* Release a persistable folder grant the user disconnected, so Kuro does
+   not keep read/write access (or accumulate grants toward the per-app cap). */
+private fun releasePersistableFolderGrant(context: Context, uriString: String?) {
+    if (uriString.isNullOrBlank()) return
+    runCatching {
+        context.contentResolver.releasePersistableUriPermission(
+            Uri.parse(uriString),
+            Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+        )
+    }
+}
+
 @Composable
 fun SettingsDialog(
     onDismiss: () -> Unit
@@ -108,6 +120,7 @@ fun SettingsDialog(
     val currentQuality by settingsManager.audioQuality.collectAsState()
     val currentSubQuality by settingsManager.audioSubQuality.collectAsState()
     val autoTranslate by settingsManager.autoTranslate.collectAsState()
+    val lyricsFetchEnabled by settingsManager.lyricsFetchEnabled.collectAsState()
     val downloadTreeUri by settingsManager.downloadTreeUri.collectAsState()
     val downloadSubQuality by settingsManager.downloadSubQuality.collectAsState()
 
@@ -115,14 +128,20 @@ fun SettingsDialog(
         contract = ActivityResultContracts.OpenDocumentTree()
     ) { uri: Uri? ->
         if (uri != null) {
-            runCatching {
+            val granted = runCatching {
                 context.contentResolver.takePersistableUriPermission(
                     uri,
                     Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
                 )
+            }.isSuccess
+            if (granted) {
+                val previous = settingsManager.downloadTreeUri.value
+                if (previous != null && previous != uri.toString()) {
+                    releasePersistableFolderGrant(context, previous)
+                }
+                settingsManager.setDownloadTreeUri(uri.toString())
+                Toast.makeText(context, context.getString(R.string.settings_offline_folder_saved), Toast.LENGTH_SHORT).show()
             }
-            settingsManager.setDownloadTreeUri(uri.toString())
-            Toast.makeText(context, context.getString(R.string.settings_offline_folder_saved), Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -243,7 +262,10 @@ fun SettingsDialog(
                                         color = colors.accent,
                                         modifier = Modifier
                                             .clip(RoundedCornerShape(8.dp))
-                                            .clickable { settingsManager.setDownloadTreeUri(null) }
+                                            .clickable {
+                                                releasePersistableFolderGrant(context, downloadTreeUri)
+                                                settingsManager.setDownloadTreeUri(null)
+                                            }
                                             .padding(horizontal = 8.dp, vertical = 4.dp)
                                     )
                                 }
@@ -376,6 +398,49 @@ fun SettingsDialog(
                                 Spacer(modifier = Modifier.width(12.dp))
                                 Column {
                                     Text(
+                                        text = stringResource(R.string.settings_lyrics_fetch),
+                                        style = Typography.bodyMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = colors.textPrimary
+                                    )
+                                    Text(
+                                        text = stringResource(R.string.settings_lyrics_fetch_desc),
+                                        style = Typography.bodySmall,
+                                        color = colors.textMuted,
+                                        maxLines = 3,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Switch(
+                                checked = lyricsFetchEnabled,
+                                onCheckedChange = { settingsManager.setLyricsFetchEnabled(it) },
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = colors.background,
+                                    checkedTrackColor = colors.accent,
+                                    uncheckedThumbColor = colors.textSecondary,
+                                    uncheckedTrackColor = colors.surface
+                                )
+                            )
+                        }
+
+                        SettingsRowDivider()
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                SettingsIconBadge(icon = Icons.Outlined.Translate)
+                                Spacer(modifier = Modifier.width(12.dp))
+                                Column {
+                                    Text(
                                         text = stringResource(R.string.settings_lyrics_trans),
                                         style = Typography.bodyMedium,
                                         fontWeight = FontWeight.SemiBold,
@@ -403,7 +468,7 @@ fun SettingsDialog(
                             )
                         }
 
-                        AnimatedVisibility(visible = autoTranslate) {
+                        AnimatedVisibility(visible = autoTranslate && lyricsFetchEnabled) {
                             Column(modifier = Modifier.fillMaxWidth()) {
                                 SettingsRowDivider()
                                 SettingsActionRow(

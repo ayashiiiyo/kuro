@@ -5,11 +5,14 @@ import android.os.Looper
 import okhttp3.Cache
 import okhttp3.ConnectionPool
 import okhttp3.OkHttpClient
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.schabi.newpipe.extractor.downloader.Downloader
 import org.schabi.newpipe.extractor.downloader.Request
 import org.schabi.newpipe.extractor.downloader.Response
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
 import java.util.concurrent.TimeUnit
 
 class KuroDownloader private constructor(context: Context? = null) : Downloader() {
@@ -48,9 +51,18 @@ class KuroDownloader private constructor(context: Context? = null) : Downloader(
         val headers = request.headers()
         val dataToSend = request.dataToSend()
 
+        val parsedUrl = url.toHttpUrlOrNull()
         val reqBuilder = okhttp3.Request.Builder().url(url)
 
         headers.forEach { (name, values) ->
+            /* Extractor-supplied credential headers must never ride along
+               to a host outside the https youtube/google allowlist. */
+            if ((name.equals("Cookie", ignoreCase = true) ||
+                    name.equals("Authorization", ignoreCase = true)) &&
+                (parsedUrl == null || !TrustedHosts.isAuthUrl(parsedUrl))
+            ) {
+                return@forEach
+            }
             values.forEach { value ->
                 reqBuilder.addHeader(name, value)
             }
@@ -64,17 +76,26 @@ class KuroDownloader private constructor(context: Context? = null) : Downloader(
         }
 
         /*
-         * Only attach user cookies to explicit playlist browse calls (list=LL),
+         * Only attach user cookies to explicit liked-playlist browse calls,
          * never to /youtubei/v1/player stream extraction where cookies without poToken trigger HTTP 403 / Sabr throttling.
+         * The URL is parsed and must be https on a youtube.com host with an
+         * exact list=LL query parameter; a substring check would happily
+         * send the session cookie to any host whose URL merely contains
+         * "list=LL" somewhere.
          */
         try {
-            val isPlayerOrStreamCall = url.contains("/youtubei/v1/player") || url.contains("googlevideo.com")
-            if (!isPlayerOrStreamCall && url.contains("list=LL")) {
+            val isLikedPlaylistCall = parsedUrl != null &&
+                parsedUrl.scheme == "https" &&
+                TrustedHosts.isYouTubeHost(parsedUrl.host) &&
+                !parsedUrl.encodedPath.contains("/youtubei/v1/player") &&
+                parsedUrl.queryParameter("list") == "LL"
+            if (isLikedPlaylistCall) {
                 val auth = com.ayashii.kuro.data.auth.AuthManager.getInstance()
-                val cookie = auth.getCookie()
-                if (!cookie.isNullOrBlank()) {
+                val cookieAndGeneration = auth.cookieWithGeneration()
+                if (cookieAndGeneration != null) {
                     if (headers["Cookie"] == null && headers["cookie"] == null) {
-                        reqBuilder.header("Cookie", cookie)
+                        reqBuilder.header("Cookie", cookieAndGeneration.first)
+                        auth.tagAuthGeneration(reqBuilder, cookieAndGeneration.second)
                     }
                 }
             }
@@ -87,7 +108,7 @@ class KuroDownloader private constructor(context: Context? = null) : Downloader(
         reqBuilder.method(httpMethod, requestBody)
 
         return client.newCall(reqBuilder.build()).execute().use { response ->
-            val responseBody = response.body?.string() ?: ""
+            val responseBody = readBodyCapped(response.body)
             val responseHeaders = response.headers.toMultimap()
             Response(
                 response.code,
@@ -99,7 +120,36 @@ class KuroDownloader private constructor(context: Context? = null) : Downloader(
         }
     }
 
+    /* Streams the extractor response with a hard cap (finding 14) instead
+       of body.string() buffering unboundedly. 32 MB is far above any real
+       Innertube/page payload; counting decompressed bytes also bounds
+       gzip amplification. Throws IOException, which extractor callers
+       already handle as a fetch failure. */
+    private fun readBodyCapped(body: okhttp3.ResponseBody?): String {
+        if (body == null) return ""
+        if (body.contentLength() > MAX_RESPONSE_BYTES) {
+            throw IOException("Extractor response exceeds $MAX_RESPONSE_BYTES bytes")
+        }
+        val out = ByteArrayOutputStream()
+        body.byteStream().use { input ->
+            val buf = ByteArray(16 * 1024)
+            var total = 0L
+            while (true) {
+                val read = input.read(buf)
+                if (read == -1) break
+                total += read
+                if (total > MAX_RESPONSE_BYTES) {
+                    throw IOException("Extractor response exceeds $MAX_RESPONSE_BYTES bytes")
+                }
+                out.write(buf, 0, read)
+            }
+        }
+        val charset = body.contentType()?.charset(Charsets.UTF_8) ?: Charsets.UTF_8
+        return String(out.toByteArray(), charset)
+    }
+
     companion object {
+        private const val MAX_RESPONSE_BYTES = 32L * 1024L * 1024L
         @Volatile
         private var instance: KuroDownloader? = null
 

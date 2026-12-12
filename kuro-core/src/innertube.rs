@@ -14,12 +14,27 @@ pub struct ParsedTrack {
     pub duration_seconds: i64,
 }
 
+/* YouTube video ids are 11 chars of [A-Za-z0-9_-]; accept 6..=20 of that
+   charset only (finding 49). Anything else (e.g. "../../name") is dropped
+   before it can flow into a watch URL or a lyrics-cache filename, which
+   also makes percent-encoding the id in the URL unnecessary. */
+fn is_valid_video_id(id: &str) -> bool {
+    (6..=20).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 pub fn pack_tracks(tracks: &[ParsedTrack]) -> String {
     if tracks.is_empty() {
         return String::new();
     }
     let mut out = String::with_capacity(tracks.len() * 128);
-    for (idx, t) in tracks.iter().enumerate() {
+    for (idx, t) in tracks
+        .iter()
+        .filter(|t| is_valid_video_id(&t.id))
+        .enumerate()
+    {
         if idx > 0 {
             out.push('\n');
         }
@@ -92,7 +107,7 @@ pub fn parse_automix_radio(json_str: &str, current_video_id: &str) -> Vec<Parsed
             .and_then(|v| v.as_str())
             .unwrap_or("");
 
-        if video_id.is_empty() || video_id == current_video_id {
+        if !is_valid_video_id(video_id) || video_id == current_video_id {
             continue;
         }
 
@@ -224,28 +239,28 @@ fn parse_card_shelf(card_shelf: &serde_json::Value) -> Vec<ParsedTrack> {
         .and_then(|v| v.as_str())
         .unwrap_or("");
 
-    if video_id.is_empty() {
+    if !is_valid_video_id(video_id) {
         video_id = card_shelf
             .pointer("/onTap/watchEndpoint/videoId")
             .and_then(|v| v.as_str())
             .unwrap_or("");
     }
 
-    if video_id.is_empty() {
+    if !is_valid_video_id(video_id) {
         video_id = card_shelf
             .pointer("/thumbnailOverlay/musicItemThumbnailOverlayRenderer/content/musicPlayButtonRenderer/playNavigationEndpoint/watchEndpoint/videoId")
             .and_then(|v| v.as_str())
             .unwrap_or("");
     }
 
-    if video_id.is_empty() {
+    if !is_valid_video_id(video_id) {
         if let Some(buttons) = card_shelf.get("buttons").and_then(|b| b.as_array()) {
             for b in buttons {
                 if let Some(vid) = b
                     .pointer("/buttonRenderer/command/watchEndpoint/videoId")
                     .and_then(|v| v.as_str())
                 {
-                    if !vid.is_empty() {
+                    if is_valid_video_id(vid) {
                         video_id = vid;
                         break;
                     }
@@ -254,14 +269,14 @@ fn parse_card_shelf(card_shelf: &serde_json::Value) -> Vec<ParsedTrack> {
         }
     }
 
-    if video_id.is_empty() {
+    if !is_valid_video_id(video_id) {
         if let Some(items) = card_shelf.pointer("/menu/menuRenderer/items").and_then(|m| m.as_array()) {
             for m in items {
                 if let Some(vid) = m
                     .pointer("/menuNavigationItemRenderer/navigationEndpoint/watchEndpoint/videoId")
                     .and_then(|v| v.as_str())
                 {
-                    if !vid.is_empty() {
+                    if is_valid_video_id(vid) {
                         video_id = vid;
                         break;
                     }
@@ -270,7 +285,7 @@ fn parse_card_shelf(card_shelf: &serde_json::Value) -> Vec<ParsedTrack> {
         }
     }
 
-    if !video_id.is_empty() && !title.is_empty() {
+    if is_valid_video_id(video_id) && !title.is_empty() {
         let mut artist = String::from("Unknown Artist");
         let mut dur_sec = 0i64;
         if let Some(runs) = card_shelf.pointer("/subtitle/runs").and_then(|r| r.as_array()) {
@@ -335,7 +350,7 @@ fn parse_responsive_item(item: &serde_json::Value) -> Option<ParsedTrack> {
     }
 
     let video_id = extract_video_id(r, cols);
-    if video_id.is_empty() {
+    if !is_valid_video_id(&video_id) {
         return None;
     }
 
@@ -366,7 +381,7 @@ fn parse_responsive_item(item: &serde_json::Value) -> Option<ParsedTrack> {
 
 fn extract_video_id(r: &serde_json::Value, cols: &[serde_json::Value]) -> String {
     if let Some(vid) = r.pointer("/playlistItemData/videoId").and_then(|v| v.as_str()) {
-        if !vid.is_empty() {
+        if is_valid_video_id(vid) {
             return vid.to_string();
         }
     }
@@ -380,7 +395,7 @@ fn extract_video_id(r: &serde_json::Value, cols: &[serde_json::Value]) -> String
                     .pointer("/navigationEndpoint/watchEndpoint/videoId")
                     .and_then(|v| v.as_str())
                 {
-                    if !vid.is_empty() {
+                    if is_valid_video_id(vid) {
                         return vid.to_string();
                     }
                 }
@@ -391,7 +406,7 @@ fn extract_video_id(r: &serde_json::Value, cols: &[serde_json::Value]) -> String
         .pointer("/overlay/musicItemThumbnailOverlayRenderer/content/musicPlayButtonRenderer/playNavigationEndpoint/watchEndpoint/videoId")
         .and_then(|v| v.as_str())
     {
-        if !vid.is_empty() {
+        if is_valid_video_id(vid) {
             return vid.to_string();
         }
     }
@@ -399,7 +414,7 @@ fn extract_video_id(r: &serde_json::Value, cols: &[serde_json::Value]) -> String
         .pointer("/navigationEndpoint/watchEndpoint/videoId")
         .and_then(|v| v.as_str())
     {
-        if !vid.is_empty() {
+        if is_valid_video_id(vid) {
             return vid.to_string();
         }
     }
@@ -409,7 +424,7 @@ fn extract_video_id(r: &serde_json::Value, cols: &[serde_json::Value]) -> String
                 .pointer("/menuNavigationItemRenderer/navigationEndpoint/watchEndpoint/videoId")
                 .and_then(|v| v.as_str())
             {
-                if !vid.is_empty() {
+                if is_valid_video_id(vid) {
                     return vid.to_string();
                 }
             }
@@ -628,4 +643,20 @@ fn upgrade_thumbnail(raw: &str) -> String {
         }
     }
     u
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_valid_video_id;
+
+    #[test]
+    fn test_is_valid_video_id() {
+        assert!(is_valid_video_id("dQw4w9WgXcQ"));
+        assert!(is_valid_video_id("abc-def_123"));
+        assert!(!is_valid_video_id("../../name"));
+        assert!(!is_valid_video_id("abc/def1234"));
+        assert!(!is_valid_video_id("abc&list=PLx"));
+        assert!(!is_valid_video_id("short"));
+        assert!(!is_valid_video_id(""));
+    }
 }

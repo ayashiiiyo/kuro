@@ -12,9 +12,12 @@ import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.ResponseBody
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
 import java.net.URLEncoder
 
 class LyricsRepository(private val context: Context) {
@@ -28,11 +31,70 @@ class LyricsRepository(private val context: Context) {
     private val LRCLIB_USER_AGENT = "Kuro/4.0.2 (github.com/ayashiiiyo/kuro)"
     /* Guard against OOM from corrupt/oversized cache files on readText().*/
     private val MAX_DISK_CACHE_FILE_BYTES = 10L * 1024L * 1024L
+    /* Hard cap on lyrics/translation response bodies (finding 11). Real
+       payloads (even multi-provider word-timed Liriqo) are far below this;
+       counting decompressed bytes also bounds gzip amplification. */
+    private val MAX_RESPONSE_BYTES = 4L * 1024L * 1024L
+    private val MAX_DISK_CACHE_TOTAL_BYTES = 20L * 1024L * 1024L
     private val appContext = context.applicationContext
     /* Single supervised IO scope owned by this repository (job handle kept above).*/
     private val cleanupScope = kotlinx.coroutines.CoroutineScope(Dispatchers.IO + SupervisorJob())
     private val diskCacheDir = File(appContext.cacheDir, "lyrics_cache_v8").apply {
         mkdirs()
+    }
+
+    /* Reads a response body with a hard byte cap instead of body.string(),
+       which buffers unboundedly. Throws IOException past the cap so each
+       caller's existing error handling decides the outcome. */
+    private fun readBodyCapped(body: ResponseBody?): String? {
+        if (body == null) return null
+        if (body.contentLength() > MAX_RESPONSE_BYTES) {
+            throw IOException("Lyrics response exceeds $MAX_RESPONSE_BYTES bytes")
+        }
+        val out = ByteArrayOutputStream()
+        body.byteStream().use { input ->
+            val buf = ByteArray(16 * 1024)
+            var total = 0L
+            while (true) {
+                val read = input.read(buf)
+                if (read == -1) break
+                total += read
+                if (total > MAX_RESPONSE_BYTES) {
+                    throw IOException("Lyrics response exceeds $MAX_RESPONSE_BYTES bytes")
+                }
+                out.write(buf, 0, read)
+            }
+        }
+        val charset = body.contentType()?.charset(Charsets.UTF_8) ?: Charsets.UTF_8
+        return String(out.toByteArray(), charset)
+    }
+
+    /* Cache filename from an untrusted trackId (finding 33): strip anything
+       outside [A-Za-z0-9_-] so "../" can never escape lyrics_cache_v8, and
+       verify canonical containment as a second line of defence. When
+       sanitising changed the stem, a hash suffix keeps a crafted id from
+       colliding with (and poisoning) a legitimate id's cache file.
+       Legitimate YouTube ids pass through unchanged. */
+    private fun lyricsCacheFile(stem: String, extension: String): File {
+        val safeStem = stem.replace(Regex("[^A-Za-z0-9_-]"), "_").take(80)
+            .ifBlank { "unknown" }
+        val uniqueStem = if (safeStem == stem) safeStem else {
+            val digest = java.security.MessageDigest.getInstance("SHA-256")
+                .digest(stem.toByteArray(Charsets.UTF_8))
+            safeStem + "_" + digest.take(8).joinToString("") { "%02x".format(it) }
+        }
+        val file = File(diskCacheDir, "$uniqueStem.$extension")
+        return if (file.canonicalFile.parentFile == diskCacheDir.canonicalFile) file
+            else File(diskCacheDir, "unknown.$extension")
+    }
+
+    /* Refuses to write a cache file larger than the read cap (finding 11),
+       so a crafted payload cannot fill storage via the lyrics cache. */
+    private fun writeLyricsCache(file: File, data: LyricsData) {
+        val serialized = serializeLyricsJson(data)
+        if (serialized.toByteArray(Charsets.UTF_8).size <= MAX_DISK_CACHE_FILE_BYTES) {
+            file.writeText(serialized)
+        }
     }
 
     init {
@@ -87,8 +149,8 @@ class LyricsRepository(private val context: Context) {
             }
         }
 
-        val langDiskFile = File(diskCacheDir, "${trackId}_${targetLang.deeplCode}.json")
-        val baseDiskFile = File(diskCacheDir, "$trackId.json")
+        val langDiskFile = lyricsCacheFile("${trackId}_${targetLang.deeplCode}", "json")
+        val baseDiskFile = lyricsCacheFile(trackId, "json")
 
         if (autoTranslate && langDiskFile.exists()) {
             try {
@@ -133,7 +195,7 @@ class LyricsRepository(private val context: Context) {
                         }
                         if (hasTranslation) {
                             try {
-                                langDiskFile.writeText(serializeLyricsJson(localized))
+                                writeLyricsCache(langDiskFile, localized)
                             } catch (_: Exception) {}
                         }
                         return@withContext localized
@@ -146,7 +208,7 @@ class LyricsRepository(private val context: Context) {
             }
         }
 
-        val emptyMarker = File(diskCacheDir, "$trackId.empty")
+        val emptyMarker = lyricsCacheFile(trackId, "empty")
         if (emptyMarker.exists() && System.currentTimeMillis() - emptyMarker.lastModified() < NEGATIVE_CACHE_TTL) {
             synchronized(negativeCache) { negativeCache.put(trackId, emptyMarker.lastModified()) }
             return@withContext null
@@ -189,7 +251,7 @@ class LyricsRepository(private val context: Context) {
         if (lyrics != null) {
             try {
                 pruneDiskCacheIfNeeded()
-                baseDiskFile.writeText(serializeLyricsJson(lyrics))
+                writeLyricsCache(baseDiskFile, lyrics)
                 if (emptyMarker.exists()) emptyMarker.delete()
             } catch (_: Exception) {}
 
@@ -201,7 +263,7 @@ class LyricsRepository(private val context: Context) {
                 translatedReady = translatedLines.any { !it.translation.isNullOrBlank() }
                 if (translatedReady) {
                     try {
-                        langDiskFile.writeText(serializeLyricsJson(lyrics))
+                        writeLyricsCache(langDiskFile, lyrics)
                     } catch (_: Exception) {}
                 }
             }
@@ -243,8 +305,17 @@ class LyricsRepository(private val context: Context) {
     private fun pruneDiskCacheIfNeeded() {
         try {
             val files = diskCacheDir.listFiles() ?: return
-            if (files.size > 500) {
-                files.sortedBy { it.lastModified() }.take(files.size - 400).forEach { it.delete() }
+            var totalBytes = files.sumOf { it.length() }
+            var remaining = files.size
+            if (remaining > 500 || totalBytes > MAX_DISK_CACHE_TOTAL_BYTES) {
+                for (file in files.sortedBy { it.lastModified() }) {
+                    if (remaining <= 400 && totalBytes <= MAX_DISK_CACHE_TOTAL_BYTES) break
+                    val length = file.length()
+                    if (file.delete()) {
+                        remaining--
+                        totalBytes -= length
+                    }
+                }
             }
         } catch (_: Exception) {}
     }
@@ -323,7 +394,7 @@ class LyricsRepository(private val context: Context) {
                 .build()
 
             val (code, body) = httpClient.newCall(request).execute().use { resp ->
-                resp.code to resp.body?.string()
+                resp.code to readBodyCapped(resp.body)
             }
 
             if (code == 200 && !body.isNullOrBlank()) {
@@ -426,7 +497,7 @@ class LyricsRepository(private val context: Context) {
                 .get()
                 .build()
             httpClient.newCall(request).execute().use { resp ->
-                if (resp.code == 200) resp.body?.string()?.takeIf { it.isNotBlank() } else null
+                if (resp.code == 200) readBodyCapped(resp.body)?.takeIf { it.isNotBlank() } else null
             }
         } catch (_: Exception) {
             null
@@ -522,7 +593,7 @@ class LyricsRepository(private val context: Context) {
     ): LyricsData = withContext(Dispatchers.IO) {
         if (lyrics.lines.isEmpty()) return@withContext lyrics
         val cacheKey = "${lyrics.trackId}_${targetLang.deeplCode}"
-        val langDiskFile = File(diskCacheDir, "${lyrics.trackId}_${targetLang.deeplCode}.json")
+        val langDiskFile = lyricsCacheFile("${lyrics.trackId}_${targetLang.deeplCode}", "json")
         if (langDiskFile.exists()) {
             try {
                 if (langDiskFile.length() > MAX_DISK_CACHE_FILE_BYTES) {
@@ -546,7 +617,7 @@ class LyricsRepository(private val context: Context) {
                 memCache.put(cacheKey, result)
             }
             try {
-                langDiskFile.writeText(serializeLyricsJson(result))
+                writeLyricsCache(langDiskFile, result)
             } catch (_: Exception) {}
         }
         result
@@ -580,7 +651,7 @@ class LyricsRepository(private val context: Context) {
 
                 httpClient.newCall(req).execute().use { resp ->
                     if (resp.isSuccessful) {
-                        val respBody = resp.body?.string().orEmpty()
+                        val respBody = readBodyCapped(resp.body).orEmpty()
                         val translatedTexts = com.ayashii.kuro.data.native.KuroNativeCore.parseDeepLResponseTranslations(respBody)
                         if (translatedTexts.isNotEmpty()) {
                             return cleanInput.mapIndexed { idx, line ->
@@ -612,7 +683,7 @@ class LyricsRepository(private val context: Context) {
 
             httpClient.newCall(req).execute().use { resp ->
                 if (resp.isSuccessful) {
-                    val jsonArr = JSONArray(resp.body?.string().orEmpty())
+                    val jsonArr = JSONArray(readBodyCapped(resp.body).orEmpty())
                     val segments = jsonArr.optJSONArray(0)
                     if (segments != null) {
                         val sb = StringBuilder()
@@ -673,7 +744,7 @@ class LyricsRepository(private val context: Context) {
             put("artist", data.artist)
             put("isSynced", data.isSynced)
             val linesArr = JSONArray()
-            data.lines.forEach { line ->
+            data.lines.take(LrcParser.MAX_LYRIC_LINES).forEach { line ->
                 val lineObj = JSONObject().apply {
                     put("timeMs", line.timeMs)
                     put("text", line.text)
@@ -696,7 +767,7 @@ class LyricsRepository(private val context: Context) {
             val isSynced = root.optBoolean("isSynced", true)
             val linesArr = root.getJSONArray("lines")
             val rawLines = mutableListOf<LyricLine>()
-            for (i in 0 until linesArr.length()) {
+            for (i in 0 until minOf(linesArr.length(), LrcParser.MAX_LYRIC_LINES)) {
                 val obj = linesArr.getJSONObject(i)
                 rawLines.add(
                     LyricLine(

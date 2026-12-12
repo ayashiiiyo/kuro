@@ -102,6 +102,7 @@ import com.ayashii.kuro.R
 import com.ayashii.kuro.data.auth.UserAccount
 import com.ayashii.kuro.data.model.HomeSection
 import com.ayashii.kuro.data.model.HomeSectionType
+import com.ayashii.kuro.data.model.ArtworkUrls
 import com.ayashii.kuro.data.model.Track
 import com.ayashii.kuro.ui.components.AddToPlaylistDialog
 import com.ayashii.kuro.ui.components.LoginWebViewDialog
@@ -774,7 +775,10 @@ fun AccountTopButton(
 ) {
     val colors = KuroAppTheme.colors
     var avatarLoadFailed by remember(account?.avatarUrl) { mutableStateOf(false) }
-    val showPhoto = account != null && account.avatarUrl.isNotBlank() && !avatarLoadFailed
+    /* Finding 43: avatar URLs are remote-supplied; only allowlisted
+       https image hosts may be fetched. */
+    val validatedAvatarUrl = ArtworkUrls.sanitizedRemoteArtworkUrl(account?.avatarUrl)
+    val showPhoto = account != null && validatedAvatarUrl != null && !avatarLoadFailed
     val initial = account?.name
         ?.takeIf { it.isNotBlank() && it != "YouTube User" }
         ?.trim()
@@ -800,7 +804,7 @@ fun AccountTopButton(
     ) {
         if (showPhoto) {
             AsyncImage(
-                model = account!!.avatarUrl,
+                model = validatedAvatarUrl,
                 contentDescription = "Account Profile",
                 contentScale = ContentScale.Crop,
                 onError = { avatarLoadFailed = true },

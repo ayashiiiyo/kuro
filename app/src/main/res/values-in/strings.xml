@@ -228,6 +228,8 @@ Untukmu</string>
     <string name="settings_theme_system_desc">Sesuai tema mode HP kamu</string>
     <string name="settings_theme_dark_desc">Hitam OLED hemat baterai</string>
     <string name="settings_theme_light_desc">Putih monokrom bersih</string>
+    <string name="settings_lyrics_fetch">Ambil Lirik Otomatis</string>
+    <string name="settings_lyrics_fetch_desc">Mengirim judul, artis, dan ID lagu ke LRCLIB dan api.liriqo-alfarrizi.my.id untuk memuat lirik. Matikan untuk berhenti membagikan lagu yang kamu putar.</string>
     <string name="settings_lyrics_trans">Terjemahan Lirik Otomatis</string>
     <string name="settings_lyrics_trans_desc">Tampilkan terjemahan arti lirik via DeepL</string>
     <string name="settings_lyrics_target_lang">Bahasa Terjemahan Lirik</string>

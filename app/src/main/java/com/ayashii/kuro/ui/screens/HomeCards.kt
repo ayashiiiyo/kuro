@@ -103,6 +103,7 @@ import com.ayashii.kuro.R
 import com.ayashii.kuro.data.auth.UserAccount
 import com.ayashii.kuro.data.model.HomeSection
 import com.ayashii.kuro.data.model.HomeSectionType
+import com.ayashii.kuro.data.model.ArtworkUrls
 import com.ayashii.kuro.data.model.Track
 import com.ayashii.kuro.ui.components.AddToPlaylistDialog
 import com.ayashii.kuro.ui.components.LoginWebViewDialog
@@ -208,7 +209,7 @@ internal fun SpeedDialGridPage(
                                     .background(colors.surface)
                             ) {
                                 AsyncImage(
-                                    model = track.thumbnailUrlForDisplay(256),
+                                    model = ArtworkUrls.sanitizedArtworkUrl(track.thumbnailUrlForDisplay(256)),
                                     contentDescription = track.title,
                                     contentScale = ContentScale.Crop,
                                     modifier = Modifier.fillMaxSize()
@@ -333,7 +334,7 @@ internal fun WideVideoMusicCard(
                 .border(1.dp, colors.border.copy(alpha = 0.35f), RoundedCornerShape(KuroRadius.xl))
         ) {
             AsyncImage(
-                model = track.thumbnailUrlForDisplay(512),
+                model = ArtworkUrls.sanitizedArtworkUrl(track.thumbnailUrlForDisplay(512)),
                 contentDescription = track.title,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize()
@@ -468,7 +469,7 @@ fun YtmMusicCard(
                 .border(1.dp, colors.border.copy(alpha = 0.35f), shape)
         ) {
             AsyncImage(
-                model = track.thumbnailUrlForDisplay(512),
+                model = ArtworkUrls.sanitizedArtworkUrl(track.thumbnailUrlForDisplay(512)),
                 contentDescription = track.title,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize()
@@ -619,7 +620,7 @@ internal fun HomeCompactTrackRow(
             contentAlignment = Alignment.Center
         ) {
             AsyncImage(
-                model = track.thumbnailUrlForDisplay(160),
+                model = ArtworkUrls.sanitizedArtworkUrl(track.thumbnailUrlForDisplay(160)),
                 contentDescription = track.title,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize()

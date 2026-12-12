@@ -182,6 +182,11 @@ class SettingsManager private constructor(private val context: Context) {
     private val _autoTranslate = MutableStateFlow(prefs.getBoolean(KEY_AUTO_TRANSLATE, true))
     val autoTranslate: StateFlow<Boolean> = _autoTranslate.asStateFlow()
 
+    /* Automatic lyrics fetching sends track metadata to third parties;
+       default on (existing behaviour) but disclosed and opt-out-able. */
+    private val _lyricsFetchEnabled = MutableStateFlow(prefs.getBoolean(KEY_LYRICS_FETCH_ENABLED, true))
+    val lyricsFetchEnabled: StateFlow<Boolean> = _lyricsFetchEnabled.asStateFlow()
+
     private val _downloadTreeUri = MutableStateFlow(prefs.getString(KEY_DOWNLOAD_TREE_URI, null))
     val downloadTreeUri: StateFlow<String?> = _downloadTreeUri.asStateFlow()
 
@@ -305,6 +310,11 @@ class SettingsManager private constructor(private val context: Context) {
     fun setAutoTranslate(enabled: Boolean) {
         _autoTranslate.value = enabled
         prefs.edit().putBoolean(KEY_AUTO_TRANSLATE, enabled).apply()
+    }
+
+    fun setLyricsFetchEnabled(enabled: Boolean) {
+        _lyricsFetchEnabled.value = enabled
+        prefs.edit().putBoolean(KEY_LYRICS_FETCH_ENABLED, enabled).apply()
     }
 
     fun resolveEffectiveLocale(lang: AppLanguage = _language.value): Locale {
@@ -496,6 +506,7 @@ class SettingsManager private constructor(private val context: Context) {
         private const val KEY_AUDIO_QUALITY = "audio_quality"
         private const val KEY_AUDIO_SUB_QUALITY = "audio_sub_quality"
         private const val KEY_AUTO_TRANSLATE = "lyrics_auto_translate"
+        private const val KEY_LYRICS_FETCH_ENABLED = "lyrics_fetch_enabled"
         private const val KEY_DOWNLOAD_TREE_URI = "download_tree_uri"
         private const val KEY_DOWNLOAD_SUB_QUALITY = "download_sub_quality"
 

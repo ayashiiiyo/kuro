@@ -20,6 +20,7 @@ import coil.imageLoader
 import coil.request.CachePolicy
 import coil.request.ImageRequest
 import coil.request.SuccessResult
+import com.ayashii.kuro.data.model.ArtworkUrls
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -38,19 +39,25 @@ object DynamicThemeHelper {
     fun extractDominantColorFast(imageUrl: String?): Color? = getCachedColor(imageUrl)
 
     suspend fun extractDominantColor(context: Context, imageUrl: String?): Color? = withContext(Dispatchers.IO) {
-        if (imageUrl.isNullOrBlank()) return@withContext null
+        /* Finding 45: never fetch an unvalidated thumbnail URL, even
+           though callers normally pass thumbnailUrlForDisplay output. */
+        val validatedUrl = ArtworkUrls.sanitizedArtworkUrl(imageUrl, context.filesDir)
+            ?: return@withContext null
 
-        colorCache.get(imageUrl)?.let { return@withContext it }
+        colorCache.get(validatedUrl)?.let { return@withContext it }
 
         try {
             val loader = context.imageLoader
             /* Color extraction only: tiny decode, and skip the shared image memory cache*/
             /* so a full-quality artwork request is never evicted by these 32x32 probes.*/
             val request = ImageRequest.Builder(context)
-                .data(imageUrl)
+                .data(validatedUrl)
                 .size(32, 32)
                 .allowHardware(false)
                 .memoryCachePolicy(CachePolicy.DISABLED)
+                /* A 32x32 color probe must not fill the shared disk cache
+                   with a full-size download (finding 45). */
+                .diskCachePolicy(CachePolicy.DISABLED)
                 .build()
 
             val result = loader.execute(request)
@@ -71,7 +78,7 @@ object DynamicThemeHelper {
                     ?: palette.mutedSwatch
 
                 val extractedColor = swatch?.let { Color(it.rgb) } ?: return@withContext null
-                colorCache.put(imageUrl, extractedColor)
+                colorCache.put(validatedUrl, extractedColor)
                 return@withContext extractedColor
             }
         } catch (_: Exception) {}

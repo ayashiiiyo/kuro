@@ -1,5 +1,6 @@
 package com.ayashii.kuro.ui.components
 
+import android.content.Context
 import android.content.Intent
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -66,6 +67,7 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.res.stringResource
 import com.ayashii.kuro.R
 import com.ayashii.kuro.data.model.PlaylistBrowseDetails
+import com.ayashii.kuro.data.model.ArtworkUrls
 import com.ayashii.kuro.data.model.Track
 import com.ayashii.kuro.ui.theme.KuroAppTheme
 import com.ayashii.kuro.ui.theme.PureBlack
@@ -73,6 +75,38 @@ import com.ayashii.kuro.ui.theme.PureWhite
 import com.ayashii.kuro.ui.theme.Typography
 import com.ayashii.kuro.ui.theme.rememberDynamicDominantColor
 import com.ayashii.kuro.viewmodel.MusicViewModel
+
+/* Share text/URL are built only from validated ids: a remote title or id
+   must not inject newlines, extra links, or query parameters into the
+   message sent under the user's identity. */
+private val SHARE_PLAYLIST_ID_REGEX = Regex("^[A-Za-z0-9_-]{2,128}$")
+private val SHARE_VIDEO_ID_REGEX = Regex("^[A-Za-z0-9_-]{6,20}$")
+
+private fun playlistShareUrl(details: PlaylistBrowseDetails): String? {
+    val shareId = details.playlistId
+        ?: details.browseId?.takeIf { it.startsWith("VL") }?.removePrefix("VL")
+    if (!shareId.isNullOrBlank() && SHARE_PLAYLIST_ID_REGEX.matches(shareId)) {
+        return "https://music.youtube.com/playlist?list=$shareId"
+    }
+    val firstTrackId = details.tracks.firstOrNull()?.id
+    return firstTrackId?.takeIf { SHARE_VIDEO_ID_REGEX.matches(it) }
+        ?.let { "https://www.youtube.com/watch?v=$it" }
+}
+
+private fun sharePlaylist(context: Context, details: PlaylistBrowseDetails) {
+    val shareUrl = playlistShareUrl(details) ?: return
+    val safeTitle = details.title.replace(Regex("\\s+"), " ").trim()
+    runCatching {
+        val sendIntent = Intent(Intent.ACTION_SEND).apply {
+            putExtra(Intent.EXTRA_TEXT, "$safeTitle - $shareUrl")
+            type = "text/plain"
+        }
+        val chooser = Intent.createChooser(sendIntent, safeTitle).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(chooser)
+    }
+}
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -100,9 +134,9 @@ fun PlaylistDetailSheet(
         onDismiss()
     }
 
-    val heroThumb = details.thumbnailUrl.ifBlank {
-        details.tracks.firstOrNull()?.thumbnailUrlForDisplay(512).orEmpty()
-    }
+    /* Playlist hero artwork is remote-supplied like track thumbnails. */
+    val heroThumb = ArtworkUrls.sanitizedArtworkUrl(details.thumbnailUrl)
+        ?: details.tracks.firstOrNull()?.thumbnailUrlForDisplay(512).orEmpty()
     /* The batch check mark is tied to live progress: it clears as soon as none
        of the queued tracks (nor any rejected one) are still pending, so a stuck
        tick can never outlive the download it represents. */
@@ -176,26 +210,7 @@ fun PlaylistDetailSheet(
                 )
 
                 IconButton(
-                    onClick = {
-                        val shareId = details.playlistId ?: details.browseId?.removePrefix("VL")
-                        val shareUrl = if (!shareId.isNullOrBlank()) {
-                            "https://music.youtube.com/playlist?list=$shareId"
-                        } else {
-                            details.tracks.firstOrNull()?.url.orEmpty()
-                        }
-                        if (shareUrl.isNotBlank()) {
-                            runCatching {
-                                val sendIntent = Intent(Intent.ACTION_SEND).apply {
-                                    putExtra(Intent.EXTRA_TEXT, "${details.title} - $shareUrl")
-                                    type = "text/plain"
-                                }
-                                val chooser = Intent.createChooser(sendIntent, details.title).apply {
-                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                }
-                                context.startActivity(chooser)
-                            }
-                        }
-                    },
+                    onClick = { sharePlaylist(context, details) },
                     modifier = Modifier.size(40.dp)
                 ) {
                     Icon(
@@ -386,26 +401,7 @@ fun PlaylistDetailSheet(
                                     .clip(CircleShape)
                                     .background(colors.card)
                                     .border(1.dp, colors.border, CircleShape)
-                                    .clickable {
-                                        val shareId = details.playlistId ?: details.browseId?.removePrefix("VL")
-                                        val shareUrl = if (!shareId.isNullOrBlank()) {
-                                            "https://music.youtube.com/playlist?list=$shareId"
-                                        } else {
-                                            details.tracks.firstOrNull()?.url.orEmpty()
-                                        }
-                                        if (shareUrl.isNotBlank()) {
-                                            runCatching {
-                                                val sendIntent = Intent(Intent.ACTION_SEND).apply {
-                                                    putExtra(Intent.EXTRA_TEXT, "${details.title} - $shareUrl")
-                                                    type = "text/plain"
-                                                }
-                                                val chooser = Intent.createChooser(sendIntent, details.title).apply {
-                                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                                }
-                                                context.startActivity(chooser)
-                                            }
-                                        }
-                                    },
+                                    .clickable { sharePlaylist(context, details) },
                                 contentAlignment = Alignment.Center
                             ) {
                                 Icon(

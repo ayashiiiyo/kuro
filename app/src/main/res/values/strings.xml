@@ -228,6 +228,8 @@ You</string>
     <string name="settings_theme_system_desc">Follows your device theme</string>
     <string name="settings_theme_dark_desc">OLED black saves battery</string>
     <string name="settings_theme_light_desc">Clean monochrome white</string>
+    <string name="settings_lyrics_fetch">Fetch Lyrics Automatically</string>
+    <string name="settings_lyrics_fetch_desc">Sends track title, artist and ID to LRCLIB and api.liriqo-alfarrizi.my.id to load lyrics. Turn off to stop sharing what you play.</string>
     <string name="settings_lyrics_trans">Lyrics Translation</string>
     <string name="settings_lyrics_trans_desc">Automatically translate lyrics via DeepL</string>
     <string name="settings_lyrics_target_lang">Lyrics Translation Language</string>

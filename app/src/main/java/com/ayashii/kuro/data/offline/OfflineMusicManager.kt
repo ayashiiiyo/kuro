@@ -141,9 +141,31 @@ class OfflineMusicManager private constructor(private val context: Context) {
             HttpClientProvider.client.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@runCatching null
                 val body = resp.body ?: return@runCatching null
-                /* Stream to disk instead of loading the whole image into RAM.*/
-                val bytesWritten = body.byteStream().use { input ->
-                    tempFile.outputStream().use { out -> input.copyTo(out) }
+                if (body.contentLength() > MAX_THUMBNAIL_BYTES) return@runCatching null
+                /* Stream to disk instead of loading the whole image into RAM,
+                   counting bytes so an endless/oversized artwork body cannot
+                   fill storage (finding 12). A 512px thumbnail is far below
+                   the cap. */
+                var bytesWritten = 0L
+                var oversized = false
+                body.byteStream().use { input ->
+                    tempFile.outputStream().use { out ->
+                        val buf = ByteArray(16 * 1024)
+                        while (true) {
+                            val read = input.read(buf)
+                            if (read == -1) break
+                            bytesWritten += read
+                            if (bytesWritten > MAX_THUMBNAIL_BYTES) {
+                                oversized = true
+                                break
+                            }
+                            out.write(buf, 0, read)
+                        }
+                    }
+                }
+                if (oversized) {
+                    tempFile.delete()
+                    return@runCatching null
                 }
                 if (bytesWritten <= 0L) {
                     tempFile.delete()
@@ -257,6 +279,23 @@ class OfflineMusicManager private constructor(private val context: Context) {
                         return@launch
                     }
                     val contentLength = body.contentLength()
+                    /* Size cap (finding 12): 64 KiB/s is twice the highest
+                       offered bitrate (256 kbps), with a 16 MB floor for
+                       short tracks and a 1 GB absolute ceiling so a bogus
+                       duration cannot raise the cap without bound. Unknown
+                       duration gets 256 MB (~2.2 h at 256 kbps). */
+                    val maxAudioBytes = if (track.durationSeconds > 0) {
+                        minOf(
+                            MAX_AUDIO_BYTES,
+                            maxOf(16L * 1024 * 1024, track.durationSeconds * 64L * 1024)
+                        )
+                    } else {
+                        256L * 1024 * 1024
+                    }
+                    if (contentLength > maxAudioBytes) {
+                        failDownload(track.id, "Download exceeds the size limit for this track")
+                        return@launch
+                    }
                     val target = openOutputTarget(customTreeUri, fileName, resolvedMimeType, track.id, ext)
                     if (target == null) {
                         failDownload(track.id, "Could not create the download file (storage or folder permission)")
@@ -270,8 +309,15 @@ class OfflineMusicManager private constructor(private val context: Context) {
                             var lastEmittedProgress = 0.02f
                             var lastEmitTimeMs = android.os.SystemClock.elapsedRealtime()
                             while (input.read(buf).also { read = it } != -1) {
-                                out.write(buf, 0, read)
                                 totalBytes += read
+                                if (totalBytes > maxAudioBytes) {
+                                    /* Staged .part file is discarded by the
+                                       finally block; nothing is published. */
+                                    throw java.io.IOException(
+                                        "Download exceeds the size limit for this track"
+                                    )
+                                }
+                                out.write(buf, 0, read)
                                 if (contentLength > 0) {
                                     val pct = (totalBytes.toFloat() / contentLength.toFloat()).coerceIn(0.05f, 0.96f)
                                     val nowMs = android.os.SystemClock.elapsedRealtime()
@@ -582,7 +628,18 @@ class OfflineMusicManager private constructor(private val context: Context) {
 
     private fun sanitizeIdForFilename(rawId: String): String {
         val cleaned = rawId.replace(Regex("[^A-Za-z0-9_-]"), "_").take(80)
-        return cleaned.ifBlank { "track_${System.currentTimeMillis()}" }
+            .ifBlank { "track_${System.currentTimeMillis()}" }
+        if (cleaned == rawId) return cleaned
+        /* Sanitising/truncation changed the id (finding 34): without a
+           distinguishing suffix, a crafted id like "abc.def" would map to
+           the same file as the legitimate "abc_def" and a download could
+           overwrite that track's audio/thumbnail. Append a SHA-256 prefix
+           of the full original id; legitimate YouTube ids are unchanged,
+           so existing download filenames keep working. */
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(rawId.toByteArray(Charsets.UTF_8))
+        val suffix = digest.take(8).joinToString("") { "%02x".format(it) }
+        return "${cleaned}_$suffix"
     }
 
     private fun failDownload(trackId: String, message: String) {
@@ -599,8 +656,8 @@ class OfflineMusicManager private constructor(private val context: Context) {
     }
 
     private fun loadIndex() {
-        runCatching {
-            val raw = prefs.getString(KEY_INDEX, "[]") ?: "[]"
+        val raw = prefs.getString(KEY_INDEX, "[]") ?: "[]"
+        try {
             val arr = JSONArray(raw)
             val list = ArrayList<OfflineTrack>(arr.length())
             for (i in 0 until arr.length()) {
@@ -636,6 +693,16 @@ class OfflineMusicManager private constructor(private val context: Context) {
                 )
             }
             _offlineTracks.value = list
+        } catch (_: Exception) {
+            /* Corrupt index (finding 13): quarantine the raw value under a
+               backup key before any later saveIndex() overwrites it, so the
+               downloaded-file index stays recoverable. Only the first
+               corrupt copy is kept. */
+            runCatching {
+                if (!prefs.contains(KEY_INDEX_BACKUP)) {
+                    prefs.edit().putString(KEY_INDEX_BACKUP, raw).apply()
+                }
+            }
         }
     }
 
@@ -669,6 +736,9 @@ class OfflineMusicManager private constructor(private val context: Context) {
     companion object {
         private const val PREF_NAME = "kuro_offline_music"
         private const val KEY_INDEX = "offline_index"
+        private const val KEY_INDEX_BACKUP = "offline_index_corrupt_backup"
+        private const val MAX_THUMBNAIL_BYTES = 5L * 1024 * 1024
+        private const val MAX_AUDIO_BYTES = 1024L * 1024 * 1024
         private const val MAX_PUBLISH_NAME_ATTEMPTS = 100
 
         @Volatile

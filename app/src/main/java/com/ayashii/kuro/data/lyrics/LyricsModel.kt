@@ -7,9 +7,13 @@ data class LyricLine(
     val endTimeMs: Long? = null
 )
 
-private val INTRO_TOKEN_REGEX = Regex("^[♪♫🎶\\s\\-\\.\\(\\)\\[\\]]*(?:instrumental|intro|music)?[♪♫🎶\\s\\-\\.\\(\\)\\[\\]]*$")
 private val INTRO_STATIC_SET = setOf("♪", "♫", "🎶", "(instrumental)", "[instrumental]", "(intro)", "[intro]", "intro", "...", "---", "--", "null")
 
+/* Linear scan equivalent to the old regex
+   ^[♪♫🎶\s\-\.\(\)\[\]]*(instrumental|intro|music)?[♪♫🎶\s\-\.\(\)\[\]]*$
+   The two adjacent ambiguous quantifier groups backtracked quadratically on
+   a long run of token characters ending in a non-matching character
+   (finding 32); this scan is O(n) with no backtracking. */
 internal fun isIntroToken(text: String): Boolean {
     val trimmed = text.trim()
     if (trimmed.isEmpty()) return true
@@ -17,7 +21,20 @@ internal fun isIntroToken(text: String): Boolean {
     if (lower in INTRO_STATIC_SET) {
         return true
     }
-    return INTRO_TOKEN_REGEX.matches(lower)
+    fun isTokenChar(c: Char): Boolean =
+        c == '♪' || c == '♫' || c == '-' || c == '.' || c == '(' || c == ')' ||
+            c == '[' || c == ']' || c.isWhitespace() ||
+            c == '\uD83C' || c == '\uDFB6' /* 🎶 surrogate pair */
+    var i = 0
+    while (i < lower.length && isTokenChar(lower[i])) i++
+    for (word in arrayOf("instrumental", "intro", "music")) {
+        if (lower.startsWith(word, i)) {
+            i += word.length
+            break
+        }
+    }
+    while (i < lower.length && isTokenChar(lower[i])) i++
+    return i == lower.length
 }
 
 data class LyricsData(

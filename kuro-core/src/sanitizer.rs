@@ -147,7 +147,16 @@ fn strip_bracketed_noise(input: &str) -> String {
 
 fn strip_pipe_noise(input: &str) -> Cow<'_, str> {
     for (pipe_idx, _) in input.match_indices('|') {
-        let after = normalize_ascii_spaces(&input[pipe_idx + 1..]);
+        /* Only a bounded prefix after the pipe can be a noise tag (the
+           longest checked prefix is 20 chars). Normalizing the whole
+           suffix per pipe made a pipe-heavy title quadratic (finding 50). */
+        let suffix = &input[pipe_idx + 1..];
+        let end = suffix
+            .char_indices()
+            .nth(128)
+            .map(|(i, _)| i)
+            .unwrap_or(suffix.len());
+        let after = normalize_ascii_spaces(&suffix[..end]);
         if after.starts_with("official music video")
             || after.starts_with("official video")
             || after.starts_with("official audio")
@@ -161,6 +170,14 @@ fn strip_pipe_noise(input: &str) -> Cow<'_, str> {
 }
 
 pub fn clean_title(raw: &str) -> Cow<'_, str> {
+    /* Cap input length (finding 50): real track titles are far below 512
+       chars, and every later stage (bracket stack, pipe scan, noise-tag
+       normalization) is then trivially bounded even for a crafted
+       controller-supplied title of hundreds of KB. */
+    let raw = match raw.char_indices().nth(512) {
+        Some((idx, _)) => &raw[..idx],
+        None => raw,
+    };
     let step1 = strip_bracketed_noise(raw);
     let step2 = strip_pipe_noise(&step1);
     let trimmed = step2.trim();
@@ -190,5 +207,8 @@ mod tests {
         assert_eq!(clean_title("Song (feat. X) (Official Video)"), "Song (feat. X)");
         /* Unclosed brackets pass through. */
         assert_eq!(clean_title("Song (Unclosed"), "Song (Unclosed");
+        /* Pipe-heavy / oversized titles are capped, not quadratic (#50). */
+        assert!(clean_title(&"|".repeat(100_000)).len() <= 512);
+        assert_eq!(clean_title("Song | Official Video"), "Song");
     }
 }

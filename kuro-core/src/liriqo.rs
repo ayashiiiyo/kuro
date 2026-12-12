@@ -87,6 +87,12 @@ struct NetEaseJsonLine {
     c: Option<Vec<NetEaseCreditToken>>,
 }
 
+/* Bounds against crafted lyric payloads (finding 6), mirroring the Kotlin
+   LrcParser caps: timestamps per line, total lines, and per-line text. */
+const MAX_LYRIC_LINES: usize = 2_000;
+const MAX_TIMESTAMPS_PER_LINE: usize = 16;
+const MAX_LYRIC_TEXT_CHARS: usize = 2_000;
+
 const PROVIDER_RANK: &[&str] = &[
     "apple_music_liriqo",
     "musixmatch",
@@ -119,6 +125,7 @@ fn unwrap_netease_json_line(text: &str) -> Option<(Option<i64>, Option<String>)>
                 .c
                 .unwrap_or_default()
                 .into_iter()
+                .take(MAX_LYRIC_LINES)
                 .map(|tok| tok.tx)
                 .collect();
             Some((p.t, Some(joined.trim().to_string())))
@@ -229,6 +236,13 @@ fn is_junk_text(t: &str) -> bool {
     false
 }
 
+fn truncate_lyric_text(text: String) -> String {
+    match text.char_indices().nth(MAX_LYRIC_TEXT_CHARS) {
+        Some((idx, _)) => text[..idx].to_string(),
+        None => text,
+    }
+}
+
 fn sanitize_lyric_line_text(raw: &str) -> Option<(Option<i64>, String)> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -240,7 +254,7 @@ fn sanitize_lyric_line_text(raw: &str) -> Option<(Option<i64>, String)> {
             if is_junk_text(trimmed) {
                 None
             } else {
-                Some((None, trimmed.to_string()))
+                Some((None, truncate_lyric_text(trimmed.to_string())))
             }
         }
         Some((json_time, unwrapped)) => match unwrapped {
@@ -248,7 +262,7 @@ fn sanitize_lyric_line_text(raw: &str) -> Option<(Option<i64>, String)> {
                 if text.is_empty() || is_junk_text(text.trim()) {
                     None
                 } else {
-                    Some((json_time, text))
+                    Some((json_time, truncate_lyric_text(text)))
                 }
             }
             /* JSON-shaped but not a NetEase token line: fall back to junk check. */
@@ -256,7 +270,7 @@ fn sanitize_lyric_line_text(raw: &str) -> Option<(Option<i64>, String)> {
                 if is_junk_text(trimmed) {
                     None
                 } else {
-                    Some((json_time, trimmed.to_string()))
+                    Some((json_time, truncate_lyric_text(trimmed.to_string())))
                 }
             }
         },
@@ -277,7 +291,7 @@ pub fn parse_liriqo_response(json_str: &str, duration_ms: i64) -> Option<Normali
     /* Candidate: (score, is_synced, provider, lines) */
     let mut candidates: Vec<(i32, bool, String, Vec<NormalizedLyricLine>)> = Vec::new();
 
-    for track in tracks {
+    for track in tracks.into_iter().take(32) {
         let p_rank = provider_rank(&track.provider) as i32;
         let is_syllable_or_word = track.sync_level.as_deref() == Some("syllable")
             || track.sync_level.as_deref() == Some("word");
@@ -287,6 +301,9 @@ pub fn parse_liriqo_response(json_str: &str, duration_ms: i64) -> Option<Normali
             if !timed.is_empty() {
                 let mut valid_lines: Vec<NormalizedLyricLine> = Vec::new();
                 for line in timed {
+                    if valid_lines.len() >= MAX_LYRIC_LINES {
+                        break;
+                    }
                     if line.is_instrumental == Some(true) || line.is_cue == Some(true) {
                         continue;
                     }
@@ -340,6 +357,9 @@ pub fn parse_liriqo_response(json_str: &str, duration_ms: i64) -> Option<Normali
             if !plain_str.trim().is_empty() {
                 let mut valid_lines: Vec<NormalizedLyricLine> = Vec::new();
                 for line in plain_str.lines() {
+                    if valid_lines.len() >= MAX_LYRIC_LINES {
+                        break;
+                    }
                     if let Some((_, clean_text)) = sanitize_lyric_line_text(line) {
                         valid_lines.push(NormalizedLyricLine {
                             time_ms: 0,
@@ -376,7 +396,15 @@ fn parse_lrc_lines(lrc: &str, duration_ms: i64) -> Vec<NormalizedLyricLine> {
     let mut offset_ms: i64 = 0;
 
     for raw_line in lrc.lines() {
+        if lines.len() >= MAX_LYRIC_LINES {
+            break;
+        }
         let trimmed = raw_line.trim();
+        /* A single line far beyond tag+text size is crafted; skip it rather
+           than scanning/cloning it. */
+        if trimmed.len() > 16 * 1024 {
+            continue;
+        }
         /* ASCII-case-insensitive prefix checks without a lowercase copy. */
         if starts_with_ignore_ascii_case(trimmed, "[offset:") && trimmed.ends_with(']') {
             let val = trimmed[8..trimmed.len() - 1].trim();
@@ -409,11 +437,24 @@ fn parse_lrc_lines(lrc: &str, duration_ms: i64) -> Vec<NormalizedLyricLine> {
 
         let mut rest = trimmed;
         let mut timestamps = Vec::new();
+        let mut tag_count = 0usize;
+        let mut too_many_tags = false;
         while rest.starts_with('[') {
             if let Some(close_bracket) = rest.find(']') {
                 let tag = &rest[1..close_bracket];
                 if let Some(ts) = parse_lrc_timestamp(tag) {
-                    timestamps.push((ts + offset_ms).max(0));
+                    tag_count += 1;
+                    /* Keep only the first MAX_TIMESTAMPS_PER_LINE for
+                       expansion (one full-text clone each), but keep
+                       consuming tags so `rest` reaches the lyric text.
+                       Past 64 tags the line is crafted: drop it. */
+                    if tag_count > 64 {
+                        too_many_tags = true;
+                        break;
+                    }
+                    if timestamps.len() < MAX_TIMESTAMPS_PER_LINE {
+                        timestamps.push((ts + offset_ms).max(0));
+                    }
                     rest = &rest[close_bracket + 1..];
                     continue;
                 }
@@ -421,7 +462,7 @@ fn parse_lrc_lines(lrc: &str, duration_ms: i64) -> Vec<NormalizedLyricLine> {
             break;
         }
 
-        if timestamps.is_empty() {
+        if too_many_tags || timestamps.is_empty() {
             continue;
         }
 
@@ -439,6 +480,9 @@ fn parse_lrc_lines(lrc: &str, duration_ms: i64) -> Vec<NormalizedLyricLine> {
             .collect();
         let last_idx = kept.len().saturating_sub(1);
         for (i, time_ms) in kept.into_iter().enumerate() {
+            if lines.len() >= MAX_LYRIC_LINES {
+                break;
+            }
             let text = if i == last_idx {
                 std::mem::take(&mut clean_text)
             } else {
@@ -547,7 +591,7 @@ pub fn pack_lyrics(lyrics: &NormalizedLyrics) -> String {
     out.push_str(if lyrics.is_synced { "1" } else { "0" });
     out.push('\x1F');
     out.push_str(&lyrics.provider);
-    for line in &lyrics.lines {
+    for line in lyrics.lines.iter().take(MAX_LYRIC_LINES) {
         out.push('\n');
         out.push_str(&line.time_ms.to_string());
         out.push('\x1F');
@@ -559,4 +603,23 @@ pub fn pack_lyrics(lyrics: &NormalizedLyrics) -> String {
         out.push_str(&clean_txt);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_lrc_lines;
+
+    #[test]
+    fn test_multi_timestamp_expansion_is_capped() {
+        let mut lrc = String::new();
+        for i in 0..100 {
+            lrc.push_str(&format!("[0:{:02}]", i % 60));
+        }
+        lrc.push_str("hello");
+        /* Crafted line (>64 tags) is dropped, not expanded. */
+        assert!(parse_lrc_lines(&lrc, 0).is_empty());
+
+        let chorus = "[0:01][0:02][0:03]hello";
+        assert_eq!(parse_lrc_lines(chorus, 0).len(), 3);
+    }
 }

@@ -19,7 +19,11 @@ data class Playlist(
     val name: String,
     val createdAt: Long = System.currentTimeMillis(),
     val tracks: List<Track> = emptyList(),
-    val remoteId: String? = null
+    val remoteId: String? = null,
+    /* Fingerprint of the account a synced (remoteId) playlist belongs to.
+       Null for local playlists and for synced playlists stored before
+       owner tagging existed. */
+    val ownerFingerprint: String? = null
 )
 
 class PlaylistManager private constructor(context: Context) {
@@ -46,18 +50,43 @@ class PlaylistManager private constructor(context: Context) {
         }
     }
 
+    /* Corrupt-store quarantine (finding 13): preserve the raw unparseable
+       value under a backup key before any later save overwrites it, so the
+       data stays recoverable instead of being silently replaced by an
+       empty library. Only the first corrupt copy is kept. */
+    private fun quarantineCorruptValue(backupKey: String, raw: String) {
+        runCatching {
+            if (!prefs.contains(backupKey)) {
+                prefs.edit().putString(backupKey, raw).apply()
+            }
+        }
+    }
+
     @Synchronized
     private fun loadPlaylists() {
         val raw = prefs.getString(KEY_PLAYLISTS, "[]") ?: "[]"
         try {
             val arr = JSONArray(raw)
             val list = mutableListOf<Playlist>()
+            var droppedOtherAccount = false
             for (i in 0 until arr.length()) {
                 val pObj = arr.optJSONObject(i) ?: continue
                 val id = pObj.optString("id", UUID.randomUUID().toString())
                 val name = pObj.optString("name", "Playlist")
                 val createdAt = pObj.optLong("createdAt", System.currentTimeMillis())
                 val remoteId = pObj.optString("remoteId", "").takeIf { it.isNotBlank() }
+                val ownerFingerprint = pObj.optString("ownerFingerprint", "").takeIf { it.isNotBlank() }
+                /* A synced playlist tagged with another (or no longer signed
+                   in) account must never surface in this session, even if a
+                   logout clear did not reach disk before process death.
+                   Untagged legacy rows are kept; the logout/switch clear and
+                   sync reconciliation remove them going forward. */
+                if (remoteId != null && ownerFingerprint != null &&
+                    ownerFingerprint != currentAccountFingerprint()
+                ) {
+                    droppedOtherAccount = true
+                    continue
+                }
 
                 val tracksArr = pObj.optJSONArray("tracks") ?: JSONArray()
                 val tracks = mutableListOf<Track>()
@@ -74,7 +103,7 @@ class PlaylistManager private constructor(context: Context) {
                         )
                     )
                 }
-                list.add(Playlist(id = id, name = name, createdAt = createdAt, tracks = tracks, remoteId = remoteId))
+                list.add(Playlist(id = id, name = name, createdAt = createdAt, tracks = tracks, remoteId = remoteId, ownerFingerprint = ownerFingerprint))
             }
             if (!prefs.contains(KEY_WATCH_LATER)) {
                 val legacyWatchLater = list.firstOrNull { it.name == "Putar Nanti" && it.remoteId == null }
@@ -88,7 +117,13 @@ class PlaylistManager private constructor(context: Context) {
                 }
             }
             _playlists.value = mergeInMemoryPlaylists(list)
+            if (droppedOtherAccount) {
+                /* Purge the other account's rows from disk too, not just
+                   from memory. */
+                savePlaylists(_playlists.value)
+            }
         } catch (_: Exception) {
+            quarantineCorruptValue(KEY_PLAYLISTS_BACKUP, raw)
             _playlists.value = mergeInMemoryPlaylists(emptyList())
         } finally {
             _isLoaded.value = true
@@ -114,6 +149,10 @@ class PlaylistManager private constructor(context: Context) {
         return result
     }
 
+    private fun currentAccountFingerprint(): String? = runCatching {
+        com.ayashii.kuro.data.auth.AuthManager.getInstance().currentAccountFingerprint()
+    }.getOrNull()
+
     private fun savePlaylists(list: List<Playlist>) {
         _playlists.value = list
         val snapshot = ArrayList(list)
@@ -127,6 +166,9 @@ class PlaylistManager private constructor(context: Context) {
                         put("createdAt", p.createdAt)
                         if (!p.remoteId.isNullOrBlank()) {
                             put("remoteId", p.remoteId)
+                        }
+                        if (!p.ownerFingerprint.isNullOrBlank()) {
+                            put("ownerFingerprint", p.ownerFingerprint)
                         }
                         val tArr = JSONArray()
                         for (t in p.tracks) {
@@ -144,7 +186,7 @@ class PlaylistManager private constructor(context: Context) {
                     }
                     arr.put(pObj)
                 }
-                prefs.edit().putString(KEY_PLAYLISTS, arr.toString()).apply()
+                prefs.edit().putString(KEY_PLAYLISTS, arr.toString()).commit()
             } catch (_: Exception) {}
         }
     }
@@ -170,6 +212,7 @@ class PlaylistManager private constructor(context: Context) {
             }
             _watchLaterTracks.value = list
         } catch (_: Exception) {
+            quarantineCorruptValue(KEY_WATCH_LATER_BACKUP, raw)
             _watchLaterTracks.value = emptyList()
         }
     }
@@ -192,7 +235,7 @@ class PlaylistManager private constructor(context: Context) {
                         }
                     )
                 }
-                prefs.edit().putString(KEY_WATCH_LATER, arr.toString()).apply()
+                prefs.edit().putString(KEY_WATCH_LATER, arr.toString()).commit()
             } catch (_: Exception) {}
         }
     }
@@ -231,13 +274,51 @@ class PlaylistManager private constructor(context: Context) {
     fun upsertSyncedPlaylists(remotePlaylists: List<Triple<String, String, List<Track>>>) {
         if (remotePlaylists.isEmpty()) return
         val current = _playlists.value.toMutableList()
+        applySyncedUpserts(current, remotePlaylists)
+        savePlaylists(current)
+    }
+
+    /* Full reconciliation for a sync that enumerated the account's playlists
+       completely: synced playlists absent from the remote list were deleted
+       (or un-saved) on the account and are removed locally too. Local
+       playlists (no remoteId) are never touched. Only call this with a
+       verified-complete enumeration; a partial/failed sync must use
+       upsertSyncedPlaylists so missing rows are not mistaken for deletions. */
+    @Synchronized
+    fun reconcileSyncedPlaylists(remotePlaylists: List<Triple<String, String, List<Track>>>) {
+        val remoteIds = remotePlaylists.mapTo(HashSet()) { it.first }
+        val current = _playlists.value
+            .filter { it.remoteId.isNullOrBlank() || it.remoteId in remoteIds }
+            .toMutableList()
+        applySyncedUpserts(current, remotePlaylists)
+        savePlaylists(current)
+    }
+
+    /* Logout / account switch: drop every synced playlist. Local playlists
+       the user created on this device and Watch Later stay. The write is
+       queued on the same single-thread scope as all other saves, so an
+       earlier queued upsert cannot resurrect synced rows after the clear. */
+    @Synchronized
+    fun clearSyncedPlaylists() {
+        val current = _playlists.value.filter { it.remoteId.isNullOrBlank() }
+        if (current.size != _playlists.value.size) {
+            savePlaylists(current)
+        }
+    }
+
+    private fun applySyncedUpserts(
+        current: MutableList<Playlist>,
+        remotePlaylists: List<Triple<String, String, List<Track>>>
+    ) {
+        val owner = currentAccountFingerprint()
         for ((remoteId, title, tracks) in remotePlaylists) {
             val existingIdx = current.indexOfFirst { it.remoteId == remoteId }
             if (existingIdx != -1) {
                 val existing = current[existingIdx]
                 current[existingIdx] = existing.copy(
                     name = title.ifBlank { existing.name },
-                    tracks = tracks
+                    tracks = tracks,
+                    ownerFingerprint = owner ?: existing.ownerFingerprint
                 )
             } else {
                 current.add(
@@ -246,12 +327,12 @@ class PlaylistManager private constructor(context: Context) {
                         name = title.ifBlank { "YouTube Music Playlist" },
                         createdAt = System.currentTimeMillis(),
                         tracks = tracks,
-                        remoteId = remoteId
+                        remoteId = remoteId,
+                        ownerFingerprint = owner
                     )
                 )
             }
         }
-        savePlaylists(current)
     }
 
     @Synchronized
@@ -262,6 +343,28 @@ class PlaylistManager private constructor(context: Context) {
             name = trimmed,
             createdAt = System.currentTimeMillis(),
             tracks = emptyList()
+        )
+        val current = _playlists.value.toMutableList()
+        current.add(0, newPlaylist)
+        savePlaylists(current)
+        return newPlaylist
+    }
+
+    /* Creates a playlist with all tracks in one mutation and one persist
+       (finding 25). Saving a large browse playlist previously called
+       addTrackToPlaylist per track, queueing a full-library serialization
+       per track. Duplicate ids (within the batch) are dropped, matching
+       addTrackToPlaylist's per-track dedupe. */
+    @Synchronized
+    fun createPlaylistWithTracks(name: String, tracks: List<Track>): Playlist {
+        val trimmed = name.trim().ifBlank { "Playlist Baru" }
+        val seenIds = HashSet<String>()
+        val deduped = tracks.filter { seenIds.add(it.id) }
+        val newPlaylist = Playlist(
+            id = UUID.randomUUID().toString(),
+            name = trimmed,
+            createdAt = System.currentTimeMillis(),
+            tracks = deduped
         )
         val current = _playlists.value.toMutableList()
         current.add(0, newPlaylist)
@@ -315,6 +418,8 @@ class PlaylistManager private constructor(context: Context) {
         private const val PREF_NAME = "kuro_playlists"
         private const val KEY_PLAYLISTS = "playlist_data"
         private const val KEY_WATCH_LATER = "watch_later_tracks"
+        private const val KEY_PLAYLISTS_BACKUP = "playlist_data_corrupt_backup"
+        private const val KEY_WATCH_LATER_BACKUP = "watch_later_tracks_corrupt_backup"
 
         @Volatile
         private var INSTANCE: PlaylistManager? = null

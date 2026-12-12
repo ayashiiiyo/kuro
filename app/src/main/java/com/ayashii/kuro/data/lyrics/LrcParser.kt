@@ -4,6 +4,14 @@ import org.json.JSONObject
 
 object LrcParser {
 
+    /* Bounds against crafted lyric payloads (findings 2/11): a real song has
+       far fewer lines, repeats a line at only a handful of timestamps, and
+       no single line approaches this length. Caps truncate rather than
+       reject so legitimate long lyrics still display. */
+    const val MAX_LYRIC_LINES = 2_000
+    const val MAX_TIMESTAMPS_PER_LINE = 16
+    const val MAX_LYRIC_TEXT_LENGTH = 2_000
+
     private val TIME_TAG_REGEX = Regex("""\[\s*(\d{1,2}):(\d{2})(?:[.:](\d{1,3}))?\s*\]""")
     private val OFFSET_TAG_REGEX = Regex("""\[offset:\s*([+-]?\d+)\s*\]""", RegexOption.IGNORE_CASE)
 
@@ -16,7 +24,8 @@ object LrcParser {
             val cArr = obj.optJSONArray("c")
             if (cArr != null) {
                 val sb = StringBuilder()
-                for (i in 0 until cArr.length()) {
+                for (i in 0 until minOf(cArr.length(), MAX_LYRIC_LINES)) {
+                    if (sb.length >= MAX_LYRIC_TEXT_LENGTH) break
                     val token = cArr.optJSONObject(i)
                     if (token != null) {
                         sb.append(token.optString("tx", ""))
@@ -102,17 +111,19 @@ object LrcParser {
         val unwrapped = unwrapNetEaseJsonText(trimmed)
         val candidate = unwrapped?.second ?: trimmed
         if (candidate.isEmpty() || isJunkOrCreditLine(candidate)) return null
-        return candidate
+        return candidate.take(MAX_LYRIC_TEXT_LENGTH)
     }
 
     fun sanitizeLines(lines: List<LyricLine>): List<LyricLine> {
         if (lines.isEmpty()) return emptyList()
         val cleaned = mutableListOf<LyricLine>()
         for (line in lines) {
+            if (cleaned.size >= MAX_LYRIC_LINES) break
             val cleanText = sanitizeLyricText(line.text) ?: continue
             val cleanTrans = line.translation?.let { trans ->
                 val unwrappedTrans = unwrapNetEaseJsonText(trans)?.second ?: trans.trim()
-                if (unwrappedTrans.isEmpty() || isJunkOrCreditLine(unwrappedTrans)) null else unwrappedTrans
+                if (unwrappedTrans.isEmpty() || isJunkOrCreditLine(unwrappedTrans)) null
+                else unwrappedTrans.take(MAX_LYRIC_TEXT_LENGTH)
             }
             cleaned.add(line.copy(text = cleanText, translation = cleanTrans))
         }
@@ -132,7 +143,8 @@ object LrcParser {
 
         val rawLines = mutableListOf<LyricLine>()
 
-        lrcContent.lineSequence().forEach { line ->
+        for (line in lrcContent.lineSequence()) {
+            if (rawLines.size >= MAX_LYRIC_LINES) break
             val trimmed = line.trim()
             if (trimmed.isNotBlank()) {
                 if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
@@ -142,14 +154,29 @@ object LrcParser {
                     if (jsonTime != null && !cleanText.isNullOrBlank()) {
                         rawLines.add(LyricLine(timeMs = (jsonTime + offsetMs).coerceAtLeast(0L), text = cleanText))
                     }
-                    return@forEach
+                    continue
                 }
-                val matches = TIME_TAG_REGEX.findAll(trimmed).toList()
-                if (matches.isNotEmpty()) {
-                    val lastMatch = matches.last()
+                /* Keep only the first MAX_TIMESTAMPS_PER_LINE matches for
+                   expansion, but still track the last one so the lyric text
+                   is taken after every tag. Storing all matches (and one
+                   full-text LyricLine per match) let a line with tens of
+                   thousands of tags amplify quadratically. */
+                val matches = mutableListOf<MatchResult>()
+                var lastMatch: MatchResult? = null
+                var matchCount = 0
+                for (match in TIME_TAG_REGEX.findAll(trimmed)) {
+                    /* A line with this many tags is crafted, not a chorus
+                       repeat: stop scanning and drop the line. */
+                    if (++matchCount > 64) break
+                    if (matches.size < MAX_TIMESTAMPS_PER_LINE) matches.add(match)
+                    lastMatch = match
+                }
+                if (matchCount > 64) continue
+                if (matches.isNotEmpty() && lastMatch != null) {
                     val rawText = trimmed.substring(lastMatch.range.last + 1).trim()
-                    val cleanText = if (rawText.isBlank()) "" else (sanitizeLyricText(rawText) ?: return@forEach)
+                    val cleanText = if (rawText.isBlank()) "" else (sanitizeLyricText(rawText) ?: continue)
                     for (match in matches) {
+                        if (rawLines.size >= MAX_LYRIC_LINES) break
                         val min = match.groupValues[1].toLongOrNull() ?: 0L
                         val sec = match.groupValues[2].toLongOrNull() ?: 0L
                         val msStr = match.groupValues[3]
@@ -186,6 +213,7 @@ object LrcParser {
         val lines = plainContent.lineSequence()
             .mapNotNull { sanitizeLyricText(it) }
             .filter { it.isNotBlank() }
+            .take(MAX_LYRIC_LINES)
             .toList()
 
         if (lines.isEmpty()) return emptyList()
