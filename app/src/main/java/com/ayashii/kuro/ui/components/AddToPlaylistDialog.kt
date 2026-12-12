@@ -87,7 +87,7 @@ fun AddToPlaylistDialog(
             modifier = Modifier
                 .fillMaxWidth()
                 .navigationBarsPadding()
-                .padding(horizontal = 20.dp)
+                .padding(horizontal = 16.dp)
                 .padding(bottom = 28.dp)
         ) {
             Row(
@@ -106,15 +106,15 @@ fun AddToPlaylistDialog(
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = track.title,
-                        style = Typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                        style = Typography.titleMedium,
                         color = colors.textPrimary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
                         text = track.artist,
-                        style = Typography.bodyMedium,
-                        color = colors.textMuted,
+                        style = Typography.bodySmall,
+                        color = colors.textSecondary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -130,7 +130,7 @@ fun AddToPlaylistDialog(
                     .background(colors.card)
                     .border(1.dp, colors.border, RoundedCornerShape(12.dp))
                     .clickable { showCreateDialog = true }
-                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Box(
@@ -147,7 +147,7 @@ fun AddToPlaylistDialog(
                         modifier = Modifier.size(20.dp)
                     )
                 }
-                Spacer(modifier = Modifier.width(14.dp))
+                Spacer(modifier = Modifier.width(12.dp))
                 Text(
                     text = stringResource(R.string.lib_create_playlist),
                     style = Typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
@@ -159,7 +159,7 @@ fun AddToPlaylistDialog(
 
             Text(
                 text = stringResource(R.string.lib_select_playlist),
-                style = Typography.labelLarge.copy(fontSize = 12.sp, fontWeight = FontWeight.Bold),
+                style = Typography.labelSmall,
                 color = colors.textMuted,
                 modifier = Modifier.padding(bottom = 8.dp)
             )
@@ -202,7 +202,7 @@ fun AddToPlaylistDialog(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
+                                .clip(RoundedCornerShape(12.dp))
                                 .background(if (alreadyInPlaylist) colors.card.copy(alpha = 0.5f) else colors.card)
                                 .clickable {
                                     if (!alreadyInPlaylist) {
@@ -227,7 +227,7 @@ fun AddToPlaylistDialog(
                                     modifier = Modifier.size(22.dp)
                                 )
                             }
-                            Spacer(modifier = Modifier.width(14.dp))
+                            Spacer(modifier = Modifier.width(12.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
                                     text = playlist.name,

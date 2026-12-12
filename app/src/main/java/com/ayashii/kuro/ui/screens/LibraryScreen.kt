@@ -59,7 +59,6 @@ import androidx.compose.material.icons.outlined.QueueMusic
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
@@ -103,8 +102,8 @@ import com.ayashii.kuro.ui.components.TrackItem
 import com.ayashii.kuro.ui.components.TrackOptionsBottomSheet
 import com.ayashii.kuro.ui.components.rememberReducedMotion
 import com.ayashii.kuro.ui.theme.KuroAppTheme
-import com.ayashii.kuro.ui.theme.KuroMotion
-import com.ayashii.kuro.ui.theme.KuroMotion.pagerMotionBlurTransition
+import com.ayashii.kuro.ui.motion.KuroMotion
+import com.ayashii.kuro.ui.motion.KuroMotion.pagerMotionBlurTransition
 import com.ayashii.kuro.ui.theme.Typography
 import com.ayashii.kuro.viewmodel.MusicViewModel
 import kotlinx.coroutines.launch
@@ -200,18 +199,18 @@ fun LibraryScreen(
             contentKey = { it?.id },
             transitionSpec = {
                 if (targetState != null) {
-                    (slideInHorizontally(tween(260, easing = KuroMotion.EmphasizedDecelerate)) { it / 5 } +
-                        fadeIn(tween(220, easing = KuroMotion.EmphasizedDecelerate)))
+                    (slideInHorizontally(tween(300, easing = KuroMotion.EmphasizedDecelerate)) { it / 5 } +
+                        fadeIn(tween(200, easing = KuroMotion.EmphasizedDecelerate)))
                         .togetherWith(
                             slideOutHorizontally(tween(200, easing = KuroMotion.EmphasizedAccelerate)) { -it / 6 } +
-                                fadeOut(tween(160, easing = KuroMotion.EmphasizedAccelerate))
+                                fadeOut(tween(150, easing = KuroMotion.EmphasizedAccelerate))
                         )
                 } else {
-                    (slideInHorizontally(tween(260, easing = KuroMotion.EmphasizedDecelerate)) { -it / 5 } +
-                        fadeIn(tween(220, easing = KuroMotion.EmphasizedDecelerate)))
+                    (slideInHorizontally(tween(300, easing = KuroMotion.EmphasizedDecelerate)) { -it / 5 } +
+                        fadeIn(tween(200, easing = KuroMotion.EmphasizedDecelerate)))
                         .togetherWith(
                             slideOutHorizontally(tween(200, easing = KuroMotion.EmphasizedAccelerate)) { it / 6 } +
-                                fadeOut(tween(160, easing = KuroMotion.EmphasizedAccelerate))
+                                fadeOut(tween(150, easing = KuroMotion.EmphasizedAccelerate))
                         )
                 }
             },
@@ -289,7 +288,7 @@ fun LibraryScreen(
                                         text = stringResource(R.string.lib_sync_yt),
                                         style = Typography.labelSmall,
                                         color = colors.textPrimary,
-                                        fontSize = 11.sp,
+                                        fontSize = 12.sp,
                                         maxLines = 1,
                                         softWrap = false
                                     )
@@ -317,12 +316,12 @@ fun LibraryScreen(
                                 val isSelected = selectedTab == index
                                 Box(
                                     modifier = Modifier
-                                        .clip(RoundedCornerShape(18.dp))
+                                        .clip(RoundedCornerShape(16.dp))
                                         .background(if (isSelected) colors.accent else colors.card)
                                         .border(
                                             1.dp,
                                             if (isSelected) colors.accent else colors.border,
-                                            RoundedCornerShape(18.dp)
+                                            RoundedCornerShape(16.dp)
                                         )
                                         .clickable {
                                             selectedTab = index
@@ -378,7 +377,7 @@ fun LibraryScreen(
                                                     text = stringResource(R.string.lib_section_pinned),
                                                     style = Typography.labelSmall.copy(
                                                         fontWeight = FontWeight.SemiBold,
-                                                        letterSpacing = 0.8.sp
+                                                        letterSpacing = 0.sp
                                                     ),
                                                     color = colors.textMuted,
                                                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
@@ -437,15 +436,15 @@ fun LibraryScreen(
                                                         text = stringResource(R.string.lib_section_playlists),
                                                         style = Typography.labelSmall.copy(
                                                             fontWeight = FontWeight.SemiBold,
-                                                            letterSpacing = 0.8.sp
+                                                            letterSpacing = 0.sp
                                                         ),
                                                         color = colors.textMuted
                                                     )
                                                     Row(
                                                         modifier = Modifier
-                                                            .clip(RoundedCornerShape(14.dp))
+                                                            .clip(RoundedCornerShape(12.dp))
                                                             .background(colors.card)
-                                                            .border(1.dp, colors.border, RoundedCornerShape(14.dp))
+                                                            .border(1.dp, colors.border, RoundedCornerShape(12.dp))
                                                             .clickable { sortAlphabetical = !sortAlphabetical }
                                                             .padding(horizontal = 10.dp, vertical = 4.dp),
                                                         verticalAlignment = Alignment.CenterVertically
@@ -533,16 +532,7 @@ fun LibraryScreen(
                                     }
                                     2 -> {
                                         if (sortedPlaylists.isEmpty() && !playlistsLoaded) {
-                                            Box(
-                                                modifier = Modifier.fillMaxSize(),
-                                                contentAlignment = Alignment.Center
-                                            ) {
-                                                CircularProgressIndicator(
-                                                    color = colors.accent,
-                                                    strokeWidth = 3.dp,
-                                                    modifier = Modifier.size(32.dp)
-                                                )
-                                            }
+                                            LibraryPlaylistsSkeleton()
                                         } else if (sortedPlaylists.isEmpty()) {
                                             Box(
                                                 modifier = Modifier.fillMaxSize(),
@@ -684,13 +674,13 @@ fun LibraryScreen(
     AnimatedVisibility(
         visible = showVibe,
         enter = slideInVertically(
-            animationSpec = tween(260, easing = KuroMotion.EmphasizedDecelerate),
+            animationSpec = tween(300, easing = KuroMotion.EmphasizedDecelerate),
             initialOffsetY = { it }
         ) + fadeIn(tween(200)),
         exit = slideOutVertically(
-            animationSpec = tween(220, easing = KuroMotion.EmphasizedAccelerate),
+            animationSpec = tween(200, easing = KuroMotion.EmphasizedAccelerate),
             targetOffsetY = { it }
-        ) + fadeOut(tween(160))
+        ) + fadeOut(tween(150))
     ) {
         Column(
             modifier = Modifier
@@ -808,7 +798,7 @@ fun LibraryScreen(
                         playlistToDeleteId = null
                     },
                     colors = ButtonDefaults.buttonColors(
-                        containerColor = androidx.compose.ui.graphics.Color(0xFFFF3B30),
+                        containerColor = colors.error,
                         contentColor = androidx.compose.ui.graphics.Color.White
                     )
                 ) {
@@ -1153,9 +1143,9 @@ private fun PinnedLibraryCard(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 16.dp, vertical = 5.dp)
-            .clip(RoundedCornerShape(14.dp))
+            .clip(RoundedCornerShape(12.dp))
             .background(colors.card)
-            .border(1.dp, colors.border, RoundedCornerShape(14.dp))
+            .border(1.dp, colors.border, RoundedCornerShape(12.dp))
             .clickable(onClick = onClick)
             .padding(10.dp),
         verticalAlignment = Alignment.CenterVertically
@@ -1226,9 +1216,9 @@ private fun LibraryPlaylistCard(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 16.dp, vertical = 5.dp)
-            .clip(RoundedCornerShape(14.dp))
+            .clip(RoundedCornerShape(12.dp))
             .background(colors.card)
-            .border(1.dp, colors.border, RoundedCornerShape(14.dp))
+            .border(1.dp, colors.border, RoundedCornerShape(12.dp))
             .clickable(onClick = onClick)
             .padding(10.dp),
         verticalAlignment = Alignment.CenterVertically
@@ -1277,6 +1267,46 @@ private fun LibraryPlaylistCard(
                         onDeleteClick()
                     }
                 )
+            }
+        }
+    }
+}
+
+/** Skeleton berbentuk daftar playlist (pengganti spinner layar penuh). */
+@Composable
+private fun LibraryPlaylistsSkeleton() {
+    val colors = KuroAppTheme.colors
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        repeat(6) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    modifier = Modifier
+                        .size(56.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(colors.card)
+                )
+                Spacer(modifier = Modifier.width(12.dp))
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(0.55f)
+                            .height(14.dp)
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(colors.card)
+                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(0.35f)
+                            .height(12.dp)
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(colors.card)
+                    )
+                }
             }
         }
     }

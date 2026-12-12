@@ -117,7 +117,7 @@ import com.ayashii.kuro.ui.theme.KuroRadius
 import com.ayashii.kuro.ui.theme.KuroSpacing
 import com.ayashii.kuro.ui.motion.KuroFlowEngine.kuroElasticPress
 import com.ayashii.kuro.ui.motion.KuroMotion as MotionTokens
-import com.ayashii.kuro.ui.theme.KuroMotion
+import com.ayashii.kuro.ui.motion.KuroMotion
 import com.ayashii.kuro.ui.theme.PureBlack
 import com.ayashii.kuro.ui.theme.PureWhite
 import com.ayashii.kuro.ui.theme.Typography

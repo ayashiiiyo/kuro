@@ -116,7 +116,7 @@ fun TrackOptionsBottomSheet(
                 .fillMaxWidth()
                 .verticalScroll(scrollState)
                 .navigationBarsPadding()
-                .padding(horizontal = 20.dp, vertical = 6.dp)
+                .padding(horizontal = 16.dp, vertical = 8.dp)
         ) {
             Row(
                 modifier = Modifier
@@ -128,17 +128,17 @@ fun TrackOptionsBottomSheet(
                     model = track.thumbnailUrlForDisplay(144),
                     contentDescription = track.title,
                     modifier = Modifier
-                        .size(52.dp)
+                        .size(48.dp)
                         .clip(RoundedCornerShape(8.dp)),
                     contentScale = ContentScale.Crop
                 )
 
-                Spacer(modifier = Modifier.width(14.dp))
+                Spacer(modifier = Modifier.width(12.dp))
 
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = track.title,
-                        style = Typography.titleMedium.copy(fontSize = 16.sp, fontWeight = FontWeight.Bold),
+                        style = Typography.titleMedium,
                         color = colors.textPrimary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
@@ -146,8 +146,8 @@ fun TrackOptionsBottomSheet(
                     Spacer(modifier = Modifier.height(2.dp))
                     Text(
                         text = track.artist,
-                        style = Typography.bodySmall.copy(fontSize = 13.sp),
-                        color = colors.textMuted,
+                        style = Typography.bodySmall,
+                        color = colors.textSecondary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -161,7 +161,7 @@ fun TrackOptionsBottomSheet(
             if (track.isCollection || track.isArtistProfile) {
                 TrackOptionItem(
                     icon = Icons.Outlined.FormatListBulleted,
-                    title = "Open ${track.title}",
+                    title = stringResource(R.string.player_open_item, track.title),
                     onClick = {
                         onDismiss()
                         viewModel.openBrowseItemDetails(track)
@@ -170,7 +170,7 @@ fun TrackOptionsBottomSheet(
 
                 TrackOptionItem(
                     icon = Icons.Outlined.QueueMusic,
-                    title = "Play Mix / Album",
+                    title = stringResource(R.string.player_play_mix_album),
                     onClick = {
                         onDismiss()
                         viewModel.playHomeItem(track)
@@ -209,7 +209,7 @@ fun TrackOptionsBottomSheet(
             TrackOptionItem(
                 icon = if (track.isFavorite) Icons.Default.Favorite else Icons.Outlined.FavoriteBorder,
                 title = if (track.isFavorite) stringResource(R.string.player_liked_saved) else stringResource(R.string.player_add_liked),
-                iconTint = if (track.isFavorite) Color(0xFFFF3B30) else colors.textPrimary,
+                iconTint = if (track.isFavorite) colors.favorite else colors.textPrimary,
                 onClick = {
                     viewModel.toggleFavorite(track)
                     onDismiss()
@@ -245,7 +245,7 @@ fun TrackOptionsBottomSheet(
                     else -> stringResource(R.string.player_download_offline)
                 },
                 iconTint = when {
-                    downloadError != null -> Color(0xFFFF3B30)
+                    downloadError != null -> colors.error
                     isOffline -> colors.accent
                     else -> colors.textPrimary
                 },
@@ -280,7 +280,7 @@ fun TrackOptionsBottomSheet(
                 TrackOptionItem(
                     icon = Icons.Default.DeleteOutline,
                     title = stringResource(R.string.lib_remove_from_playlist),
-                    iconTint = Color(0xFFFF3B30),
+                    iconTint = colors.error,
                     onClick = {
                         onRemoveFromPlaylist()
                     }
@@ -336,7 +336,7 @@ fun TrackOptionsBottomSheet(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
+                                .clip(RoundedCornerShape(12.dp))
                                 .clickable {
                                     viewModel.downloadTrack(track, sub)
                                     showDownloadQualityDialog = false
@@ -387,19 +387,19 @@ private fun TrackOptionItem(
             .fillMaxWidth()
             .clip(RoundedCornerShape(8.dp))
             .clickable { onClick() }
-            .padding(vertical = 13.dp, horizontal = 4.dp),
+            .padding(vertical = 12.dp, horizontal = 4.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Icon(
             imageVector = icon,
             contentDescription = title,
             tint = iconTint,
-            modifier = Modifier.size(23.dp)
+            modifier = Modifier.size(24.dp)
         )
         Spacer(modifier = Modifier.width(16.dp))
         Text(
             text = title,
-            style = Typography.bodyLarge.copy(fontSize = 15.sp, fontWeight = FontWeight.SemiBold),
+            style = Typography.labelLarge,
             color = colors.textPrimary
         )
     }

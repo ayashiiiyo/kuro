@@ -4,7 +4,7 @@
     <string name="tab_search">Search</string>
     <string name="tab_vibe">Vibe</string>
     <string name="tab_library">Library</string>
-    <string name="search_placeholder">Search songs, artists, albums…</string>
+    <string name="search_placeholder">Search</string>
     <string name="trending_title">Trending Now</string>
     <string name="library_title">Your Collection</string>
     <string name="widget_compact_description">Compact Kuro music player</string>
@@ -32,7 +32,7 @@
     <string name="greeting_afternoon">Good afternoon</string>
     <string name="greeting_evening">Good evening</string>
     <string name="greeting_night">Good night</string>
-    <string name="greeting_subtitle">Music that fits right now.</string>
+    <string name="greeting_subtitle">Music that fits right now</string>
 
     <!-- Home Screen -->
     <string name="home_genre_all">All</string>
@@ -49,7 +49,7 @@
     <string name="home_play_again">Play again</string>
     <string name="home_view_all">View all ›</string>
     <string name="home_picks_for_you">Picks for you</string>
-    <string name="home_mix_personal">PERSONAL MIX</string>
+    <string name="home_mix_personal">Personal mix</string>
     <string name="home_no_songs_genre">No songs found for %1$s</string>
     <string name="home_recently_played">Recently Played</string>
     <string name="home_no_history">No listening history yet.</string>
@@ -72,7 +72,6 @@
     <string name="vibe_mood_repeat">On Repeat</string>
     <string name="vibe_heavy_rotation">Heavy Rotation</string>
     <string name="vibe_tracks_ready">%1$d Tracks Ready</string>
-    <string name="vibe_engine_badge">RUST ENGINE · ON-DEVICE</string>
 
     <!-- Library Screen -->
     <string name="lib_playlist_title">Library</string>
@@ -91,7 +90,7 @@
     <string name="lib_playlist_name_hint">e.g. Late Night Vibes, Workout…</string>
     <string name="lib_delete_title">Delete Playlist?</string>
     <string name="lib_delete_confirm">Playlist "%1$s" and its %2$d songs will be permanently deleted.</string>
-    <string name="lib_playlist_empty">This playlist is empty. Add songs from search or home!</string>
+    <string name="lib_playlist_empty">This playlist is empty. Add songs from search or home</string>
     <string name="lib_cancel">Cancel</string>
     <string name="lib_delete">Delete</string>
     <string name="lib_create">Create</string>
@@ -115,15 +114,15 @@
     <string name="lib_offline_empty">No offline songs yet</string>
     <string name="lib_auto_playlist">Auto playlist</string>
     <string name="lib_new_fab">New</string>
-    <string name="lib_section_pinned">PINNED</string>
-    <string name="lib_section_playlists">YOUR PLAYLISTS</string>
+    <string name="lib_section_pinned">Pinned</string>
+    <string name="lib_section_playlists">Your playlists</string>
     <string name="lib_sort_recent">Recent</string>
     <string name="lib_sort_az">A–Z</string>
 
     <!-- Search Screen -->
     <string name="search_title">Search</string>
     <string name="search_hint">Songs, artists, or genres…</string>
-    <string name="search_what_do_you_want_to_listen_to">What do you want to listen to?</string>
+    <string name="search_what_do_you_want_to_listen_to">Search</string>
     <string name="search_suggestions">Search Suggestions</string>
     <string name="search_explore_categories">Explore Categories</string>
     <string name="search_not_found">Song not found</string>
@@ -137,7 +136,7 @@
     <string name="search_cat_music">Music</string>
     <string name="search_cat_podcasts">Podcasts</string>
     <string name="search_cat_live">Live Events</string>
-    <string name="search_cat_kpop">K-Pop ON!
+    <string name="search_cat_kpop">K-Pop on
 (온) Hub</string>
     <string name="search_cat_made_for_you">Made For
 You</string>
@@ -146,7 +145,7 @@ You</string>
     <string name="search_cat_discover">Discover</string>
 
     <!-- Player Sheet & Sleep Timer -->
-    <string name="player_now_playing">NOW PLAYING</string>
+    <string name="player_now_playing">Now playing</string>
     <string name="player_playing_from">Playing from</string>
     <string name="player_lyrics_preview">Lyrics preview</string>
     <string name="player_show_lyrics">Show lyrics</string>
@@ -156,7 +155,7 @@ You</string>
     <string name="player_select_lyrics_lang">Lyrics Translation Language</string>
     <string name="player_queue">Queue</string>
     <string name="player_queue_empty">No songs in queue</string>
-    <string name="player_queue_up_next">UP NEXT IN QUEUE</string>
+    <string name="player_queue_up_next">Up next in queue</string>
     <string name="player_queue_clear">Clear Queue</string>
     <string name="player_queue_auto_radio">Upcoming songs will be selected automatically (Radio Mix).</string>
     <string name="player_remove_watch_later">Remove from Watch Later</string>
@@ -200,8 +199,8 @@ You</string>
     <string name="profile_total_plays_val">%1$d times</string>
     <string name="profile_artists_heard">Artists Heard</string>
     <string name="profile_artists_heard_val">%1$d artists</string>
-    <string name="profile_stats_not_enough">Not enough data. Play more songs to see chart!</string>
-    <string name="profile_chart_title">ARTIST FREQUENCY CHART</string>
+    <string name="profile_stats_not_enough">Not enough data. Play more songs to see the chart</string>
+    <string name="profile_chart_title">Artist frequency chart</string>
     <string name="profile_top_artists">Top %1$d</string>
     <string name="profile_top_ranking">Top Artist Rankings</string>
     <string name="login_youtube_title">Sign in to YouTube Music</string>
@@ -240,7 +239,7 @@ You</string>
     <string name="settings_update">App Update</string>
     <string name="settings_update_check">Check Update</string>
     <string name="settings_update_checking">Checking GitHub…</string>
-    <string name="settings_update_latest">Kuro is up to date!</string>
+    <string name="settings_update_latest">Kuro is up to date</string>
     <string name="settings_update_found">New version found: v%1$s</string>
     <string name="settings_about_desc">Open source, zero ads &amp; ultra lightweight</string>
 
@@ -255,17 +254,17 @@ You</string>
     <string name="update_channel_desc">Notifications about Kuro app updates</string>
     <string name="update_download_title">Kuro v%1$s</string>
     <string name="update_download_desc">Downloading app update…</string>
-    <string name="update_ready_title">Update ready to install!</string>
+    <string name="update_ready_title">Update ready to install</string>
     <string name="update_ready_text">Kuro v%1$s downloaded. Tap to install.</string>
     <string name="update_ready_bigtext">Kuro v%1$s has finished downloading. Tap here to install the update now.</string>
     <string name="update_install_now">Install now</string>
     <string name="update_permission_title">Allow app installs</string>
     <string name="update_permission_text">Allow Kuro to install unknown apps, then tap the update notification again.</string>
     <string name="update_download_failed">Update download failed. Please try again.</string>
-    <string name="settings_section_audio_offline">AUDIO &amp; OFFLINE</string>
-    <string name="settings_section_appearance_lang">APPEARANCE &amp; LANGUAGE</string>
-    <string name="settings_section_lyrics">LYRICS</string>
-    <string name="settings_section_about">ABOUT</string>
+    <string name="settings_section_audio_offline">Audio &amp; offline</string>
+    <string name="settings_section_appearance_lang">Appearance &amp; language</string>
+    <string name="settings_section_lyrics">Lyrics</string>
+    <string name="settings_section_about">About</string>
     <string name="settings_download_quality">Default Download Quality</string>
     <string name="settings_offline_folder">Offline Music Folder</string>
     <string name="settings_offline_folder_default">Default (Internal Storage)</string>
@@ -278,4 +277,30 @@ You</string>
     <string name="player_download_failed_short">Download failed: %1$s</string>
     <string name="player_download_failed_hint">Tap to retry</string>
     <string name="vibe_loading_tracks">Loading songs…</string>
+    <!-- Stage 3: copy moved from hardcoded UI text -->
+    <string name="action_retry">Retry</string>
+    <string name="action_dismiss">Dismiss</string>
+    <string name="action_undo">Undo</string>
+    <string name="search_top_result">Top result</string>
+    <string name="search_recent_searches">Recent searches</string>
+    <string name="search_tile_new_releases">New releases</string>
+    <string name="search_tile_charts">Charts</string>
+    <string name="search_tile_moods_genres">Moods &amp; genres</string>
+    <string name="search_tile_quick_shuffle">Quick shuffle</string>
+    <string name="search_action_open">Open</string>
+    <string name="search_action_play">Play</string>
+    <string name="search_action_browse">Browse</string>
+    <string name="search_action_radio">Radio</string>
+    <string name="player_related">Related</string>
+    <string name="player_up_next_count">Up next • %1$d songs</string>
+    <string name="player_mix_title">%1$s Mix</string>
+    <string name="comments_title">Comments</string>
+    <string name="comments_empty">No comments available for this track</string>
+    <string name="comments_posted">Comment posted</string>
+    <string name="comments_post_failed">Could not post comment on this track</string>
+    <string name="comments_add_as">Add a comment as %1$s…</string>
+    <string name="comments_you">You</string>
+    <string name="queue_removed">Removed from queue</string>
+    <string name="player_open_item">Open %1$s</string>
+    <string name="player_play_mix_album">Play mix / album</string>
 </resources>

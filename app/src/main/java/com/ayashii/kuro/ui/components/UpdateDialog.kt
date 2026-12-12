@@ -87,7 +87,7 @@ fun UpdateDialog(
                     Column {
                         Text(
                             text = stringResource(R.string.update_available),
-                            style = Typography.titleMedium.copy(fontSize = 17.sp, fontWeight = FontWeight.Bold),
+                            style = Typography.titleMedium.copy(fontSize = 16.sp, fontWeight = FontWeight.Bold),
                             color = colors.textPrimary
                         )
                         Text(
@@ -103,7 +103,7 @@ fun UpdateDialog(
                 if (updateInfo.releaseNotes.isNotBlank()) {
                     Text(
                         text = stringResource(R.string.update_whats_new),
-                        style = Typography.labelSmall.copy(fontSize = 11.sp, fontWeight = FontWeight.Bold),
+                        style = Typography.labelSmall.copy(fontSize = 12.sp, fontWeight = FontWeight.Bold),
                         color = colors.textMuted
                     )
 
@@ -113,15 +113,15 @@ fun UpdateDialog(
                         modifier = Modifier
                             .fillMaxWidth()
                             .height((130).dp)
-                            .clip(RoundedCornerShape(14.dp))
+                            .clip(RoundedCornerShape(12.dp))
                             .background(colors.card)
-                            .border(1.dp, colors.border, RoundedCornerShape(14.dp))
+                            .border(1.dp, colors.border, RoundedCornerShape(12.dp))
                             .padding(12.dp)
                             .verticalScroll(scrollState)
                     ) {
                         Text(
                             text = updateInfo.releaseNotes,
-                            style = Typography.bodySmall.copy(fontSize = 12.sp, lineHeight = 17.sp),
+                            style = Typography.bodySmall.copy(fontSize = 12.sp, lineHeight = 16.sp),
                             color = colors.textPrimary
                         )
                     }

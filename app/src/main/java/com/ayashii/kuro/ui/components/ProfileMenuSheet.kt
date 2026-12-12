@@ -102,7 +102,7 @@ fun ProfileMenuSheet(
                 .fillMaxWidth()
                 .verticalScroll(rememberScrollState())
                 .navigationBarsPadding()
-                .padding(horizontal = 20.dp)
+                .padding(horizontal = 16.dp)
                 .padding(bottom = 28.dp)
         ) {
             Column(
@@ -561,9 +561,9 @@ fun ListeningStatsDiagram(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(14.dp))
+                    .clip(RoundedCornerShape(12.dp))
                     .background(colors.card)
-                    .border(1.dp, colors.border, RoundedCornerShape(14.dp))
+                    .border(1.dp, colors.border, RoundedCornerShape(12.dp))
                     .padding(16.dp)
             ) {
                 Row(
@@ -573,12 +573,12 @@ fun ListeningStatsDiagram(
                 ) {
                     Text(
                         text = stringResource(R.string.profile_chart_title),
-                        style = Typography.labelSmall.copy(fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp),
+                        style = Typography.labelSmall.copy(fontSize = 12.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.sp),
                         color = colors.textMuted
                     )
                     Text(
                         text = stringResource(R.string.profile_top_artists, topArtists.size),
-                        style = Typography.labelSmall.copy(fontSize = 10.sp),
+                        style = Typography.labelSmall.copy(fontSize = 12.sp),
                         color = colors.textSecondary
                     )
                 }
@@ -604,7 +604,7 @@ fun ListeningStatsDiagram(
                         ) {
                             Text(
                                 text = "${count}x",
-                                style = Typography.labelSmall.copy(fontSize = 10.sp, fontWeight = FontWeight.SemiBold),
+                                style = Typography.labelSmall.copy(fontSize = 12.sp, fontWeight = FontWeight.SemiBold),
                                 color = colors.textPrimary
                             )
                             Spacer(modifier = Modifier.height(4.dp))
@@ -627,7 +627,7 @@ fun ListeningStatsDiagram(
                             Spacer(modifier = Modifier.height(6.dp))
                             Text(
                                 text = "#${index + 1}",
-                                style = Typography.labelSmall.copy(fontSize = 11.sp, fontWeight = FontWeight.Bold),
+                                style = Typography.labelSmall.copy(fontSize = 12.sp, fontWeight = FontWeight.Bold),
                                 color = colors.textPrimary
                             )
                         }

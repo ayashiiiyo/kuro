@@ -16,6 +16,13 @@ import androidx.compose.material.icons.outlined.TrendingUp
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.lerp
 import com.ayashii.kuro.ui.theme.PureBlack
+import com.ayashii.kuro.ui.theme.Gray200
+import com.ayashii.kuro.ui.theme.Gray300
+import com.ayashii.kuro.ui.theme.Gray400
+import com.ayashii.kuro.ui.theme.Gray500
+import com.ayashii.kuro.ui.theme.Gray600
+import com.ayashii.kuro.ui.theme.KuroRadius
+import com.ayashii.kuro.ui.theme.KuroSpacing
 import com.ayashii.kuro.ui.theme.PureWhite
 import com.ayashii.kuro.ui.theme.rememberDynamicDominantColor
 import androidx.compose.animation.AnimatedContent
@@ -71,7 +78,6 @@ import androidx.compose.material.icons.filled.NorthWest
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material.icons.outlined.SearchOff
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
@@ -118,8 +124,8 @@ import com.ayashii.kuro.ui.components.SettingsDialog
 import com.ayashii.kuro.ui.components.TrackOptionsBottomSheet
 import com.ayashii.kuro.ui.components.rememberReducedMotion
 import com.ayashii.kuro.ui.theme.KuroAppTheme
-import com.ayashii.kuro.ui.theme.KuroMotion
-import com.ayashii.kuro.ui.theme.KuroMotion.cascadeSection
+import com.ayashii.kuro.ui.motion.KuroMotion
+import com.ayashii.kuro.ui.motion.KuroMotion.cascadeSection
 import com.ayashii.kuro.ui.theme.Typography
 import com.ayashii.kuro.viewmodel.MusicViewModel
 import kotlinx.coroutines.delay
@@ -277,14 +283,14 @@ fun SearchScreen(
 
     val categories = remember {
         listOf(
-            SearchCategoryItem(R.string.search_cat_music, "Pop Hits", Color(0xFFE4E4E7)),
-            SearchCategoryItem(R.string.search_cat_discover, "New Releases", Color(0xFFA1A1AA)),
-            SearchCategoryItem(R.string.search_cat_charts, "Top Global Charts", Color(0xFFD4D4D8)),
-            SearchCategoryItem(R.string.search_cat_indie, "Indie & Alternative", Color(0xFF71717A)),
-            SearchCategoryItem(R.string.search_cat_kpop, "J-Pop & K-Pop", Color(0xFFB4B4BC)),
-            SearchCategoryItem(R.string.search_cat_made_for_you, "Chill & Lo-Fi", Color(0xFF8E8E96)),
-            SearchCategoryItem(R.string.search_cat_live, "Live Performances", Color(0xFFC4C4CC)),
-            SearchCategoryItem(R.string.search_cat_podcasts, "Acoustic & Unplugged", Color(0xFF63636B))
+            SearchCategoryItem(R.string.search_cat_music, "Pop Hits", Gray200),
+            SearchCategoryItem(R.string.search_cat_discover, "New Releases", Gray400),
+            SearchCategoryItem(R.string.search_cat_charts, "Top Global Charts", Gray300),
+            SearchCategoryItem(R.string.search_cat_indie, "Indie & Alternative", Gray600),
+            SearchCategoryItem(R.string.search_cat_kpop, "J-Pop & K-Pop", Gray300),
+            SearchCategoryItem(R.string.search_cat_made_for_you, "Chill & Lo-Fi", Gray500),
+            SearchCategoryItem(R.string.search_cat_live, "Live Performances", Gray300),
+            SearchCategoryItem(R.string.search_cat_podcasts, "Acoustic & Unplugged", Gray600)
         )
     }
 
@@ -312,8 +318,8 @@ fun SearchScreen(
             AnimatedContent(
                 targetState = isFieldExpanded,
                 transitionSpec = {
-                    (fadeIn(tween(220, easing = KuroMotion.EmphasizedDecelerate)) +
-                        slideInVertically(animationSpec = tween(220, easing = KuroMotion.EmphasizedDecelerate)) { -it / 6 })
+                    (fadeIn(tween(200, easing = KuroMotion.EmphasizedDecelerate)) +
+                        slideInVertically(animationSpec = tween(200, easing = KuroMotion.EmphasizedDecelerate)) { -it / 6 })
                         .togetherWith(
                             fadeOut(tween(150, easing = KuroMotion.EmphasizedAccelerate)) +
                                 slideOutVertically(animationSpec = tween(150, easing = KuroMotion.EmphasizedAccelerate)) { -it / 8 }
@@ -333,7 +339,7 @@ fun SearchScreen(
                                 .fillMaxWidth()
                                 .padding(horizontal = 16.dp, vertical = 4.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            horizontalArrangement = Arrangement.spacedBy(KuroSpacing.md)
                         ) {
                             Row(
                                 modifier = Modifier
@@ -359,7 +365,7 @@ fun SearchScreen(
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                     style = Typography.bodyLarge.copy(
-                                        fontSize = 15.sp,
+                                        fontSize = 14.sp,
                                         lineHeight = 20.sp,
                                         fontWeight = FontWeight.Normal
                                     ),
@@ -367,7 +373,7 @@ fun SearchScreen(
                                 )
                                 IconButton(
                                     onClick = launchVoiceSearch,
-                                    modifier = Modifier.size(36.dp)
+                                    modifier = Modifier.size(48.dp)
                                 ) {
                                     Icon(
                                         imageVector = Icons.Default.Mic,
@@ -438,7 +444,7 @@ fun SearchScreen(
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
                                             style = Typography.bodyLarge.copy(
-                                                fontSize = 15.sp,
+                                                fontSize = 14.sp,
                                                 lineHeight = 20.sp,
                                                 fontWeight = FontWeight.Normal
                                             )
@@ -453,7 +459,7 @@ fun SearchScreen(
                                         },
                                         singleLine = true,
                                         textStyle = Typography.bodyLarge.copy(
-                                            fontSize = 15.sp,
+                                            fontSize = 14.sp,
                                             lineHeight = 20.sp,
                                             fontWeight = FontWeight.Medium,
                                             color = if (searchQuery.isNotEmpty()) focusedTextColor else unfocusedTextColor
@@ -493,7 +499,7 @@ fun SearchScreen(
                                 } else {
                                     IconButton(
                                         onClick = launchVoiceSearch,
-                                        modifier = Modifier.size(36.dp)
+                                        modifier = Modifier.size(48.dp)
                                     ) {
                                         Icon(
                                             imageVector = Icons.Default.Mic,
@@ -526,16 +532,17 @@ fun SearchScreen(
                                     }
                                     Box(
                                         modifier = Modifier
-                                            .clip(RoundedCornerShape(8.dp))
-                                            .background(chipBg)
-                                            .border(1.dp, chipBorder, RoundedCornerShape(8.dp))
                                             .clickable {
                                                 selectedFilterChip = chip
                                                 focusManager.clearFocus()
                                                 keyboardController?.hide()
                                                 viewModel.searchWithFilter(searchQuery, chip)
                                             }
-                                            .padding(horizontal = 14.dp, vertical = 7.dp),
+                                            .padding(vertical = KuroSpacing.xs)
+                                            .clip(RoundedCornerShape(KuroRadius.full))
+                                            .background(chipBg)
+                                            .border(1.dp, chipBorder, RoundedCornerShape(KuroRadius.full))
+                                            .padding(horizontal = KuroSpacing.md, vertical = KuroSpacing.sm),
                                         contentAlignment = Alignment.Center
                                     ) {
                                         Text(
@@ -564,8 +571,8 @@ fun SearchScreen(
             AnimatedContent(
                 targetState = bodyMode,
                 transitionSpec = {
-                    (fadeIn(tween(220, easing = KuroMotion.EmphasizedDecelerate)) +
-                        slideInVertically(animationSpec = tween(220, easing = KuroMotion.EmphasizedDecelerate)) { it / 18 })
+                    (fadeIn(tween(200, easing = KuroMotion.EmphasizedDecelerate)) +
+                        slideInVertically(animationSpec = tween(200, easing = KuroMotion.EmphasizedDecelerate)) { it / 18 })
                         .togetherWith(
                             fadeOut(tween(150, easing = KuroMotion.EmphasizedAccelerate))
                         )
@@ -625,7 +632,7 @@ fun SearchScreen(
                                                 viewModel.recordSearchQuery(suggestion)
                                                 viewModel.searchWithFilter(suggestion, selectedFilterChip)
                                             }
-                                            .padding(horizontal = 18.dp, vertical = 11.dp),
+                                            .padding(horizontal = KuroSpacing.lg, vertical = KuroSpacing.md),
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
                                         Icon(
@@ -637,7 +644,7 @@ fun SearchScreen(
                                         Spacer(modifier = Modifier.width(16.dp))
                                         Text(
                                             text = suggestion,
-                                            style = Typography.bodyLarge.copy(fontSize = 15.sp, fontWeight = FontWeight.Medium),
+                                            style = Typography.bodyLarge.copy(fontSize = 14.sp, fontWeight = FontWeight.Medium),
                                             color = colors.textPrimary,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
@@ -657,21 +664,8 @@ fun SearchScreen(
                                 }
                             }
 
-                            if (isSearching) {
-                                item {
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(vertical = 32.dp),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        CircularProgressIndicator(
-                                            color = colors.accent,
-                                            strokeWidth = 3.dp,
-                                            modifier = Modifier.size(34.dp)
-                                        )
-                                    }
-                                }
+                            if (isSearching && searchResults.isEmpty()) {
+                                item { SearchResultsSkeleton() }
                             }
 
                             if (searchResults.isNotEmpty()) {
@@ -748,13 +742,13 @@ fun SearchScreen(
                                             contentScale = ContentScale.Crop
                                         )
 
-                                        Spacer(modifier = Modifier.width(14.dp))
+                                        Spacer(modifier = Modifier.width(KuroSpacing.md))
 
                                         Column(modifier = Modifier.weight(1f)) {
                                             Text(
                                                 text = track.title,
                                                 style = Typography.titleMedium.copy(
-                                                    fontSize = 15.sp,
+                                                    fontSize = 14.sp,
                                                     lineHeight = 20.sp,
                                                     fontWeight = FontWeight.Bold,
                                                     color = if (isCurrent) colors.accent else colors.textPrimary
@@ -772,7 +766,7 @@ fun SearchScreen(
                                             Text(
                                                 text = subtitleLabel,
                                                 style = Typography.bodyMedium.copy(
-                                                    fontSize = 13.sp,
+                                                    fontSize = 12.sp,
                                                     lineHeight = 18.sp
                                                 ),
                                                 color = colors.textMuted,
@@ -785,7 +779,7 @@ fun SearchScreen(
 
                                         IconButton(
                                             onClick = { trackForOptionsId = track.id },
-                                            modifier = Modifier.size(36.dp)
+                                            modifier = Modifier.size(48.dp)
                                         ) {
                                             Icon(
                                                 imageVector = Icons.Default.MoreVert,
@@ -879,11 +873,11 @@ fun SearchScreen(
                                             modifier = Modifier.size(20.dp)
                                         )
 
-                                        Spacer(modifier = Modifier.width(14.dp))
+                                        Spacer(modifier = Modifier.width(KuroSpacing.md))
 
                                         Text(
                                             text = recentQuery,
-                                            style = Typography.bodyLarge.copy(fontSize = 15.sp, fontWeight = FontWeight.Medium),
+                                            style = Typography.bodyLarge.copy(fontSize = 14.sp, fontWeight = FontWeight.Medium),
                                             color = colors.textPrimary,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
@@ -912,14 +906,14 @@ fun SearchScreen(
                                     ) {
                                         Box(
                                             modifier = Modifier
-                                                .clip(RoundedCornerShape(20.dp))
-                                                .border(BorderStroke(1.dp, colors.border), RoundedCornerShape(20.dp))
+                                                .clip(RoundedCornerShape(16.dp))
+                                                .border(BorderStroke(1.dp, colors.border), RoundedCornerShape(16.dp))
                                                 .clickable { viewModel.clearRecentSearches() }
                                                 .padding(horizontal = 24.dp, vertical = 9.dp)
                                         ) {
                                             Text(
                                                 text = stringResource(R.string.search_clear_recents),
-                                                style = Typography.labelMedium.copy(fontSize = 13.sp, fontWeight = FontWeight.Bold),
+                                                style = Typography.labelMedium.copy(fontSize = 12.sp, fontWeight = FontWeight.Bold),
                                                 color = colors.textPrimary
                                             )
                                         }
@@ -954,10 +948,10 @@ fun SearchScreen(
                             item {
                                 Spacer(modifier = Modifier.height(8.dp))
                                 val exploreCards = listOf(
-                                    Triple(Icons.Outlined.NewReleases, "New releases", "New Releases 2026"),
-                                    Triple(Icons.Outlined.TrendingUp, "Charts", "Top Global Charts 2026"),
-                                    Triple(Icons.Outlined.Mood, "Moods & genres", "Moods and Genres Mix"),
-                                    Triple(Icons.Default.Shuffle, "Quick shuffle", "")
+                                    Triple(Icons.Outlined.NewReleases, stringResource(R.string.search_tile_new_releases), "New Releases 2026"),
+                                    Triple(Icons.Outlined.TrendingUp, stringResource(R.string.search_tile_charts), "Top Global Charts 2026"),
+                                    Triple(Icons.Outlined.Mood, stringResource(R.string.search_tile_moods_genres), "Moods and Genres Mix"),
+                                    Triple(Icons.Default.Shuffle, stringResource(R.string.search_tile_quick_shuffle), "")
                                 )
                                 Column(
                                     verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -974,9 +968,9 @@ fun SearchScreen(
                                                 Row(
                                                     modifier = Modifier
                                                         .weight(1f)
-                                                        .clip(RoundedCornerShape(10.dp))
+                                                        .clip(RoundedCornerShape(12.dp))
                                                         .background(if (colors.isDark) PureWhite.copy(alpha = 0.08f) else colors.card)
-                                                        .border(1.dp, colors.border.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
+                                                        .border(1.dp, colors.border.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
                                                         .clickable {
                                                             if (queryTarget.isBlank()) {
                                                                 val pool = (favorites + recentlyPlayed + trendingTracks).distinctBy { it.id }
@@ -1008,7 +1002,7 @@ fun SearchScreen(
                                                     Spacer(modifier = Modifier.width(10.dp))
                                                     Text(
                                                         text = label,
-                                                        style = Typography.labelLarge.copy(fontSize = 13.sp, fontWeight = FontWeight.SemiBold),
+                                                        style = Typography.labelLarge.copy(fontSize = 12.sp, fontWeight = FontWeight.SemiBold),
                                                         color = colors.textPrimary,
                                                         maxLines = 1,
                                                         overflow = TextOverflow.Ellipsis
@@ -1024,7 +1018,7 @@ fun SearchScreen(
                                 item {
                                     Spacer(modifier = Modifier.height(18.dp))
                                     Text(
-                                        text = "Recent searches",
+                                        text = stringResource(R.string.search_recent_searches),
                                         style = Typography.titleMedium.copy(fontSize = 16.sp, fontWeight = FontWeight.Bold),
                                         color = colors.textPrimary,
                                         modifier = Modifier.padding(bottom = 8.dp)
@@ -1053,7 +1047,7 @@ fun SearchScreen(
                                             tint = colors.textMuted,
                                             modifier = Modifier.size(19.dp)
                                         )
-                                        Spacer(modifier = Modifier.width(14.dp))
+                                        Spacer(modifier = Modifier.width(KuroSpacing.md))
                                         Text(
                                             text = recentQuery,
                                             style = Typography.bodyMedium.copy(fontSize = 14.sp, fontWeight = FontWeight.Medium),
@@ -1093,7 +1087,7 @@ fun SearchScreen(
                                     categories.chunked(2).forEach { rowCategories ->
                                         Row(
                                             modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                            horizontalArrangement = Arrangement.spacedBy(KuroSpacing.md)
                                         ) {
                                             rowCategories.forEach { category ->
                                                 Row(
@@ -1185,13 +1179,13 @@ fun SearchScreen(
         AnimatedVisibility(
             visible = activeBrowseDetails != null,
             enter = slideInVertically(
-                animationSpec = tween(260, easing = KuroMotion.EmphasizedDecelerate),
+                animationSpec = tween(300, easing = KuroMotion.EmphasizedDecelerate),
                 initialOffsetY = { it }
             ) + fadeIn(tween(200)),
             exit = slideOutVertically(
-                animationSpec = tween(220, easing = KuroMotion.EmphasizedAccelerate),
+                animationSpec = tween(200, easing = KuroMotion.EmphasizedAccelerate),
                 targetOffsetY = { it }
-            ) + fadeOut(tween(160))
+            ) + fadeOut(tween(150))
         ) {
             activeBrowseDetails?.let { details ->
                 PlaylistDetailSheet(
@@ -1295,28 +1289,24 @@ private fun YtmTopResultCard(
         val tint = lerp(colors.card, dominant, if (colors.isDark) 0.28f else 0.14f)
         Brush.verticalGradient(listOf(tint, colors.card))
     }
-    val thumbShape = if (track.isArtistProfile) CircleShape else RoundedCornerShape(10.dp)
+    val thumbShape = if (track.isArtistProfile) CircleShape else RoundedCornerShape(12.dp)
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 16.dp, vertical = 8.dp)
-            .clip(RoundedCornerShape(14.dp))
+            .clip(RoundedCornerShape(12.dp))
             .background(cardGradient)
-            .border(1.dp, colors.border.copy(alpha = 0.55f), RoundedCornerShape(14.dp))
+            .border(1.dp, colors.border.copy(alpha = 0.55f), RoundedCornerShape(12.dp))
             .clickable(onClick = onPlayClick)
-            .padding(14.dp)
+            .padding(KuroSpacing.lg)
     ) {
         Text(
-            text = "TOP RESULT",
-            style = Typography.labelSmall.copy(
-                fontSize = 10.sp,
-                letterSpacing = 0.9.sp,
-                fontWeight = FontWeight.Bold
-            ),
+            text = stringResource(R.string.search_top_result),
+            style = Typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
             color = colors.textMuted
         )
-        Spacer(modifier = Modifier.height(10.dp))
+        Spacer(modifier = Modifier.height(KuroSpacing.md))
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically
@@ -1330,11 +1320,11 @@ private fun YtmTopResultCard(
                     .clip(thumbShape)
                     .background(colors.surface)
             )
-            Spacer(modifier = Modifier.width(14.dp))
+            Spacer(modifier = Modifier.width(KuroSpacing.md))
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = track.title,
-                    style = Typography.titleLarge.copy(fontSize = 19.sp, fontWeight = FontWeight.ExtraBold),
+                    style = Typography.titleLarge,
                     color = if (isPlaying) colors.accent else colors.textPrimary,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis
@@ -1348,7 +1338,7 @@ private fun YtmTopResultCard(
                 }
                 Text(
                     text = typeLabel,
-                    style = Typography.bodySmall.copy(fontSize = 13.sp),
+                    style = Typography.bodySmall.copy(fontSize = 12.sp),
                     color = colors.textMuted,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
@@ -1356,7 +1346,7 @@ private fun YtmTopResultCard(
             }
             IconButton(
                 onClick = onMoreClick,
-                modifier = Modifier.size(34.dp)
+                modifier = Modifier.size(48.dp)
             ) {
                 Icon(
                     imageVector = Icons.Default.MoreVert,
@@ -1366,16 +1356,16 @@ private fun YtmTopResultCard(
                 )
             }
         }
-        Spacer(modifier = Modifier.height(14.dp))
+        Spacer(modifier = Modifier.height(KuroSpacing.lg))
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
+            horizontalArrangement = Arrangement.spacedBy(KuroSpacing.md)
         ) {
             Row(
                 modifier = Modifier
                     .weight(1f)
-                    .height(38.dp)
-                    .clip(RoundedCornerShape(19.dp))
+                    .height(48.dp)
+                    .clip(RoundedCornerShape(16.dp))
                     .background(colors.accent)
                     .clickable(onClick = onPlayClick),
                 horizontalArrangement = Arrangement.Center,
@@ -1389,7 +1379,7 @@ private fun YtmTopResultCard(
                 )
                 Spacer(modifier = Modifier.width(6.dp))
                 Text(
-                    text = if (track.isCollection || track.isArtistProfile) "Open" else "Play",
+                    text = stringResource(if (track.isCollection || track.isArtistProfile) R.string.search_action_open else R.string.search_action_play),
                     style = Typography.labelLarge.copy(fontWeight = FontWeight.Bold),
                     color = colors.background
                 )
@@ -1397,10 +1387,10 @@ private fun YtmTopResultCard(
             Row(
                 modifier = Modifier
                     .weight(1f)
-                    .height(38.dp)
-                    .clip(RoundedCornerShape(19.dp))
+                    .height(48.dp)
+                    .clip(RoundedCornerShape(16.dp))
                     .background(if (colors.isDark) PureWhite.copy(alpha = 0.12f) else colors.surface)
-                    .border(1.dp, colors.border.copy(alpha = 0.5f), RoundedCornerShape(19.dp))
+                    .border(1.dp, colors.border.copy(alpha = 0.5f), RoundedCornerShape(16.dp))
                     .clickable(onClick = onRadioOrSaveClick),
                 horizontalArrangement = Arrangement.Center,
                 verticalAlignment = Alignment.CenterVertically
@@ -1413,10 +1403,50 @@ private fun YtmTopResultCard(
                 )
                 Spacer(modifier = Modifier.width(6.dp))
                 Text(
-                    text = if (track.isCollection || track.isArtistProfile) "Browse" else "Radio",
+                    text = stringResource(if (track.isCollection || track.isArtistProfile) R.string.search_action_browse else R.string.search_action_radio),
                     style = Typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
                     color = colors.textPrimary
                 )
+            }
+        }
+    }
+}
+
+/** Skeleton berbentuk daftar hasil (pengganti spinner layar penuh). */
+@Composable
+private fun SearchResultsSkeleton() {
+    val colors = KuroAppTheme.colors
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = KuroSpacing.lg, vertical = KuroSpacing.md),
+        verticalArrangement = Arrangement.spacedBy(KuroSpacing.lg)
+    ) {
+        repeat(6) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(RoundedCornerShape(KuroRadius.lg))
+                        .background(colors.card)
+                )
+                Spacer(modifier = Modifier.width(KuroSpacing.md))
+                Column(verticalArrangement = Arrangement.spacedBy(KuroSpacing.sm)) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(0.62f)
+                            .height(14.dp)
+                            .clip(RoundedCornerShape(KuroRadius.sm))
+                            .background(colors.card)
+                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(0.4f)
+                            .height(12.dp)
+                            .clip(RoundedCornerShape(KuroRadius.sm))
+                            .background(colors.card)
+                    )
+                }
             }
         }
     }

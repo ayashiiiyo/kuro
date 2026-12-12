@@ -111,7 +111,7 @@ import com.ayashii.kuro.ui.screens.SearchScreen
 import com.ayashii.kuro.ui.theme.KuroAppTheme
 import com.ayashii.kuro.ui.theme.KuroRadius
 import com.ayashii.kuro.ui.theme.KuroSpacing
-import com.ayashii.kuro.ui.theme.KuroMotion as ThemeKuroMotion
+import com.ayashii.kuro.ui.motion.KuroMotion as ThemeKuroMotion
 import com.ayashii.kuro.ui.theme.KuroTheme
 import com.ayashii.kuro.viewmodel.MusicViewModel
 import kotlinx.coroutines.flow.collectLatest

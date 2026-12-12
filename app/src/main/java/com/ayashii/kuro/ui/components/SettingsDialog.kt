@@ -278,7 +278,7 @@ fun SettingsDialog(
                                     Text(
                                         text = stringResource(R.string.settings_cache_clear),
                                         style = Typography.labelSmall,
-                                        fontSize = 11.sp,
+                                        fontSize = 12.sp,
                                         fontWeight = FontWeight.SemiBold,
                                         color = colors.textPrimary
                                     )
@@ -338,7 +338,7 @@ fun SettingsDialog(
                                         Text(
                                             text = label,
                                             style = Typography.labelSmall,
-                                            fontSize = 11.sp,
+                                            fontSize = 12.sp,
                                             fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                                             color = if (selected) colors.background else colors.textSecondary
                                         )
@@ -454,7 +454,7 @@ fun SettingsDialog(
                                     Text(
                                         text = if (isCheckingUpdate) "…" else stringResource(R.string.settings_update_check),
                                         style = Typography.labelSmall,
-                                        fontSize = 11.sp,
+                                        fontSize = 12.sp,
                                         fontWeight = FontWeight.SemiBold,
                                         color = colors.textPrimary
                                     )
@@ -472,14 +472,14 @@ fun SettingsDialog(
                         Text(
                             text = "Kuro v${BuildConfig.VERSION_NAME} • Media3 & Jetpack Compose",
                             style = Typography.labelSmall,
-                            fontSize = 11.sp,
+                            fontSize = 12.sp,
                             color = colors.textSecondary
                         )
                         Spacer(modifier = Modifier.height(2.dp))
                         Text(
                             text = stringResource(R.string.settings_about_desc),
                             style = Typography.labelSmall,
-                            fontSize = 10.sp,
+                            fontSize = 12.sp,
                             color = colors.textMuted
                         )
                     }
@@ -514,12 +514,12 @@ fun SettingsDialog(
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(14.dp))
+                                .clip(RoundedCornerShape(12.dp))
                                 .background(if (isSelected) colors.card else Color.Transparent)
                                 .border(
                                     1.dp,
                                     if (isSelected) colors.accent else colors.border,
-                                    RoundedCornerShape(14.dp)
+                                    RoundedCornerShape(12.dp)
                                 )
                         ) {
                             Row(
@@ -566,12 +566,12 @@ fun SettingsDialog(
                                         Row(
                                             modifier = Modifier
                                                 .fillMaxWidth()
-                                                .clip(RoundedCornerShape(10.dp))
+                                                .clip(RoundedCornerShape(12.dp))
                                                 .background(if (isSubSelected) colors.surface else Color.Transparent)
                                                 .border(
                                                     1.dp,
                                                     if (isSubSelected) colors.accent.copy(alpha = 0.85f) else colors.border.copy(alpha = 0.45f),
-                                                    RoundedCornerShape(10.dp)
+                                                    RoundedCornerShape(12.dp)
                                                 )
                                                 .clickable { settingsManager.setAudioSubQuality(sub) }
                                                 .padding(horizontal = 10.dp, vertical = 8.dp),
@@ -802,9 +802,9 @@ private fun SettingsSectionHeader(text: String) {
     Text(
         text = text,
         style = Typography.labelSmall,
-        fontSize = 11.sp,
+        fontSize = 12.sp,
         fontWeight = FontWeight.SemiBold,
-        letterSpacing = 1.1.sp,
+        letterSpacing = 0.sp,
         color = colors.textMuted,
         modifier = Modifier.padding(start = 8.dp, bottom = 8.dp)
     )
@@ -818,9 +818,9 @@ private fun SettingsGroupCard(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(20.dp))
+            .clip(RoundedCornerShape(16.dp))
             .background(colors.card)
-            .border(1.dp, colors.border.copy(alpha = 0.6f), RoundedCornerShape(20.dp)),
+            .border(1.dp, colors.border.copy(alpha = 0.6f), RoundedCornerShape(16.dp)),
         content = content
     )
 }
@@ -841,7 +841,7 @@ private fun SettingsIconBadge(icon: ImageVector) {
     Box(
         modifier = Modifier
             .size(36.dp)
-            .clip(RoundedCornerShape(10.dp))
+            .clip(RoundedCornerShape(12.dp))
             .background(colors.surface),
         contentAlignment = Alignment.Center
     ) {

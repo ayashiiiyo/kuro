@@ -141,7 +141,7 @@ private const val ALPHA_SUNG = 0.3f
 private const val SCALE_INACTIVE = 0.94f
 private const val ALPHA_UNSYNCED = 0.95f
 
-private const val LINE_FADE_MS = 320
+private const val LINE_FADE_MS = 300
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -388,7 +388,7 @@ fun FullScreenLyricsSheet(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(horizontal = 20.dp)
+                .padding(horizontal = 16.dp)
         ) {
             Column(
                 modifier = Modifier
@@ -446,7 +446,7 @@ fun FullScreenLyricsSheet(
                 ) {
                     IconButton(
                         onClick = onDismiss,
-                        modifier = Modifier.size(40.dp)
+                        modifier = Modifier.size(48.dp)
                     ) {
                         Icon(
                             imageVector = Icons.Default.KeyboardArrowDown,
@@ -464,7 +464,7 @@ fun FullScreenLyricsSheet(
                     ) {
                         Text(
                             text = track.title,
-                            style = Typography.titleMedium.copy(fontSize = 15.sp, fontWeight = FontWeight.Bold),
+                            style = Typography.titleMedium.copy(fontSize = 14.sp, fontWeight = FontWeight.Bold),
                             color = Color.White,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
@@ -642,8 +642,8 @@ fun FullScreenLyricsSheet(
                 )
                 AnimatedVisibility(
                     visible = showTranslation,
-                    enter = fadeIn(tween(220)) + expandHorizontally(tween(260)),
-                    exit = fadeOut(tween(140)) + shrinkHorizontally(tween(200))
+                    enter = fadeIn(tween(200)) + expandHorizontally(tween(300)),
+                    exit = fadeOut(tween(150)) + shrinkHorizontally(tween(200))
                 ) {
                     ActionChip(
                         label = currentLyricsLanguage.displayName.substringBefore(" ("),
@@ -733,7 +733,7 @@ private fun LyricRow(
         Text(
             text = line.text,
             fontSize = (if (isSynced) LINE_FONT_SP else UNSYNCED_FONT_SP).sp,
-            fontWeight = if (isSynced) FontWeight.ExtraBold else FontWeight.SemiBold,
+            fontWeight = if (isSynced) FontWeight.Bold else FontWeight.SemiBold,
             color = Color.White,
             lineHeight = (if (isSynced) LINE_HEIGHT_SP else UNSYNCED_HEIGHT_SP).sp,
             textAlign = TextAlign.Start,
@@ -767,17 +767,17 @@ private fun ActionChip(
 ) {
     val bg by animateColorAsState(
         targetValue = if (isActive) Color.White else Color.White.copy(alpha = 0.16f),
-        animationSpec = tween(180),
+        animationSpec = tween(200),
         label = "chip_bg"
     )
     val fg by animateColorAsState(
         targetValue = if (isActive) Color.Black else Color.White,
-        animationSpec = tween(180),
+        animationSpec = tween(200),
         label = "chip_fg"
     )
     Row(
         modifier = Modifier
-            .clip(RoundedCornerShape(20.dp))
+            .clip(RoundedCornerShape(16.dp))
             .background(bg)
             .clickable { onClick() }
             .padding(horizontal = if (label.isEmpty()) 12.dp else 14.dp, vertical = 8.dp),
@@ -818,7 +818,7 @@ private fun LyricsSeekBar(
     val shown = (scrub ?: progress).coerceIn(0f, 1f)
     val thumbSize by animateDpAsState(
         targetValue = if (scrub != null) 16.dp else 12.dp,
-        animationSpec = tween(120),
+        animationSpec = tween(150),
         label = "seek_thumb"
     )
     val thumbPx = with(density) { thumbSize.toPx() }
@@ -1015,7 +1015,7 @@ private fun IntroDots(visible: Boolean) {
         modifier = Modifier
             .fillMaxWidth()
             .height(40.dp)
-            .padding(horizontal = 20.dp)
+            .padding(horizontal = 16.dp)
             .graphicsLayer { alpha = dotsAlpha },
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically

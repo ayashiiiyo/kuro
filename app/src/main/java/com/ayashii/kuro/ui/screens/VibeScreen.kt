@@ -152,7 +152,7 @@ fun VibeScreen(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 20.dp)
+                    .padding(horizontal = 16.dp)
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -166,7 +166,7 @@ fun VibeScreen(
                     )
                     Text(
                         text = stringResource(R.string.vibe_title),
-                        style = Typography.headlineLarge.copy(fontSize = 26.sp, fontWeight = FontWeight.Bold),
+                        style = Typography.headlineLarge.copy(fontSize = 24.sp, fontWeight = FontWeight.Bold),
                         color = colors.textPrimary
                     )
                 }
@@ -191,12 +191,12 @@ fun VibeScreen(
                     val isSelected = selectedMoodIndex == idx
                     Box(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(20.dp))
+                            .clip(RoundedCornerShape(16.dp))
                             .background(if (isSelected) colors.accent else colors.card)
                             .border(
                                 1.dp,
                                 if (isSelected) colors.accent else colors.border,
-                                RoundedCornerShape(20.dp)
+                                RoundedCornerShape(16.dp)
                             )
                             .clickable {
                                 selectedMoodIndex = idx
@@ -232,51 +232,30 @@ fun VibeScreen(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 20.dp)
-                    .clip(RoundedCornerShape(22.dp))
+                    .padding(horizontal = 16.dp)
+                    .clip(RoundedCornerShape(16.dp))
                     .background(heroGradient)
                     .border(
                         1.dp,
                         androidx.compose.ui.graphics.lerp(colors.border, dominantColor, 0.4f),
-                        RoundedCornerShape(22.dp)
+                        RoundedCornerShape(16.dp)
                     )
                     .clickable {
                         if (candidatePool.isNotEmpty()) {
                             viewModel.playTrack(candidatePool.first(), candidatePool)
                         }
                     }
-                    .padding(20.dp)
+                    .padding(16.dp)
             ) {
                 Column(modifier = Modifier.fillMaxWidth()) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        horizontalArrangement = Arrangement.End,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(999.dp))
-                                .background(colors.background.copy(alpha = 0.55f))
-                                .padding(horizontal = 10.dp, vertical = 4.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Outlined.GraphicEq,
-                                contentDescription = null,
-                                tint = colors.textPrimary,
-                                modifier = Modifier.size(14.dp)
-                            )
-                            Text(
-                                text = stringResource(R.string.vibe_engine_badge),
-                                style = Typography.labelSmall.copy(fontSize = 10.sp),
-                                color = colors.textPrimary
-                            )
-                        }
-
                         Box(
                             modifier = Modifier
-                                .size(40.dp)
+                                .size(48.dp)
                                 .clip(CircleShape)
                                 .background(colors.accent)
                                 .clickable {
@@ -300,7 +279,7 @@ fun VibeScreen(
 
                     Text(
                         text = stringResource(R.string.vibe_start_mix),
-                        style = Typography.headlineMedium.copy(fontSize = 21.sp, fontWeight = FontWeight.Bold),
+                        style = Typography.headlineMedium.copy(fontSize = 20.sp, fontWeight = FontWeight.Bold),
                         color = colors.textPrimary
                     )
                     Spacer(modifier = Modifier.height(4.dp))
@@ -345,7 +324,7 @@ fun VibeScreen(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 20.dp)
+                    .padding(horizontal = 16.dp)
             ) {
                 ListeningStatsDiagram(
                     totalPlays = totalPlays,
@@ -361,7 +340,7 @@ fun VibeScreen(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 20.dp, vertical = 24.dp),
+                        .padding(horizontal = 16.dp, vertical = 24.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
                     CircularProgressIndicator(
@@ -375,9 +354,9 @@ fun VibeScreen(
             item(key = "vibe_tracks_header") {
                 Text(
                     text = stringResource(R.string.vibe_heavy_rotation),
-                    style = Typography.titleLarge.copy(fontSize = 19.sp, fontWeight = FontWeight.Bold),
+                    style = Typography.titleLarge,
                     color = colors.textPrimary,
-                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp)
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
                 )
             }
 

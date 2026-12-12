@@ -56,6 +56,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -63,6 +64,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
+import com.ayashii.kuro.R
 import com.ayashii.kuro.data.model.Track
 import com.ayashii.kuro.ui.theme.KuroAppTheme
 import com.ayashii.kuro.ui.theme.Typography
@@ -118,14 +120,14 @@ fun CommentsBottomSheet(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 18.dp, vertical = 8.dp),
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
-                        text = "Comments",
-                        style = Typography.titleLarge.copy(fontSize = 19.sp, fontWeight = FontWeight.Bold),
+                        text = stringResource(R.string.comments_title),
+                        style = Typography.titleLarge,
                         color = colors.textPrimary
                     )
                     if (commentsResult.commentCountText.isNotBlank()) {
@@ -152,7 +154,7 @@ fun CommentsBottomSheet(
                     Spacer(modifier = Modifier.width(4.dp))
                     IconButton(
                         onClick = onDismiss,
-                        modifier = Modifier.size(34.dp)
+                        modifier = Modifier.size(48.dp)
                     ) {
                         Icon(
                             imageVector = Icons.Default.Close,
@@ -182,7 +184,7 @@ fun CommentsBottomSheet(
                         modifier = Modifier.weight(1f)
                     )
                     Text(
-                        text = "Dismiss",
+                        text = stringResource(R.string.action_dismiss),
                         style = Typography.labelSmall.copy(fontWeight = FontWeight.Bold),
                         color = colors.accent,
                         modifier = Modifier
@@ -226,7 +228,7 @@ fun CommentsBottomSheet(
                         )
                         Spacer(modifier = Modifier.height(10.dp))
                         Text(
-                            text = "No comments available for this track.",
+                            text = stringResource(R.string.comments_empty),
                             style = Typography.bodyMedium,
                             color = colors.textMuted
                         )
@@ -239,7 +241,7 @@ fun CommentsBottomSheet(
                                 .padding(horizontal = 16.dp, vertical = 7.dp)
                         ) {
                             Text(
-                                text = "Retry",
+                                text = stringResource(R.string.action_retry),
                                 style = Typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
                                 color = colors.textPrimary
                             )
@@ -249,7 +251,7 @@ fun CommentsBottomSheet(
                     LazyColumn(
                         modifier = Modifier.fillMaxWidth(),
                         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-                        verticalArrangement = Arrangement.spacedBy(14.dp)
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         items(commentsResult.comments, key = { it.id }) { comment ->
                             val isLikedLocal = comment.id in likedCommentIds
@@ -301,7 +303,7 @@ fun CommentsBottomSheet(
                                         if (comment.publishedTimeText.isNotBlank()) {
                                             Text(
                                                 text = "• ${comment.publishedTimeText}",
-                                                style = Typography.labelSmall.copy(fontSize = 11.sp),
+                                                style = Typography.labelSmall.copy(fontSize = 12.sp),
                                                 color = colors.textMuted,
                                                 maxLines = 1
                                             )
@@ -347,7 +349,7 @@ fun CommentsBottomSheet(
                                             if (comment.likeCountText.isNotBlank() || isLikedLocal) {
                                                 Text(
                                                     text = if (isLikedLocal && comment.likeCountText.isBlank()) "1" else comment.likeCountText,
-                                                    style = Typography.labelSmall.copy(fontSize = 11.sp),
+                                                    style = Typography.labelSmall.copy(fontSize = 12.sp),
                                                     color = if (isLikedLocal) colors.textPrimary else colors.textMuted
                                                 )
                                             }
@@ -396,10 +398,10 @@ fun CommentsBottomSheet(
                                 if (ok) {
                                     commentDraft = ""
                                     statusBanner = "Comment posted to YouTube."
-                                    Toast.makeText(context, "Comment posted", Toast.LENGTH_SHORT).show()
+                                    Toast.makeText(context, context.getString(R.string.comments_posted), Toast.LENGTH_SHORT).show()
                                 } else {
                                     statusBanner = "Could not post comment (comments may be restricted on this official audio track)."
-                                    Toast.makeText(context, "Could not post comment on this track", Toast.LENGTH_SHORT).show()
+                                    Toast.makeText(context, context.getString(R.string.comments_post_failed), Toast.LENGTH_SHORT).show()
                                 }
                             }
                         }
@@ -408,15 +410,15 @@ fun CommentsBottomSheet(
                     Box(
                         modifier = Modifier
                             .weight(1f)
-                            .clip(RoundedCornerShape(20.dp))
+                            .clip(RoundedCornerShape(16.dp))
                             .background(colors.card)
-                            .border(1.dp, colors.border, RoundedCornerShape(20.dp))
+                            .border(1.dp, colors.border, RoundedCornerShape(16.dp))
                             .padding(horizontal = 14.dp, vertical = 10.dp),
                         contentAlignment = Alignment.CenterStart
                     ) {
                         if (commentDraft.isEmpty()) {
                             Text(
-                                text = "Add a comment as ${currentAccount?.name ?: "You"}…",
+                                text = stringResource(R.string.comments_add_as, currentAccount?.name ?: stringResource(R.string.comments_you)),
                                 style = Typography.bodyMedium.copy(fontSize = 14.sp),
                                 color = colors.textMuted,
                                 maxLines = 1,

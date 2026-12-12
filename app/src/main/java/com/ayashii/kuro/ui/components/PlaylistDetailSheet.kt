@@ -62,6 +62,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.res.stringResource
 import com.ayashii.kuro.R
 import com.ayashii.kuro.data.model.PlaylistBrowseDetails
 import com.ayashii.kuro.data.model.Track
@@ -152,7 +154,7 @@ fun PlaylistDetailSheet(
             ) {
                 IconButton(
                     onClick = onDismiss,
-                    modifier = Modifier.size(40.dp)
+                    modifier = Modifier.size(48.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Default.ArrowBack,
@@ -213,15 +215,15 @@ fun PlaylistDetailSheet(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 20.dp, vertical = 8.dp),
+                            .padding(horizontal = 16.dp, vertical = 8.dp),
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
                         Box(
                             modifier = Modifier
                                 .size(196.dp)
-                                .clip(RoundedCornerShape(12.dp))
+                                .clip(RoundedCornerShape(16.dp))
                                 .background(colors.card)
-                                .border(1.dp, colors.border.copy(alpha = 0.5f), RoundedCornerShape(12.dp)),
+                                .border(1.dp, colors.border.copy(alpha = 0.5f), RoundedCornerShape(16.dp)),
                             contentAlignment = Alignment.Center
                         ) {
                             if (heroThumb.isNotBlank()) {
@@ -238,10 +240,7 @@ fun PlaylistDetailSheet(
 
                         Text(
                             text = details.title,
-                            style = Typography.headlineMedium.copy(
-                                fontSize = 24.sp,
-                                fontWeight = FontWeight.ExtraBold
-                            ),
+                            style = Typography.headlineMedium,
                             color = colors.textPrimary,
                             textAlign = TextAlign.Center,
                             maxLines = 2,
@@ -256,13 +255,13 @@ fun PlaylistDetailSheet(
                             }
                             if (details.tracks.isNotEmpty()) {
                                 if (isNotEmpty()) append(" • ")
-                                append("${details.tracks.size} songs")
+                                append(stringResource(R.string.common_song_count, details.tracks.size))
                             }
                         }
                         if (metaText.isNotBlank()) {
                             Text(
                                 text = metaText,
-                                style = Typography.bodySmall.copy(fontSize = 13.sp),
+                                style = Typography.bodySmall.copy(fontSize = 12.sp),
                                 color = colors.textMuted,
                                 textAlign = TextAlign.Center,
                                 maxLines = 2,
@@ -285,13 +284,15 @@ fun PlaylistDetailSheet(
                         Spacer(modifier = Modifier.height(18.dp))
 
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(14.dp, Alignment.CenterHorizontally),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .alpha(if (details.tracks.isEmpty()) 0.4f else 1f),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterHorizontally),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Box(
                                 modifier = Modifier
-                                    .size(44.dp)
+                                    .size(48.dp)
                                     .clip(CircleShape)
                                     .background(colors.card)
                                     .border(1.dp, colors.border, CircleShape)
@@ -314,7 +315,7 @@ fun PlaylistDetailSheet(
 
                             Box(
                                 modifier = Modifier
-                                    .size(44.dp)
+                                    .size(48.dp)
                                     .clip(CircleShape)
                                     .background(if (isSavedToLibrary) colors.accent else colors.card)
                                     .border(1.dp, colors.border, CircleShape)
@@ -357,7 +358,7 @@ fun PlaylistDetailSheet(
 
                             Box(
                                 modifier = Modifier
-                                    .size(44.dp)
+                                    .size(48.dp)
                                     .clip(CircleShape)
                                     .background(colors.card)
                                     .border(1.dp, colors.border, CircleShape)
@@ -381,7 +382,7 @@ fun PlaylistDetailSheet(
 
                             Box(
                                 modifier = Modifier
-                                    .size(44.dp)
+                                    .size(48.dp)
                                     .clip(CircleShape)
                                     .background(colors.card)
                                     .border(1.dp, colors.border, CircleShape)
@@ -509,7 +510,7 @@ fun PlaylistDetailSheet(
                                 Text(
                                     text = track.title,
                                     style = Typography.titleSmall.copy(
-                                        fontSize = 15.sp,
+                                        fontSize = 14.sp,
                                         fontWeight = FontWeight.SemiBold
                                     ),
                                     color = if (isPlaying) colors.accent else colors.textPrimary,

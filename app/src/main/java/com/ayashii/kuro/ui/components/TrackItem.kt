@@ -75,6 +75,7 @@ import com.ayashii.kuro.ui.motion.KuroMotion
 import com.ayashii.kuro.ui.motion.rememberKuroHaptics
 import com.ayashii.kuro.ui.theme.KuroAppTheme
 import com.ayashii.kuro.ui.theme.Typography
+import com.ayashii.kuro.ui.theme.UbuntuMonoFontFamily
 import kotlinx.coroutines.launch
 import kotlin.math.PI
 import kotlin.math.abs
@@ -137,7 +138,7 @@ fun TrackItem(
     /* Press-scale 0.97 (reduced motion: tanpa bounce, transisi pendek saja).*/
     val pressScale by animateFloatAsState(
         targetValue = if (isPressed && !reducedMotion) 0.97f else 1f,
-        animationSpec = if (reducedMotion) tween(90) else KuroMotion.fastSpring(),
+        animationSpec = if (reducedMotion) tween(150) else KuroMotion.fastSpring(),
         label = "track_press_scale"
     )
 
@@ -189,7 +190,7 @@ fun TrackItem(
                                 alpha = (if (isArmed) 0.24f else 0.14f) * progress
                             )
                         )
-                        .padding(horizontal = 18.dp),
+                        .padding(horizontal = 16.dp),
                     contentAlignment = if (isRightSwipe) Alignment.CenterStart else Alignment.CenterEnd
                 ) {
                     Icon(
@@ -336,11 +337,11 @@ fun TrackItem(
                         }
                     }
                 )
-                .padding(horizontal = 14.dp, vertical = 10.dp),
+                .padding(horizontal = 16.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Box(
-                modifier = Modifier.size(50.dp),
+                modifier = Modifier.size(48.dp),
                 contentAlignment = Alignment.Center
             ) {
                 AsyncImage(
@@ -378,15 +379,15 @@ fun TrackItem(
                 }
             }
 
-            Spacer(modifier = Modifier.width(14.dp))
+            Spacer(modifier = Modifier.width(12.dp))
 
             Column(
                 modifier = Modifier.weight(1f)
             ) {
                 Text(
                     text = track.title,
-                    style = Typography.titleMedium,
-                    fontWeight = FontWeight.Bold,
+                    style = Typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
                     color = colors.textPrimary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
@@ -394,9 +395,9 @@ fun TrackItem(
                 Spacer(modifier = Modifier.height(3.dp))
                 Text(
                     text = track.artist,
-                    style = Typography.bodyMedium,
+                    style = Typography.bodySmall,
                     fontWeight = FontWeight.Normal,
-                    color = colors.textMuted,
+                    color = colors.textSecondary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
@@ -404,18 +405,17 @@ fun TrackItem(
 
             Spacer(modifier = Modifier.width(8.dp))
 
-            /* Durasi memakai labelSmall (sudah FontFamily.Monospace) agar angka*/
-            /* tidak goyang saat berubah.*/
+            /* Durasi monospace sungguhan agar angka tidak goyang saat berubah. */
             Text(
                 text = track.formattedDuration,
-                style = Typography.labelSmall,
+                style = Typography.labelSmall.copy(fontFamily = UbuntuMonoFontFamily),
                 color = colors.textSecondary,
                 modifier = Modifier.padding(end = 4.dp)
             )
 
             Box(
                 modifier = Modifier
-                    .size(40.dp)
+                    .size(48.dp)
                     .clip(CircleShape)
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
@@ -428,15 +428,15 @@ fun TrackItem(
                 contentAlignment = Alignment.Center
             ) {
                 val favTint by animateColorAsState(
-                    targetValue = if (track.isFavorite) Color(0xFFFF3B30) else colors.textMuted,
-                    animationSpec = tween(durationMillis = 160),
+                    targetValue = if (track.isFavorite) colors.favorite else colors.textMuted,
+                    animationSpec = tween(durationMillis = 150),
                     label = "track_fav_tint"
                 )
                 AnimatedContent(
                     targetState = track.isFavorite,
                     transitionSpec = {
-                        (scaleIn(initialScale = 0.6f, animationSpec = KuroFlowEngine.elasticSpring()) + fadeIn(tween(140)))
-                            .togetherWith(scaleOut(targetScale = 0.6f, animationSpec = tween(110)) + fadeOut(tween(110)))
+                        (scaleIn(initialScale = 0.6f, animationSpec = KuroFlowEngine.elasticSpring()) + fadeIn(tween(150)))
+                            .togetherWith(scaleOut(targetScale = 0.6f, animationSpec = tween(150)) + fadeOut(tween(150)))
                     },
                     label = "track_fav_icon"
                 ) { isFav ->
@@ -452,7 +452,7 @@ fun TrackItem(
             if (onMoreClick != null) {
                 Box(
                     modifier = Modifier
-                        .size(36.dp)
+                        .size(48.dp)
                         .clip(CircleShape)
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },
@@ -469,6 +469,18 @@ fun TrackItem(
                     )
                 }
             }
+        }
+
+        /* Signature: hairline putih tipis penanda yang sedang berbunyi. */
+        if (isPlaying) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(start = 16.dp)
+                    .width(48.dp)
+                    .height(2.dp)
+                    .background(colors.accent)
+            )
         }
     }
 }

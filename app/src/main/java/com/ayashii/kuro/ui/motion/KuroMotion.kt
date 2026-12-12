@@ -2,7 +2,12 @@ package com.ayashii.kuro.ui.motion
 
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.spring
+import android.os.Build
+import androidx.compose.animation.core.SpringSpec
 import androidx.compose.animation.core.tween
+import androidx.compose.ui.Modifier
+import com.ayashii.kuro.ui.motion.KuroFlowEngine.kuroCascadeSection
+import com.ayashii.kuro.ui.motion.KuroFlowEngine.kuroFlowPagerTransition
 
 /**
  * Kuro motion tokens (Material 3 Expressive-inspired, per riset desain 2026).
@@ -55,4 +60,30 @@ object KuroMotion {
     const val DURATION_SMALL = 200
     const val DURATION_MEDIUM = 300
     const val DURATION_LARGE = 450
+
+    /* ---------- Easing & spring dari KuroFlowEngine (facade lama di Theme.kt
+       disatukan ke sini tahap 3; satu sumber token motion). ---------- */
+
+    val EmphasizedDecelerate = KuroFlowEngine.EmphasizedDecelerate
+    val EmphasizedAccelerate = KuroFlowEngine.EmphasizedAccelerate
+    val StandardEasing = KuroFlowEngine.StandardEasing
+    val AppleDecelerate = KuroFlowEngine.EmphasizedDecelerate
+
+    val is64BitDevice: Boolean = Build.SUPPORTED_64_BIT_ABIS.isNotEmpty()
+
+    fun <T> appleFluidSpring(): SpringSpec<T> = KuroFlowEngine.fluidSpring()
+
+    fun <T> appleSnappySpring(): SpringSpec<T> = KuroFlowEngine.snappySpring()
+
+    fun <T> appleInteractiveSpring(): SpringSpec<T> = KuroFlowEngine.elasticSpring()
+
+    fun Modifier.pagerMotionBlurTransition(
+        pageOffsetProvider: () -> Float,
+        @Suppress("UNUSED_PARAMETER") maxBlurPx: Float = 0f
+    ): Modifier = this.kuroFlowPagerTransition(pageOffsetProvider = pageOffsetProvider)
+
+    fun Modifier.cascadeSection(
+        stage: Int,
+        pageOffsetProvider: () -> Float
+    ): Modifier = this.kuroCascadeSection(stage = stage, pageOffsetProvider = pageOffsetProvider)
 }

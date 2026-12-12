@@ -72,7 +72,6 @@
     <string name="vibe_mood_repeat">Sering Diputar</string>
     <string name="vibe_heavy_rotation">Rotasi Favoritmu</string>
     <string name="vibe_tracks_ready">%1$d Lagu Siap</string>
-    <string name="vibe_engine_badge">RUST ENGINE · ON-DEVICE</string>
 
     <!-- Library Screen -->
     <string name="lib_playlist_title">Koleksi</string>

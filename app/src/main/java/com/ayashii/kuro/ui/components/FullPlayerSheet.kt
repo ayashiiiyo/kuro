@@ -141,7 +141,7 @@ import com.ayashii.kuro.ui.motion.rememberKuroHaptics
 import com.ayashii.kuro.ui.motion.KuroMotion.defaultEffects
 import com.ayashii.kuro.ui.motion.KuroMotion.spatialSpring
 import com.ayashii.kuro.ui.theme.KuroAppTheme
-import com.ayashii.kuro.ui.theme.KuroMotion as ThemeKuroMotion
+import com.ayashii.kuro.ui.motion.KuroMotion as ThemeKuroMotion
 import com.ayashii.kuro.ui.theme.PureBlack
 import com.ayashii.kuro.ui.theme.PureWhite
 import com.ayashii.kuro.ui.theme.Typography
@@ -359,7 +359,7 @@ fun FullPlayerSheet(
                 .sharedBounds(
                     sharedContentState = rememberSharedContentState(key = "player-surface"),
                     animatedVisibilityScope = animatedVisibilityScope,
-                    enter = fadeIn(tween(240, easing = ThemeKuroMotion.EmphasizedDecelerate)),
+                    enter = fadeIn(tween(200, easing = ThemeKuroMotion.EmphasizedDecelerate)),
                     exit = fadeOut(tween(150, easing = ThemeKuroMotion.EmphasizedAccelerate))
                 )
         }
@@ -448,7 +448,7 @@ fun FullPlayerSheet(
                     ) {
                         IconButton(
                             onClick = onDismiss,
-                            modifier = Modifier.size(40.dp)
+                            modifier = Modifier.size(48.dp)
                         ) {
                             Icon(
                                 imageVector = Icons.Default.KeyboardArrowDown,
@@ -460,9 +460,9 @@ fun FullPlayerSheet(
 
                         Row(
                             modifier = Modifier
-                                .clip(RoundedCornerShape(22.dp))
+                                .clip(RoundedCornerShape(16.dp))
                                 .background(colors.card.copy(alpha = 0.92f))
-                                .border(1.dp, colors.border.copy(alpha = 0.5f), RoundedCornerShape(22.dp))
+                                .border(1.dp, colors.border.copy(alpha = 0.5f), RoundedCornerShape(16.dp))
                                 .padding(3.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
@@ -474,12 +474,12 @@ fun FullPlayerSheet(
                                 val active = topSwitchMode == idx
                                 val pillBg by animateColorAsState(
                                     targetValue = if (active) colors.textPrimary.copy(alpha = 0.16f) else Color.Transparent,
-                                    animationSpec = tween(180),
+                                    animationSpec = tween(200),
                                     label = "top_switch_bg_$idx"
                                 )
                                 Box(
                                     modifier = Modifier
-                                        .clip(RoundedCornerShape(18.dp))
+                                        .clip(RoundedCornerShape(16.dp))
                                         .background(pillBg)
                                         .clickable {
                                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -517,7 +517,7 @@ fun FullPlayerSheet(
                             }
                             IconButton(
                                 onClick = { showOptionsMenu = true },
-                                modifier = Modifier.size(38.dp)
+                                modifier = Modifier.size(48.dp)
                             ) {
                                 Icon(
                                     imageVector = Icons.Default.MoreVert,
@@ -569,8 +569,8 @@ fun FullPlayerSheet(
                                 dampingRatio = Spring.DampingRatioMediumBouncy,
                                 stiffness = Spring.StiffnessMedium
                             )
-                        ) + fadeIn(tween(120)),
-                        exit = scaleOut(targetScale = 1.35f, animationSpec = tween(220)) + fadeOut(tween(220))
+                        ) + fadeIn(tween(150)),
+                        exit = scaleOut(targetScale = 1.35f, animationSpec = tween(200)) + fadeOut(tween(200))
                     ) {
                         Box(
                             modifier = Modifier
@@ -629,8 +629,8 @@ fun FullPlayerSheet(
                                 Text(
                                     text = animatedTrack.title,
                                     style = Typography.headlineMedium.copy(
-                                        fontSize = 23.sp,
-                                        fontWeight = FontWeight.ExtraBold
+                                        fontSize = 20.sp,
+                                        fontWeight = FontWeight.Bold
                                     ),
                                     color = colors.textPrimary,
                                     maxLines = 1,
@@ -677,9 +677,9 @@ fun FullPlayerSheet(
                         Row(
                             modifier = Modifier
                                 .height(36.dp)
-                                .clip(RoundedCornerShape(18.dp))
+                                .clip(RoundedCornerShape(16.dp))
                                 .background(colors.card.copy(alpha = 0.92f))
-                                .border(1.dp, colors.border.copy(alpha = 0.55f), RoundedCornerShape(18.dp)),
+                                .border(1.dp, colors.border.copy(alpha = 0.55f), RoundedCornerShape(16.dp)),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Row(
@@ -701,8 +701,8 @@ fun FullPlayerSheet(
                                             .togetherWith(
                                                 scaleOut(
                                                     targetScale = 0.55f,
-                                                    animationSpec = tween(120)
-                                                ) + fadeOut(tween(120))
+                                                    animationSpec = tween(150)
+                                                ) + fadeOut(tween(150))
                                             )
                                     },
                                     label = "player_fav_icon_morph"
@@ -836,7 +836,7 @@ fun FullPlayerSheet(
                 PlayerScrubber(
                     viewModel = viewModel,
                     track = track,
-                    modifier = Modifier.padding(horizontal = 20.dp)
+                    modifier = Modifier.padding(horizontal = 16.dp)
                 )
 
                 Spacer(modifier = Modifier.height(10.dp))
@@ -850,7 +850,7 @@ fun FullPlayerSheet(
                 ) {
                     IconButton(
                         onClick = onShuffleClick,
-                        modifier = Modifier.size(44.dp)
+                        modifier = Modifier.size(48.dp)
                     ) {
                         Box(contentAlignment = Alignment.Center) {
                             Icon(
@@ -909,7 +909,7 @@ fun FullPlayerSheet(
                                         (scaleIn(
                                             initialScale = 0.6f,
                                             animationSpec = spatialSpring()
-                                        ) + fadeIn(tween(170)))
+                                        ) + fadeIn(tween(150)))
                                             .togetherWith(
                                                 scaleOut(
                                                     targetScale = 0.6f,
@@ -944,7 +944,7 @@ fun FullPlayerSheet(
 
                     IconButton(
                         onClick = onRepeatClick,
-                        modifier = Modifier.size(44.dp)
+                        modifier = Modifier.size(48.dp)
                     ) {
                         val icon = if (repeatMode == Player.REPEAT_MODE_ONE) Icons.Default.RepeatOne else Icons.Default.Repeat
                         val tint = if (repeatMode != Player.REPEAT_MODE_OFF) colors.textPrimary else colors.textSecondary.copy(alpha = 0.4f)
@@ -965,12 +965,12 @@ fun FullPlayerSheet(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp))
+                    .clip(RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp))
                     .background(colors.surface)
                     .border(
                         1.dp,
                         colors.border.copy(alpha = 0.5f),
-                        RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp)
+                        RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp)
                     )
                     .clickable { showQueueSheet = true }
                     .pointerInput(Unit) {
@@ -999,7 +999,7 @@ fun FullPlayerSheet(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "${track.title} Mix",
+                            text = stringResource(R.string.player_mix_title, track.title),
                             style = Typography.titleSmall.copy(
                                 fontSize = 14.sp,
                                 fontWeight = FontWeight.Bold
@@ -1009,8 +1009,8 @@ fun FullPlayerSheet(
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = "Up Next • ${queueTracks.size.coerceAtLeast(1)} songs",
-                            style = Typography.labelSmall.copy(fontSize = 11.sp),
+                            text = stringResource(R.string.player_up_next_count, queueTracks.size.coerceAtLeast(1)),
+                            style = Typography.labelSmall.copy(fontSize = 12.sp),
                             color = colors.textMuted,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
@@ -1022,28 +1022,28 @@ fun FullPlayerSheet(
                     ) {
                         Box(
                             modifier = Modifier
-                                .clip(RoundedCornerShape(14.dp))
+                                .clip(RoundedCornerShape(12.dp))
                                 .background(colors.card)
-                                .border(1.dp, colors.border.copy(alpha = 0.5f), RoundedCornerShape(14.dp))
+                                .border(1.dp, colors.border.copy(alpha = 0.5f), RoundedCornerShape(12.dp))
                                 .clickable { showRelatedSheet = true }
-                                .padding(horizontal = 12.dp, vertical = 6.dp)
+                                .padding(horizontal = 12.dp, vertical = 12.dp)
                         ) {
                             Text(
-                                text = "Related",
+                                text = stringResource(R.string.player_related),
                                 style = Typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
                                 color = colors.textPrimary
                             )
                         }
                         Box(
                             modifier = Modifier
-                                .clip(RoundedCornerShape(14.dp))
+                                .clip(RoundedCornerShape(12.dp))
                                 .background(colors.card)
-                                .border(1.dp, colors.border.copy(alpha = 0.5f), RoundedCornerShape(14.dp))
+                                .border(1.dp, colors.border.copy(alpha = 0.5f), RoundedCornerShape(12.dp))
                                 .clickable { showQueueSheet = true }
-                                .padding(horizontal = 12.dp, vertical = 6.dp)
+                                .padding(horizontal = 12.dp, vertical = 12.dp)
                         ) {
                             Text(
-                                text = "Queue",
+                                text = stringResource(R.string.player_queue),
                                 style = Typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
                                 color = colors.textPrimary
                             )
@@ -1056,11 +1056,11 @@ fun FullPlayerSheet(
         AnimatedVisibility(
             visible = showFullScreenLyrics,
             enter = fadeIn(tween(200, easing = ThemeKuroMotion.EmphasizedDecelerate)) + slideInVertically(
-                animationSpec = tween(250, easing = ThemeKuroMotion.EmphasizedDecelerate),
+                animationSpec = tween(300, easing = ThemeKuroMotion.EmphasizedDecelerate),
                 initialOffsetY = { it }
             ),
-            exit = fadeOut(tween(170, easing = ThemeKuroMotion.EmphasizedDecelerate)) + slideOutVertically(
-                animationSpec = tween(210, easing = ThemeKuroMotion.EmphasizedDecelerate),
+            exit = fadeOut(tween(150, easing = ThemeKuroMotion.EmphasizedDecelerate)) + slideOutVertically(
+                animationSpec = tween(200, easing = ThemeKuroMotion.EmphasizedDecelerate),
                 targetOffsetY = { it }
             )
         ) {
@@ -1146,12 +1146,12 @@ private fun YtmActionPill(
     Row(
         modifier = Modifier
             .height(36.dp)
-            .clip(RoundedCornerShape(18.dp))
+            .clip(RoundedCornerShape(16.dp))
             .background(if (isActive) colors.accent else colors.card.copy(alpha = 0.9f))
             .border(
                 1.dp,
                 if (isActive) colors.accent else colors.border.copy(alpha = 0.6f),
-                RoundedCornerShape(18.dp)
+                RoundedCornerShape(16.dp)
             )
             .clickable(onClick = onClick)
             .padding(horizontal = 14.dp, vertical = 7.dp),
@@ -1210,7 +1210,7 @@ private fun InlineArtworkLyricsPane(
                 )
                 IconButton(
                     onClick = onToggleTranslation,
-                    modifier = Modifier.size(30.dp)
+                    modifier = Modifier.size(48.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Outlined.Translate,
@@ -1236,9 +1236,9 @@ private fun InlineArtworkLyricsPane(
                     Text(
                         text = line.text,
                         style = Typography.titleMedium.copy(
-                            fontSize = if (isCurrent) 18.sp else 15.sp,
-                            fontWeight = if (isCurrent) FontWeight.ExtraBold else FontWeight.SemiBold,
-                            lineHeight = 23.sp
+                            fontSize = if (isCurrent) 18.sp else 16.sp,
+                            fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.SemiBold,
+                            lineHeight = 24.sp
                         ),
                         color = if (isCurrent) colors.textPrimary else colors.textMuted.copy(alpha = 0.55f),
                         maxLines = 2,
@@ -1314,7 +1314,7 @@ private fun RelatedTracksBottomSheet(
                         color = colors.textMuted
                     )
                 }
-                IconButton(onClick = onDismiss, modifier = Modifier.size(34.dp)) {
+                IconButton(onClick = onDismiss, modifier = Modifier.size(48.dp)) {
                     Icon(
                         imageVector = Icons.Default.Close,
                         contentDescription = "Close",
@@ -1423,9 +1423,9 @@ private fun LiveLyricSnippet(
         AnimatedContent(
             targetState = activeLineText,
             transitionSpec = {
-                (slideInVertically(animationSpec = tween(320, easing = FastOutSlowInEasing)) { height -> height / 2 } + fadeIn(tween(260)))
+                (slideInVertically(animationSpec = tween(300, easing = FastOutSlowInEasing)) { height -> height / 2 } + fadeIn(tween(300)))
                     .togetherWith(
-                        slideOutVertically(animationSpec = tween(300, easing = FastOutSlowInEasing)) { height -> -height / 2 } + fadeOut(tween(220))
+                        slideOutVertically(animationSpec = tween(300, easing = FastOutSlowInEasing)) { height -> -height / 2 } + fadeOut(tween(200))
                     )
             },
             label = "live_lyric_snippet",
@@ -1630,7 +1630,7 @@ fun SleepTimerDialog(
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(12.dp))
                             .background(colors.surface)
-                            .border(1.dp, Color(0xFFFF3B30), RoundedCornerShape(12.dp))
+                            .border(1.dp, colors.error, RoundedCornerShape(12.dp))
                             .clickable {
                                 viewModel.cancelSleepTimer()
                                 onDismiss()
@@ -1642,7 +1642,7 @@ fun SleepTimerDialog(
                         Text(
                             text = stringResource(R.string.sleep_timer_off),
                             style = Typography.bodyMedium.copy(fontWeight = FontWeight.Bold),
-                            color = Color(0xFFFF3B30)
+                            color = colors.error
                         )
                     }
                 }
@@ -1757,9 +1757,9 @@ private fun ArtworkPagerSection(
         modifier = Modifier
             .fillMaxWidth(0.92f)
             .aspectRatio(1f)
-            .clip(RoundedCornerShape(12.dp))
+            .clip(RoundedCornerShape(16.dp))
             .background(colors.card)
-            .border(1.dp, colors.border.copy(alpha = 0.5f), RoundedCornerShape(12.dp))
+            .border(1.dp, colors.border.copy(alpha = 0.5f), RoundedCornerShape(16.dp))
             .pointerInput(track.id, track.isFavorite) {
                 detectTapGestures(
                     onDoubleTap = { tapOffset ->
@@ -1837,7 +1837,7 @@ private fun ArtworkPagerSection(
                                 Modifier
                             }
                         )
-                        .clip(RoundedCornerShape(12.dp)),
+                        .clip(RoundedCornerShape(16.dp)),
                     contentAlignment = Alignment.Center
                 ) {
                     AsyncImage(
@@ -1856,7 +1856,7 @@ private fun ArtworkPagerSection(
         /* DOUBLE-TAP SEEK side indicator (fades out automatically).*/
         androidx.compose.animation.AnimatedVisibility(
             visible = seekIndicatorSide != 0,
-            enter = fadeIn(tween(90)) + scaleIn(initialScale = 0.7f, animationSpec = spatialSpring()),
+            enter = fadeIn(tween(150)) + scaleIn(initialScale = 0.7f, animationSpec = spatialSpring()),
             exit = fadeOut(tween(300)) + scaleOut(targetScale = 1.15f, animationSpec = tween(300))
         ) {
             Box(

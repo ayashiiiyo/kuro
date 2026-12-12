@@ -1,9 +1,9 @@
 package com.ayashii.kuro.ui.theme
 
-import android.os.Build
-import androidx.compose.animation.core.SpringSpec
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Shapes
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
@@ -13,43 +13,10 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
-import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import com.ayashii.kuro.data.settings.SettingsManager
 import com.ayashii.kuro.data.settings.ThemeMode
-import com.ayashii.kuro.ui.motion.KuroFlowEngine
-import com.ayashii.kuro.ui.motion.KuroFlowEngine.kuroCascadeSection
-import com.ayashii.kuro.ui.motion.KuroFlowEngine.kuroFlowPagerTransition
-
-/**
- * Compatibility facade delegating to [KuroFlowEngine] so all screens benefit
- * from lightweight blur-free ColorOS 17-style motion.
- */
-object KuroMotion {
-    val EmphasizedDecelerate = KuroFlowEngine.EmphasizedDecelerate
-    val EmphasizedAccelerate = KuroFlowEngine.EmphasizedAccelerate
-    val StandardEasing = KuroFlowEngine.StandardEasing
-    val AppleDecelerate = KuroFlowEngine.EmphasizedDecelerate
-
-    val is64BitDevice: Boolean = Build.SUPPORTED_64_BIT_ABIS.isNotEmpty()
-
-    fun <T> appleFluidSpring(): SpringSpec<T> = KuroFlowEngine.fluidSpring()
-
-    fun <T> appleSnappySpring(): SpringSpec<T> = KuroFlowEngine.snappySpring()
-
-    fun <T> appleInteractiveSpring(): SpringSpec<T> = KuroFlowEngine.elasticSpring()
-
-    fun Modifier.pagerMotionBlurTransition(
-        pageOffsetProvider: () -> Float,
-        @Suppress("UNUSED_PARAMETER") maxBlurPx: Float = 0f
-    ): Modifier = this.kuroFlowPagerTransition(pageOffsetProvider = pageOffsetProvider)
-
-    fun Modifier.cascadeSection(
-        stage: Int,
-        pageOffsetProvider: () -> Float
-    ): Modifier = this.kuroCascadeSection(stage = stage, pageOffsetProvider = pageOffsetProvider)
-}
 
 @Immutable
 data class KuroColors(
@@ -62,7 +29,9 @@ data class KuroColors(
     val textMuted: Color,
     val iconPrimary: Color,
     val isDark: Boolean,
-    val accent: Color = textPrimary
+    val accent: Color = textPrimary,
+    val favorite: Color = FavoriteRed,
+    val error: Color = FavoriteRed
 )
 
 val DarkKuroColors = KuroColors(
@@ -99,6 +68,15 @@ object KuroAppTheme {
         get() = LocalKuroColors.current
 }
 
+/* Shape Material mengikuti KuroRadius: baris 8, kartu 12, sheet/panel 16. */
+private val KuroShapes = Shapes(
+    extraSmall = RoundedCornerShape(KuroRadius.lg),
+    small = RoundedCornerShape(KuroRadius.lg),
+    medium = RoundedCornerShape(KuroRadius.xl),
+    large = RoundedCornerShape(KuroRadius.xxl),
+    extraLarge = RoundedCornerShape(KuroRadius.xxxl)
+)
+
 private val DarkColorScheme = darkColorScheme(
     primary = PureWhite,
     onPrimary = PureBlack,
@@ -110,7 +88,8 @@ private val DarkColorScheme = darkColorScheme(
     onSurface = PureWhite,
     surfaceVariant = DarkCard,
     onSurfaceVariant = MutedText,
-    outline = DarkBorder
+    outline = DarkBorder,
+    error = FavoriteRed
 )
 
 private val LightColorScheme = lightColorScheme(
@@ -124,7 +103,8 @@ private val LightColorScheme = lightColorScheme(
     onSurface = Color(0xFF09090B),
     surfaceVariant = Color(0xFFF4F4F5),
     onSurfaceVariant = Color(0xFF52525B),
-    outline = Color(0xFFE4E4E7)
+    outline = Color(0xFFE4E4E7),
+    error = FavoriteRed
 )
 
 @Composable
@@ -173,6 +153,7 @@ fun KuroTheme(
         MaterialTheme(
             colorScheme = colorScheme,
             typography = Typography,
+            shapes = KuroShapes,
             content = content
         )
     }

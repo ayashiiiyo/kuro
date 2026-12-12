@@ -104,6 +104,8 @@ fun QueueBottomSheet(
 
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
+    val removedMessage = stringResource(R.string.queue_removed)
+    val undoLabel = stringResource(R.string.action_undo)
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -225,9 +227,9 @@ fun QueueBottomSheet(
                                 Text(
                                     text = stringResource(R.string.player_now_playing),
                                     style = Typography.labelSmall.copy(
-                                        fontSize = 11.sp,
+                                        fontSize = 12.sp,
                                         fontWeight = FontWeight.Bold,
-                                        letterSpacing = 1.2.sp
+                                        letterSpacing = 0.sp
                                     ),
                                     color = colors.textMuted,
                                     modifier = Modifier.padding(bottom = 6.dp)
@@ -254,9 +256,9 @@ fun QueueBottomSheet(
                                 Text(
                                     text = stringResource(R.string.player_queue_up_next),
                                     style = Typography.labelSmall.copy(
-                                        fontSize = 11.sp,
+                                        fontSize = 12.sp,
                                         fontWeight = FontWeight.Bold,
-                                        letterSpacing = 1.2.sp
+                                        letterSpacing = 0.sp
                                     ),
                                     color = colors.textMuted
                                 )
@@ -315,8 +317,8 @@ fun QueueBottomSheet(
                                                 if (removed) {
                                                     scope.launch {
                                                         val result = snackbarHostState.showSnackbar(
-                                                            message = "Dihapus dari antrean",
-                                                            actionLabel = "UNDO",
+                                                            message = removedMessage,
+                                                            actionLabel = undoLabel,
                                                             duration = SnackbarDuration.Short /* ~4 s*/
                                                         )
                                                         if (result == SnackbarResult.ActionPerformed) {
@@ -415,21 +417,21 @@ private fun QueueItemRow(
                 scaleX = scale
                 scaleY = scale
             }
-            .clip(RoundedCornerShape(10.dp))
+            .clip(RoundedCornerShape(12.dp))
     ) {
         if (!isCurrent && onRemove != null && abs(animatedSwipeX) > 10f) {
             val badgeAlpha = (abs(animatedSwipeX) / 90f).coerceIn(0f, 1f)
             Box(
                 modifier = Modifier
                     .matchParentSize()
-                    .background(Color(0xFFFF3B30).copy(alpha = 0.18f * badgeAlpha))
-                    .padding(horizontal = 14.dp),
+                    .background(colors.error.copy(alpha = 0.18f * badgeAlpha))
+                    .padding(horizontal = 16.dp),
                 contentAlignment = if (animatedSwipeX > 0f) Alignment.CenterStart else Alignment.CenterEnd
             ) {
                 Icon(
                     imageVector = Icons.Default.DeleteOutline,
                     contentDescription = null,
-                    tint = Color(0xFFFF3B30).copy(alpha = badgeAlpha),
+                    tint = colors.error.copy(alpha = badgeAlpha),
                     modifier = Modifier.size(20.dp)
                 )
             }
@@ -441,7 +443,7 @@ private fun QueueItemRow(
                 .graphicsLayer {
                     translationX = animatedSwipeX * 0.5f
                 }
-                .clip(RoundedCornerShape(10.dp))
+                .clip(RoundedCornerShape(12.dp))
                 .background(if (isCurrent) colors.card else colors.background)
                 .clickable { onClick() }
                 .then(
@@ -534,7 +536,7 @@ private fun QueueItemRow(
                     if (onRemove != null) {
                         IconButton(
                             onClick = triggerRemove,
-                            modifier = Modifier.size(32.dp)
+                            modifier = Modifier.size(48.dp)
                         ) {
                             Icon(
                                 imageVector = Icons.Default.Close,
