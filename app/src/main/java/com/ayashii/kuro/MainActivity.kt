@@ -417,19 +417,19 @@ fun MainAppScreen(viewModel: MusicViewModel, onPageChanged: (Int) -> Unit = {}) 
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             navItems.forEachIndexed { index, screen ->
-                                val selected = pagerState.currentPage == index
+                                val isSelected = pagerState.currentPage == index
                                 val itemAlpha by animateFloatAsState(
-                                    targetValue = if (selected) 1f else 0.72f,
+                                    targetValue = if (isSelected) 1f else 0.72f,
                                     animationSpec = tween(240, easing = KuroFlowEngine.EmphasizedDecelerate),
                                     label = "nav_item_alpha"
                                 )
                                 val iconScale by animateFloatAsState(
-                                    targetValue = if (selected) 1f else 0.98f,
+                                    targetValue = if (isSelected) 1f else 0.98f,
                                     animationSpec = tween(240, easing = KuroFlowEngine.EmphasizedDecelerate),
                                     label = "nav_item_scale"
                                 )
                                 val itemColor by animateColorAsState(
-                                    targetValue = if (selected) colors.textPrimary else colors.textMuted,
+                                    targetValue = if (isSelected) colors.textPrimary else colors.textMuted,
                                     animationSpec = tween(200),
                                     label = "nav_item_color"
                                 )
@@ -453,7 +453,7 @@ fun MainAppScreen(viewModel: MusicViewModel, onPageChanged: (Int) -> Unit = {}) 
                                     verticalArrangement = Arrangement.Center
                                 ) {
                                     Icon(
-                                        imageVector = if (selected) screen.selectedIcon else screen.icon,
+                                        imageVector = if (isSelected) screen.selectedIcon else screen.icon,
                                         contentDescription = stringResource(screen.titleRes),
                                         tint = itemColor,
                                         modifier = Modifier
@@ -468,7 +468,7 @@ fun MainAppScreen(viewModel: MusicViewModel, onPageChanged: (Int) -> Unit = {}) 
                                     Text(
                                         text = stringResource(screen.titleRes),
                                         fontSize = 12.sp,
-                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
                                         color = itemColor,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
