@@ -1,197 +1,259 @@
 <div align="center">
 
 # 🖤 Kuro (黒)
-### *Pure Sound. Zero Noise. Mastered for Android.*
 
-An ultra-lightweight, ad-free music streaming player built with **Jetpack Compose** & **AndroidX Media3**.
-Designed with an uncompromising monochrome aesthetic, studio-quality 1080p artwork, and zero telemetry.
+### *Pure Sound. Zero Noise.*
 
-<br/>
-
-> ### 🙏 Acknowledgements & Credits
-> Kuro berdiri di atas dedikasi dan karya luar biasa dari komunitas open source:
-> - **[NewPipeExtractor](https://github.com/TeamNewPipe/NewPipeExtractor)** oleh **Team NewPipe** ([Christian Schabesberger / @theScrabi](https://github.com/theScrabi) & tim kontributor) — Mesin utama ekstraksi stream audio dan metadata tanpa API resmi dan bebas pelacak.
-> - **[InnerTube](https://github.com/TeamNewPipe/NewPipe)** / InnerTube API Reverse Engineering — Arsitektur data YouTube & YouTube Music internal yang dirintis serta didokumentasikan oleh pengembang ekosistem open-source NewPipe dan komunitas sekitarnya.
-> 
-> *Aplikasi ini dibangun dengan rasa hormat setinggi-tingginya kepada para pengembang yang terus memperjuangkan kebebasan dan privasi media di platform Android.*
+Pemutar musik streaming Android yang ringan dan bebas iklan, dibangun dengan
+**Jetpack Compose**, **AndroidX Media3**, dan core native **Rust**.
+Identitas visualnya monokrom pekat — warna datang dari artwork lagu, bukan dari UI.
 
 <br/>
 
 [![Latest Release](https://img.shields.io/github/v/release/ayashiiiyo/kuro?color=white&label=Version&logo=github&style=for-the-badge)](https://github.com/ayashiiiyo/kuro/releases/latest)
-[![APK Size](https://img.shields.io/badge/APK%20Size-2.9%20MB-black?style=for-the-badge&logo=android)](https://github.com/ayashiiiyo/kuro/releases/latest)
 [![Build Status](https://img.shields.io/github/actions/workflow/status/ayashiiiyo/kuro/build-apk.yml?branch=main&label=Build&style=for-the-badge&logo=githubactions)](https://github.com/ayashiiiyo/kuro/actions)
-[![License](https://img.shields.io/badge/License-GPL%20v3-black?style=for-the-badge)](LICENSE)
 [![Platform](https://img.shields.io/badge/Android-8.0%2B%20(SDK%2026%2B)-black?style=for-the-badge&logo=android)](https://developer.android.com)
+[![License](https://img.shields.io/badge/License-GPL%20v3-black?style=for-the-badge)](LICENSE)
 
 <br/>
 
-[📥 **Download Latest APK (v3.5.1)**](https://github.com/ayashiiiyo/kuro/releases/latest) • [✨ **Features**](#-fitur-utama) • [🏗️ **Architecture**](#-arsitektur--performa) • [🚀 **Building**](#-kompilasi-dari-source)
-
----
+[📥 **Download APK Terbaru**](https://github.com/ayashiiiyo/kuro/releases/latest) •
+[✨ **Fitur**](#-fitur-utama) •
+[🧩 **Widget**](#-widget) •
+[🏗️ **Arsitektur**](#-arsitektur) •
+[🚀 **Build**](#-build-dari-source)
 
 </div>
 
-<br/>
+---
 
 ## 🎯 Mengapa Kuro?
 
-Sebagian besar aplikasi pemutar musik modern dipenuhi iklan, rekomendasi algoritma yang berisik, animasi berat yang memakan baterai, dan ukuran aplikasi puluhan hingga ratusan megabyte.
+Sebagian besar aplikasi pemutar musik modern dipenuhi iklan, rekomendasi yang
+berisik, animasi berat, dan ukuran aplikasi puluhan hingga ratusan megabyte.
 
-**Kuro hadir sebagai antitesis:**
-- **🪶 2.9 MB APK:** Dipangkas dengan R8 FullMode, tanpa library membengkak.
-- **🚫 Zero Ads & Zero Tracking:** Bebas pelacak privasi, tanpa interupsi audio atau banner komersial.
-- **🔋 OLED Pure Black (`#000000`):** Hemat baterai maksimal pada layar AMOLED/OLED.
-- **⚡ 120 FPS Fluid Motion:** Recomposition terisolasi tanpa overhead pada Main Thread.
+Kuro mengambil arah sebaliknya:
 
-<br/>
+- **🪶 Ringan** — APK universal sekitar **4,3 MB** (arm64 sekitar 3,9 MB),
+  dipangkas dengan R8 full mode dan ABI split.
+- **🚫 Bebas iklan** — tidak ada banner, tidak ada interupsi audio komersial,
+  dan tidak ada SDK analitik/pelacak pihak ketiga.
+- **🔋 Monokrom OLED** — tema gelap hitam pekat (`#000000`) yang hemat baterai
+  di layar AMOLED, plus mode terang dan mengikuti sistem.
+- **📱 Ramah HP low-end** — cache gambar kecil, tanpa blur/shadow berat,
+  request dan kerja latar belakang dibatasi agar tetap ringan di RAM 2–3 GB.
 
 ---
 
 ## ✨ Fitur Utama
 
-### 🎨 1. Desain Pemutar Penuh & Homescreen Widget Modern
-- **Full-Bleed Edge-to-Edge Artwork:** Album cover membentang anggun di bagian atas layar dengan gradien halus yang melebur ke latar belakang hitam pekat.
-- **Menu Opsi Rapi (···):** Aksi sekunder seperti Simpan ke Putar Nanti, Tambah ke Playlist, Bagikan, dan Pengaturan Audio tersusun bersih di menu titik tiga.
-- **Homescreen Widgets (4x1 & 2x2):** Kontrol musik langsung dari layar utama dengan cover art, progress bar, play/pause, next/prev, dan tombol love.
-- **Vibrant Red Favorite Heart:** Indikator love merah menyala (`#FF3B30`) yang kontras dan memikat.
-- **Baris Utilitas Cepat:** Pintasan satu-ketukan untuk beralih output audio dan kartu lirik responsif.
+### 🧭 Navigasi Tiga Tab
 
-### 🎤 2. Karaoke Synced Lyrics & Terjemahan Dwibahasa
-- **Lirik Tersinkronisasi Presisi:** Auto-scroll halus mengikuti vokal dengan intro guard instrumen cerdas.
-- **Bilingual Subtitle Toggle (`文A ID: ON`):** Tampilkan atau sembunyikan arti terjemahan bahasa Indonesia secara instan langsung dari kartu lirik.
-- **Active Lyric Accent Bar:** Garis aksen penanda baris lirik yang sedang dinyanyikan.
-- **Collapsible Drawer:** Kartu lirik fleksibel yang dapat diintip (*peek 160dp*) atau diperluas (*full 380dp*).
+- **Home** — sapaan sesuai waktu, quick-pick dari riwayat dengarmu, dan rak
+  personal seperti lagu yang lagi sering diputar.
+- **Search** — pencarian lagu, album, artis, dan playlist, dengan saran
+  pencarian saat mengetik.
+- **Library** — playlist lokal dan tersinkron, lagu yang disukai, unduhan
+  offline, dan **Vibe**: layar mood, statistik dengar, dan shuffle personal
+  yang dibuka dari Library.
 
-### 📁 3. Sistem Playlist Mandiri (Custom Playlists)
-- **Manajemen Lengkap:** Buat playlist tanpa batas di tab Library.
-- **Dynamic 2x2 Artwork Collage:** Otomatis merangkai kolase 4 cover lagu pertama menjadi thumbnail playlist yang estetik ala Spotify.
-- **One-Tap Actions:** Tombol `Play All` berurutan dan `Shuffle` acak dengan antrean cerdas.
+MiniPlayer selalu terlihat di atas navbar, dan FullPlayer menampilkan artwork
+penuh yang diam dan rapi — tidak menyusut saat pause, tidak berpindah lagu
+saat digeser.
 
-### 🧠 4. On-Device Smart Recommendation (Taste Tracker)
-- **Pelacak Afinitas Lokal:** Sistem privat menghitung preferensi musikmu di perangkat tanpa mengirim data ke server luar:
-  - Menyelesaikan lagu = `+3 poin`
-  - Menyukai / Love = `+5 poin`
-  - Mengulang / Repeat = `+4 poin`
-  - Skip cepat (<15 detik) = `-2 poin`
-- **Rak Beranda Personal:** Otomatis menyajikan rak *"Lagi Sering Kamu Putar"* (On Repeat) tepat di beranda.
-- **Diagram Statistik Visual:** Dilengkapi grafik batang vertikal (*Column Bar Chart*) dan metrik sebaran artis teratas di profil.
+### 🎤 Lirik Tersinkron & Terjemahan
 
-### 🎧 5. Deteksi Output Perangkat Audio Pintar
-- Pill interaktif di layar pemutar mendeteksi koneksi audio secara real-time:
-  - 🔌 `Wired Connection` (Headset kabel 3.5mm / Type-C)
-  - 📶 `Bluetooth: <Nama Device>` (TWS / Headphone nirkabel)
-  - 📱 `Phone Speaker` (Speaker internal HP)
-- Ketuk untuk langsung membuka panel kontrol suara / Bluetooth sistem Android.
+- Lirik karaoke yang auto-scroll mengikuti vokal, dengan penanda baris aktif.
+- Terjemahan per baris langsung di bawah lirik asli, termasuk **Bahasa
+  Indonesia** — menyalakan toggle Translate langsung memicu terjemahan.
+- Pengambilan lirik bisa dimatikan (opt-out) dari pengaturan.
 
-### 🖼️ 6. Ultra-HD 1080p Studio Artwork
-- Gambar cover resmi YouTube Music (`googleusercontent.com`) otomatis ditarik langsung ke master asset studio beresolusi **1080x1080 px**.
-- Video cover YouTube (`ytimg.com`) menggunakan fallback cerdas ke **1280x720 Ultra-HD** (`maxresdefault`), melenyapkan tampilan buram atau pecah-pecah.
+### 📁 Playlist & Perpustakaan
 
-### 📻 7. Automix Radio & Antrean Tanpa Henti
-- Memutar lagu dari pencarian langsung memicu radio automix YouTube Music (`RDAMVM<videoId>`) berisi 50 trek yang seirama.
-- Antrean terisi ulang otomatis saat mendekati akhir daftar lagu.
+- Buat dan kelola playlist lokal tanpa batas, dengan kolase artwork otomatis.
+- Playlist akun YouTube Music tersinkron setelah login, dan dibersihkan saat
+  logout agar tidak bocor ke akun berikutnya.
+- Unduh lagu untuk didengar offline ke folder pilihanmu sendiri.
+- Radio/automix mengisi antrean dengan lagu seirama, dan antrean tersimpan
+  aman melewati restart.
 
-### ☀️ 8. Dukungan Mode Gelap & Terang Sempurna
-- Dukungan tema penuh: **Mengikuti Sistem**, **Dark Mode (OLED Pure Black)**, dan **Light Mode (Putih Bersih Monokrom)** dengan kontras tipografi adaptif.
+### 🧠 Rekomendasi Personal On-Device
 
-<br/>
+Selera musikmu dihitung lokal di perangkat — lagu yang diselesaikan, disukai,
+diulang, atau di-skip cepat memengaruhi rak personal di Home dan statistik di
+Vibe. Datanya tidak dikirim ke server mana pun.
+
+### 🎧 Playback Lengkap
+
+- Media3/ExoPlayer dengan foreground service, MediaSession untuk lockscreen
+  dan Bluetooth, serta notifikasi playback dengan artwork bersih.
+- Deteksi output audio (kabel, Bluetooth, speaker) langsung dari pemutar.
+- Sleep timer, equalizer, repeat, shuffle, dan antrean yang bisa diatur.
+- Artwork resolusi tinggi dari YouTube Music, dengan warna dominan artwork
+  yang menyatu ke permukaan UI.
 
 ---
 
-## 🏗️ Arsitektur & Performa
+## 🧩 Widget
 
-Kuro dirancang menggunakan standar arsitektur modern Android:
+Dua widget home screen, keduanya mengikuti lagu yang sedang diputar dengan
+progress yang bergerak tiap detik:
 
-```
-┌────────────────────────────────────────────────────────┐
-│                   Jetpack Compose UI                   │
-│   (HomeScreen • SearchScreen • Library • FullPlayer)   │
-└───────────────────────────┬────────────────────────────┘
-                            │ StateFlow / DerivedState
-┌───────────────────────────▼────────────────────────────┐
-│                     MusicViewModel                     │
-│  (Isolated Recomposition • Playback & Queue State)     │
-└──────┬────────────────────┬────────────────────┬───────┘
-       │                    │                    │
-┌──────▼──────┐      ┌──────▼──────┐      ┌──────▼──────┐
-│  Repository │      │ TasteManager│      │ Media3 /    │
-│  & Caching  │      │ & Playlists │      │ ExoPlayer   │
-└──────┬──────┘      └─────────────┘      └──────┬──────┘
-       │                                         │
-┌──────▼─────────────────────────────────────────▼──────┐
-│  HttpClientProvider (Shared OkHttpClient Pool)         │
-│  • NewPipeExtractor • InnerTube API • LRCLIB API      │
-└───────────────────────────────────────────────────────┘
-```
+- **Compact (4×2)** — artwork lagu jadi background penuh dengan scrim gelap,
+  judul dan artis di atasnya, progress bar bergelombang dengan waktu
+  berjalan/total, serta tombol favorite, prev, play/pause, next, dan repeat.
+- **Square (2×2)** — kartu ringkas dengan artwork, progress, dan kontrol
+  dasar.
 
-| Komponen | Implementasi | Keuntungan Teknis |
+> Widget compact yang sudah terpasang di ukuran lama mungkin perlu di-resize
+> ke 4×2 atau dipasang ulang agar proporsinya pas.
+
+---
+
+## 🛡️ Privasi & Keamanan
+
+- **Tanpa server analitik** — Kuro tidak punya backend sendiri dan tidak
+  menyematkan tracker pihak ketiga. Riwayat dan selera musik tinggal di
+  perangkat.
+- **Login Google aman** — sesi diproses lewat WebView lokal di perangkat;
+  cookie sesi tersimpan **terenkripsi** (AES-GCM Android Keystore) dan hanya
+  dikirim ke host YouTube/Google lewat HTTPS.
+- **Logout benar-benar bersih** — playlist tersinkron, antrean, lagu disukai,
+  riwayat, cache personal, dan widget dibersihkan saat logout atau ganti
+  akun. Playlist lokal dan unduhan offline tetap aman.
+- **Update terverifikasi** — APK pembaruan diperiksa package, signer, dan
+  versinya sebelum ditawarkan untuk dipasang, dan setiap rilis disertai
+  checksum SHA-256.
+- **Aplikasi lain tidak bisa mengontrol playback** — controller media pihak
+  ketiga yang tidak tepercaya ditolak.
+- **Open source** — seluruh kode terbuka untuk diaudit publik.
+
+Catatan jujur: memutar musik tetap menghubungi server YouTube/YouTube Music,
+dan lirik/terjemahan diambil dari penyedia lirik pihak ketiga (bisa dimatikan
+dari pengaturan).
+
+---
+
+## 📥 Download & Instalasi
+
+Unduh dari halaman [GitHub Releases](https://github.com/ayashiiiyo/kuro/releases/latest):
+
+| Berkas | Ukuran* | Keterangan |
 |---|---|---|
-| **UI Framework** | Jetpack Compose (M3) | Declarative, rendering GPU `graphicsLayer`, 120 FPS |
-| **Media Engine** | AndroidX Media3 (1.3.1) | Foreground Service anti-kill, MediaSession lockscreen |
-| **Extractor** | NewPipeExtractor | Scraping langsung audio stream M4A/Opus zero-login |
-| **Connection** | Shared `ConnectionPool` | Reusable TLS handshake, latensi request hemat 50% |
-| **Optimization** | R8 FullMode + ProGuard | Size terpangkas ke 2.9 MB, bytecode inlining agresif |
-| **Caching** | Multi-tier LRU + Negative Cache | Home (10m), Search (5m), Radio (30m), Lyrics (7d) |
+| `kuro-vX.Y.Z-release.apk` | ~4,3 MB | Universal, untuk semua perangkat |
+| `kuro-vX.Y.Z-arm64-v8a.apk` | ~3,9 MB | Kebanyakan HP modern |
+| `kuro-vX.Y.Z-armeabi-v7a.apk` | ~3,7 MB | HP 32-bit / low-end lama |
+| `SHA256SUMS.txt` | — | Checksum untuk verifikasi unduhan |
 
-<br/>
+\* Ukuran rilis v4.2.0; rilis berikutnya bisa sedikit berbeda.
 
----
-
-## 📥 Unduh & Instalasi
-
-Unduh berkas instalasi resmi dari halaman [GitHub Releases](https://github.com/ayashiiiyo/kuro/releases/latest):
-
-| Versi | Tipe | Ukuran | Keterangan |
-|---|---|---|---|
-| **Kuro Release** | `.apk` | **~2.9 MB** | *Disarankan.* Teroptimasi penuh dengan R8 FullMode |
-| **Kuro Debug** | `.apk` | ~21.0 MB | Memuat simbol debug lengkap untuk pengembang |
-
-> **Catatan Instalasi:** Aktifkan izin *"Install from unknown sources"* pada perangkat Android Anda jika memasang file APK secara manual untuk pertama kali.
-
-<br/>
+Syarat: **Android 8.0 (SDK 26)** atau lebih baru. Saat memasang APK manual
+pertama kali, aktifkan izin *"Install from unknown sources"* untuk browser
+atau file manager yang kamu pakai.
 
 ---
 
-## 🚀 Kompilasi dari Source
+## 🚀 Build dari Source
 
-Semua proses build di repositori ini ditangani secara otomatis melalui **GitHub Actions Runner**.
+Build resmi ditangani GitHub Actions: core Rust dibangun dengan `cargo-ndk`,
+lalu APK dirakit Gradle dan ditandatangani di job terpisah yang memegang
+signing secret.
 
-Jika Anda ingin mengompilasi proyek secara lokal menggunakan Android Studio:
+Untuk build lokal kamu butuh **JDK 17**, **Rust** dengan target
+`aarch64-linux-android` dan `armv7-linux-androideabi`, serta **cargo-ndk**:
 
 ```bash
 # 1. Clone repositori
 git clone https://github.com/ayashiiiyo/kuro.git
 cd kuro
 
-# 2. Berikan izin eksekusi gradlew (Linux/macOS)
-chmod +x gradlew
+# 2. Build core native Rust ke jniLibs
+cargo install cargo-ndk --version 4.1.2 --locked
+cargo ndk -t arm64-v8a -t armeabi-v7a \
+  -o app/src/main/jniLibs build --release --locked \
+  --manifest-path kuro-core/Cargo.toml
 
-# 3. Compile Release APK
-./gradlew assembleRelease
+# 3. Build APK debug (tanpa signing key)
+./gradlew assembleDebug
 ```
 
-Hasil berkas APK siap pakai akan tersedia di:
-```
-app/build/outputs/apk/release/app-release.apk
-```
+APK debug tersedia di `app/build/outputs/apk/debug/`.
 
-<br/>
+Untuk `assembleRelease`, signing config membaca keystore dari environment
+variable `KURO_KEYSTORE_FILE`, `KURO_STORE_PASSWORD`, `KURO_KEY_ALIAS`, dan
+`KURO_KEY_PASSWORD`. Tanpa itu, gunakan build debug atau APK rilis resmi.
 
 ---
 
-## 🛡️ Privasi & Keamanan
+## 🏗️ Arsitektur
 
-- **Zero Data Collection:** Kuro tidak memiliki server analitik, tidak mencatat riwayat pemutaran ke cloud, dan tidak menyematkan tracker pihak ketiga (Firebase, Google Analytics, dll).
-- **Safe Google Login:** Sesi login Google diproses melalui WebView lokal terisolasi di perangkat Anda. Kredensial dan cookie hanya disimpan dalam `SharedPreferences` privat perangkat.
-- **Open Source:** Seluruh kode sumber terbuka untuk diaudit secara publik.
+```
+┌────────────────────────────────────────────────────────┐
+│                   Jetpack Compose UI                   │
+│  (Home • Search • Library • Vibe • FullPlayer • Widget)│
+└───────────────────────────┬────────────────────────────┘
+                            │ StateFlow
+┌───────────────────────────▼────────────────────────────┐
+│                     MusicViewModel                     │
+│              (Playback, Queue & UI State)              │
+└──────┬────────────────────┬────────────────────┬───────┘
+       │                    │                    │
+┌──────▼──────┐      ┌──────▼──────┐      ┌──────▼──────┐
+│ Repository  │      │  Playlist & │      │ Media3 /    │
+│ & Cache     │      │  Taste Data │      │ ExoPlayer   │
+└──────┬──────┘      └─────────────┘      └──────┬──────┘
+       │                                         │
+┌──────▼─────────────────────────────────────────▼──────┐
+│   OkHttp • NewPipeExtractor • InnerTube • LRCLIB       │
+│   kuro-core (Rust): parsing lirik, terjemahan, sanitasi│
+└───────────────────────────────────────────────────────┘
+```
 
-<br/>
+| Komponen | Implementasi |
+|---|---|
+| UI | Jetpack Compose (Material 3), tema monokrom + warna artwork |
+| Media | AndroidX Media3 1.3.1 (ExoPlayer + MediaSession) |
+| Ekstraksi stream | NewPipeExtractor v0.26.5 + InnerTube |
+| Core native | Rust (`kuro-core`), dibangun dengan cargo-ndk |
+| Gambar | Coil, cache kecil ramah low-end |
+| Optimasi | R8 full mode, shrink resources, ABI split |
+
+Struktur proyek:
+
+```
+app/          Aplikasi Android (Kotlin + Compose)
+kuro-core/    Core native Rust
+.github/      Workflow CI build & rilis
+```
+
+---
+
+## 🙏 Kredit
+
+Kuro berdiri di atas dedikasi dan karya luar biasa dari komunitas open source:
+
+- **[NewPipeExtractor](https://github.com/TeamNewPipe/NewPipeExtractor)** oleh
+  **Team NewPipe** ([Christian Schabesberger / @theScrabi](https://github.com/theScrabi)
+  & tim kontributor) — mesin ekstraksi stream audio dan metadata tanpa API
+  resmi.
+- **InnerTube** — arsitektur data internal YouTube & YouTube Music yang
+  dirintis dan didokumentasikan oleh pengembang ekosistem open-source NewPipe
+  dan komunitas sekitarnya.
+- **[LRCLIB](https://lrclib.net)** dan penyedia lirik komunitas untuk lirik
+  tersinkron.
+
+*Aplikasi ini dibangun dengan rasa hormat setinggi-tingginya kepada para
+pengembang yang terus memperjuangkan kebebasan dan privasi media di platform
+Android.*
+
+Kuro adalah proyek independen dan tidak berafiliasi dengan YouTube atau Google.
 
 ---
 
 ## 📄 Lisensi
 
-Proyek ini dilisensikan di bawah lisensi **GNU General Public License v3.0 (GPL-3.0)** — lihat file [LICENSE](LICENSE) untuk informasi selengkapnya.
+Proyek ini dilisensikan di bawah **GNU General Public License v3.0
+(GPL-3.0)** — lihat file [LICENSE](LICENSE) untuk informasi selengkapnya.
 
 <br/>
 
