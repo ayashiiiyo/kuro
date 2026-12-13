@@ -92,7 +92,9 @@ import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -281,6 +283,9 @@ fun FullScreenLyricsSheet(
 
     val density = LocalDensity.current
     var lyricsViewportPx by remember { mutableIntStateOf(0) }
+    var sheetHeightPx by remember { mutableIntStateOf(0) }
+    var sheetTopPx by remember { mutableFloatStateOf(0f) }
+    var viewportTopPx by remember { mutableFloatStateOf(0f) }
 
     LaunchedEffect(activeIndex, autoScrollResumeTick, isDismissRequested, lyricsViewportPx) {
         if (activeIndex < 0 || isDismissRequested || lyricsViewportPx <= 0) return@LaunchedEffect
@@ -373,6 +378,8 @@ fun FullScreenLyricsSheet(
     Box(
         modifier = modifier
             .fillMaxSize()
+            .onSizeChanged { sheetHeightPx = it.height }
+            .onGloballyPositioned { sheetTopPx = it.positionInRoot().y }
             .graphicsLayer {
                 val currentY = animatedDragY.coerceAtLeast(0f)
                 val dismissProgress = (currentY / 540f).coerceIn(0f, 1f)
@@ -488,6 +495,7 @@ fun FullScreenLyricsSheet(
                     .fillMaxWidth()
                     .weight(1f)
                     .onSizeChanged { lyricsViewportPx = it.height }
+                    .onGloballyPositioned { viewportTopPx = it.positionInRoot().y }
             ) {
                 val viewportMaxHeight = maxHeight
                 Box(
@@ -556,20 +564,40 @@ fun FullScreenLyricsSheet(
                             }
                         }
 
+                        /* Full-bleed: the sheet column is padded 16dp,
+                           so a fillMaxWidth strip stops 16dp short of
+                           each screen edge and its vertical edges show
+                           as a hard rectangle over bright dominant
+                           colours. Extend past the padding. */
+                        val density = LocalDensity.current
+                        val sheetH = sheetHeightPx.toFloat().coerceAtLeast(1f)
+                        val viewportTopFraction =
+                            ((viewportTopPx - sheetTopPx) / sheetH).coerceIn(0f, 1f)
+                        val viewportBottomFraction =
+                            ((viewportTopPx - sheetTopPx + lyricsViewportPx) / sheetH)
+                                .coerceIn(0f, 1f)
                         LyricsEdgeFade(
                             screenColorState = screenColorState,
                             isTop = true,
+                            startFraction = viewportTopFraction,
+                            endFraction = viewportTopFraction +
+                                with(density) { topFadeHeight.toPx() } / sheetH,
                             modifier = Modifier
                                 .align(Alignment.TopCenter)
-                                .fillMaxWidth()
+                                .offset(x = (-16).dp)
+                                .width(maxWidth + 32.dp)
                                 .height(topFadeHeight)
                         )
                         LyricsEdgeFade(
                             screenColorState = screenColorState,
                             isTop = false,
+                            startFraction = viewportBottomFraction -
+                                with(density) { bottomFadeHeight.toPx() } / sheetH,
+                            endFraction = viewportBottomFraction,
                             modifier = Modifier
                                 .align(Alignment.BottomCenter)
-                                .fillMaxWidth()
+                                .offset(x = (-16).dp)
+                                .width(maxWidth + 32.dp)
                                 .height(bottomFadeHeight)
                         )
                     }
@@ -703,30 +731,44 @@ private fun LyricsSheetBackground(screenColorState: State<Color>) {
 }
 
 /**
- * Strip fade tepi daftar lirik: gradien dari warna latar di tepi
- * viewport ke transparan, dicat di atas teks. Menggantikan mask
- * Offscreen full-screen (audit efisiensi #11).
+ * Strip fade tepi daftar lirik: overlay gradien di atas teks,
+ * menggantikan mask Offscreen full-screen (audit efisiensi #11).
  *
- * Tepi atas viewport masih di wilayah solid gradien layar (0-62%),
- * jadi warnanya persis [screenColorState]. Tepi bawah viewport berada
- * di sekitar 78% tinggi layar, tempat gradien layar sudah menggelap
- * ~26% ke hitam; strip bawah memakai warna itu. Selisih kecil dari
- * gradien sebenarnya di tengah strip tertutup alpha strip yang juga
- * kecil di sana, dan kedua ujung strip persis bertemu latar.
+ * Warna strip dihitung persis dari gradien latar sheet
+ * ([LyricsSheetBackground]: solid sampai 62% tinggi layar, lalu
+ * menggelap 55% ke hitam di dasar) pada posisi vertikal strip
+ * sebenarnya ([startFraction]..[endFraction] dari tinggi sheet),
+ * dengan alpha naik dari 0 di sisi dalam ke 1 di tepi viewport.
+ * Karena warnanya sama dengan latar di setiap titik, strip tidak
+ * terlihat sebagai pita/blok terpisah di atas warna dominan cerah;
+ * yang terlihat hanya teks yang memudar ke latar. Strip juga harus
+ * full-bleed (lihat pemanggil): strip yang berhenti di padding
+ * kolom memperlihatkan tepi vertikalnya.
  */
 @Composable
 private fun LyricsEdgeFade(
     screenColorState: State<Color>,
     isTop: Boolean,
+    startFraction: Float,
+    endFraction: Float,
     modifier: Modifier = Modifier
 ) {
     val screenColor by screenColorState
-    val brush = remember(screenColor, isTop) {
+    val brush = remember(screenColor, isTop, startFraction, endFraction) {
+        fun backgroundAt(fraction: Float): Color {
+            val f = fraction.coerceIn(0f, 1f)
+            val darken = if (f <= 0.62f) 0f else 0.55f * (f - 0.62f) / 0.38f
+            return lerp(screenColor, Color.Black, darken)
+        }
         if (isTop) {
-            Brush.verticalGradient(listOf(screenColor, Color.Transparent))
+            Brush.verticalGradient(
+                0f to backgroundAt(startFraction),
+                1f to backgroundAt(endFraction).copy(alpha = 0f)
+            )
         } else {
             Brush.verticalGradient(
-                listOf(Color.Transparent, lerp(screenColor, Color.Black, 0.26f))
+                0f to backgroundAt(startFraction).copy(alpha = 0f),
+                1f to backgroundAt(endFraction)
             )
         }
     }
