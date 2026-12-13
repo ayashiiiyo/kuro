@@ -8,9 +8,9 @@
     <string name="trending_title">Trending Now</string>
     <string name="library_title">Your Collection</string>
     <string name="widget_compact_description">Compact Kuro music player</string>
-    <string name="widget_square_description">Mini Kuro music player</string>
+    <string name="widget_square_description">Large Kuro music player</string>
     <string name="widget_compact_name">Kuro · Compact Player</string>
-    <string name="widget_square_name">Kuro · Mini Player</string>
+    <string name="widget_square_name">Kuro · Large Player</string>
     <string name="widget_placeholder_title">Open Kuro to start playing</string>
     <string name="widget_placeholder_artist">Your music, always close</string>
     <string name="widget_artwork_desc">Album artwork</string>
@@ -21,6 +21,9 @@
     <string name="widget_repeat_desc">Repeat mode</string>
     <string name="widget_label">Kuro</string>
     <string name="widget_progress_desc">Playback progress</string>
+    <string name="widget_volume_desc">Volume level</string>
+    <string name="widget_volume_down_desc">Volume down</string>
+    <string name="widget_volume_up_desc">Volume up</string>
     <string name="widget_preview_title">Midnight Drive</string>
     <string name="widget_preview_artist">Kuro</string>
 

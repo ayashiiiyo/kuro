@@ -6,14 +6,12 @@ import android.appwidget.AppWidgetProvider
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.media.AudioManager
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.LinearGradient
 import android.graphics.Paint
-import android.graphics.Path
 import android.graphics.RectF
-import android.graphics.Shader
 import android.graphics.drawable.BitmapDrawable
 import android.widget.RemoteViews
 import android.os.Bundle
@@ -63,10 +61,15 @@ private object WidgetRenderer {
     @Volatile private var artworkJob: Job? = null
     @Volatile private var cachedArtworkBitmap: Bitmap? = null
     @Volatile private var cachedSourceBitmap: Bitmap? = null
-    @Volatile private var cachedCompactBgKey: String? = null
-    @Volatile private var cachedCompactBgBitmap: Bitmap? = null
-    @Volatile private var cachedSquareBgKey: String? = null
-    @Volatile private var cachedSquareBgBitmap: Bitmap? = null
+    @Volatile private var cachedLargeArtKey: String? = null
+    @Volatile private var cachedLargeArtBitmap: Bitmap? = null
+    /* Which layout each large-provider widget currently uses. Widgets
+       placed before 4.2.2 may still sit at the old 2x2 size; those get
+       the compact layout until resized, instead of a squashed large
+       layout with clipped controls. Updated on every full render so
+       the per-second ticker can pick the same layout without an
+       options IPC per tick. */
+    private val largeUsesCompactLayout = mutableMapOf<Int, Boolean>()
 
     /* Finding 29: the widget providers are exported, so any app can send
        APPWIDGET_UPDATE broadcasts. External updates are coalesced to at
@@ -309,10 +312,8 @@ private object WidgetRenderer {
             artworkLoadInProgressFor = null
             cachedArtworkBitmap = null
             cachedSourceBitmap = null
-            cachedCompactBgKey = null
-            cachedCompactBgBitmap = null
-            cachedSquareBgKey = null
-            cachedSquareBgBitmap = null
+            cachedLargeArtKey = null
+            cachedLargeArtBitmap = null
         }
     }
 
@@ -333,10 +334,8 @@ private object WidgetRenderer {
             if (track != null && artworkLoadedFor != track.id) {
                 cachedArtworkBitmap = null
                 cachedSourceBitmap = null
-                cachedCompactBgKey = null
-                cachedCompactBgBitmap = null
-                cachedSquareBgKey = null
-                cachedSquareBgBitmap = null
+                cachedLargeArtKey = null
+                cachedLargeArtBitmap = null
             }
         }
         val playing = prefs.getBoolean(KEY_PLAYING, false)
@@ -356,7 +355,8 @@ private object WidgetRenderer {
             append(if (track != null) trackRaw.orEmpty() else "").append('|')
             append(playing).append('|').append(repeatMode).append('|').append(duration).append('|')
             append(if (playing) 0L else position / 1000L).append('|')
-            append(artworkLoadedFor.orEmpty()).append('|').append(artworkInBackoff)
+            append(artworkLoadedFor.orEmpty()).append('|').append(artworkInBackoff).append('|')
+            append((volumeFraction(context) * 100).toInt())
         }
         if (!force && signature == lastRenderedSignature) return
         /* One hairline bitmap shared by every widget in this render. */
@@ -386,25 +386,67 @@ private object WidgetRenderer {
         }
     }
 
-    private fun resolveWidgetDimensions(context: Context, manager: AppWidgetManager, id: Int, square: Boolean): Triple<Int, Int, Float> {
+    private fun widgetSizeDp(manager: AppWidgetManager, id: Int, large: Boolean): Pair<Float, Float> {
         val options = try { manager.getAppWidgetOptions(id) } catch (_: Exception) { null }
-        val defaultW = if (square) 180 else 340
-        val defaultH = if (square) 180 else 170
+        val defaultW = if (large) 340 else 340
+        val defaultH = if (large) 255 else 160
         val minW = options?.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, 0)?.takeIf { it > 0 } ?: defaultW
         val maxW = options?.getInt(AppWidgetManager.OPTION_APPWIDGET_MAX_WIDTH, 0)?.takeIf { it > 0 } ?: minW
         val minH = options?.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, 0)?.takeIf { it > 0 } ?: defaultH
         val maxH = options?.getInt(AppWidgetManager.OPTION_APPWIDGET_MAX_HEIGHT, 0)?.takeIf { it > 0 } ?: minH
-        val widthDp = ((minW + maxW) / 2f).coerceIn(140f, 520f)
-        val heightDp = ((minH + maxH) / 2f).coerceIn(64f, 420f)
-        val aspect = (widthDp / heightDp).coerceIn(0.6f, 4.5f)
-        val widthPx = 220
-        val heightPx = (widthPx / aspect).toInt().coerceIn(72, 160)
-        val cornerRadiusPx = (24f * (widthPx / widthDp)).coerceIn(10f, 28f)
-        return Triple(widthPx, heightPx, cornerRadiusPx)
+        return ((minW + maxW) / 2f) to ((minH + maxH) / 2f)
+    }
+
+    /* Large layout only when the widget is actually large; a legacy
+       2x2 placement of the large provider falls back to the compact
+       layout rather than squashing artwork and clipping controls. */
+    private fun usesLargeLayout(manager: AppWidgetManager, id: Int): Boolean {
+        val (widthDp, heightDp) = widgetSizeDp(manager, id, large = true)
+        val large = widthDp >= 260f && heightDp >= 190f
+        synchronized(stateLock) { largeUsesCompactLayout[id] = !large }
+        return large
+    }
+
+    private fun volumeFraction(context: Context): Float {
+        return try {
+            val audio = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            val max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+            if (max <= 0) 0f else audio.getStreamVolume(AudioManager.STREAM_MUSIC).toFloat() / max
+        } catch (_: Exception) {
+            0f
+        }
+    }
+
+    /* Artwork bitmap for the fixed square compact slot or the weighted
+       large slot. The large slot's aspect comes from the widget size,
+       and the source is center-cropped into it, never stretched. */
+    private fun artworkBitmapFor(trackId: String?, large: Boolean, manager: AppWidgetManager, id: Int): Bitmap? {
+        if (trackId == null || artworkLoadedFor != trackId) return null
+        if (!large) return cachedArtworkBitmap
+        val source = cachedSourceBitmap ?: return cachedArtworkBitmap
+        val (widthDp, heightDp) = widgetSizeDp(manager, id, large = true)
+        val boxW = (widthDp - 32f) * 0.42f
+        val boxH = (heightDp - 32f).coerceAtLeast(80f)
+        val aspect = (boxW / boxH).coerceIn(0.45f, 1.6f)
+        val bucket = (aspect * 10).toInt()
+        val key = "${trackId}_$bucket"
+        synchronized(stateLock) {
+            val existing = cachedLargeArtBitmap
+            if (cachedLargeArtKey == key && existing != null && !existing.isRecycled) return existing
+        }
+        val widthPx = 320
+        val heightPx = (widthPx / aspect).toInt().coerceIn(200, 560)
+        val bitmap = roundedBitmap(source, widthPx, heightPx, 36f)
+        synchronized(stateLock) {
+            cachedLargeArtKey = key
+            cachedLargeArtBitmap = bitmap
+        }
+        return bitmap
     }
 
     private fun render(context: Context, manager: AppWidgetManager, id: Int, square: Boolean, track: Track?, playing: Boolean, position: Long, duration: Long, repeatMode: Int, progressBitmap: Bitmap?) {
-        val views = RemoteViews(context.packageName, if (square) R.layout.widget_kuro_square else R.layout.widget_kuro_compact)
+        val large = square && usesLargeLayout(manager, id)
+        val views = RemoteViews(context.packageName, if (large) R.layout.widget_kuro_square else R.layout.widget_kuro_compact)
         val open = Intent(context, MainActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
             putExtra(MainActivity.EXTRA_EXPAND_PLAYER, true)
@@ -414,53 +456,53 @@ private object WidgetRenderer {
         val artist = track?.artist?.takeIf(String::isNotBlank) ?: context.getString(R.string.widget_placeholder_artist)
         views.setTextViewText(R.id.widget_title, title)
         views.setTextViewText(R.id.widget_artist, artist)
-        val (wPx, hPx, radiusPx) = resolveWidgetDimensions(context, manager, id, square)
-        val artworkReady = cachedArtworkBitmap != null && artworkLoadedFor == track?.id
-        /* Monochrome card for both widgets: artwork melts into black
-           (from the left on compact, from the top on square) instead of
-           covering the whole widget in color. Without artwork it is a
-           plain black card. */
-        val source = if (artworkReady) cachedSourceBitmap else null
-        views.setImageViewBitmap(
-            R.id.widget_bg_art,
-            renderMonochromeBackground(track?.id.orEmpty(), source, square, wPx, hPx, radiusPx)
-        )
+        val artwork = artworkBitmapFor(track?.id, large, manager, id)
+        if (artwork != null) {
+            views.setImageViewBitmap(R.id.widget_artwork, artwork)
+        } else {
+            views.setImageViewResource(R.id.widget_artwork, R.drawable.widget_artwork_placeholder)
+        }
         val fraction = if (duration > 0) (position.toFloat() / duration.toFloat()).coerceIn(0f, 1f) else 0f
         views.setImageViewBitmap(R.id.widget_progress_wave, progressBitmap ?: renderHairlineProgress(fraction))
-        if (!square) {
-            views.setTextViewText(R.id.widget_time_elapsed, formatWidgetTime(position))
+        views.setTextViewText(R.id.widget_time_elapsed, formatWidgetTime(position))
+        if (large) {
             views.setTextViewText(R.id.widget_time_total, formatWidgetTime(duration))
+            views.setImageViewBitmap(R.id.widget_volume_level, renderHairlineBitmap(volumeFraction(context)))
+            views.setContentDescription(R.id.widget_volume_down, context.getString(R.string.widget_volume_down_desc))
+            views.setContentDescription(R.id.widget_volume_up, context.getString(R.string.widget_volume_up_desc))
+            setAction(context, views, R.id.widget_volume_down, KuroWidgetActionReceiver.ACTION_VOLUME_DOWN, id * 10 + 6)
+            setAction(context, views, R.id.widget_volume_up, KuroWidgetActionReceiver.ACTION_VOLUME_UP, id * 10 + 7)
+        } else {
+            val remaining = (duration - position).coerceAtLeast(0L)
+            views.setTextViewText(R.id.widget_time_remaining, "-" + formatWidgetTime(remaining))
+            views.setImageViewResource(
+                R.id.widget_favorite,
+                if (track?.isFavorite == true) R.drawable.ic_widget_star_filled else R.drawable.ic_widget_star_outline
+            )
+            views.setContentDescription(R.id.widget_favorite, context.getString(R.string.widget_favorite_desc))
+            setAction(context, views, R.id.widget_favorite, KuroWidgetActionReceiver.ACTION_FAVORITE, id * 10 + 4)
         }
         views.setImageViewResource(R.id.widget_play, if (playing) R.drawable.ic_kuro_pause else R.drawable.ic_kuro_play)
         views.setContentDescription(R.id.widget_play, context.getString(R.string.widget_play_desc))
         views.setContentDescription(R.id.widget_previous, context.getString(R.string.widget_previous_desc))
         views.setContentDescription(R.id.widget_next, context.getString(R.string.widget_next_desc))
-        views.setImageViewResource(
-            R.id.widget_favorite,
-            if (track?.isFavorite == true) R.drawable.ic_widget_heart_filled else R.drawable.ic_widget_heart_outline
-        )
         val repeatRes = when (repeatMode) {
             Player.REPEAT_MODE_ONE -> R.drawable.ic_notif_repeat_one
             Player.REPEAT_MODE_ALL -> R.drawable.ic_notif_repeat_all
             else -> R.drawable.ic_notif_repeat_off
         }
-        if (!square) {
-            views.setImageViewResource(R.id.widget_repeat, repeatRes)
-            views.setContentDescription(R.id.widget_repeat, context.getString(R.string.widget_repeat_desc))
-        }
+        views.setImageViewResource(R.id.widget_repeat, repeatRes)
+        views.setContentDescription(R.id.widget_repeat, context.getString(R.string.widget_repeat_desc))
         setAction(context, views, R.id.widget_play, KuroWidgetActionReceiver.ACTION_PLAY_PAUSE, id * 10 + 1)
         setAction(context, views, R.id.widget_next, KuroWidgetActionReceiver.ACTION_NEXT, id * 10 + 2)
         setAction(context, views, R.id.widget_previous, KuroWidgetActionReceiver.ACTION_PREVIOUS, id * 10 + 3)
-        setAction(context, views, R.id.widget_favorite, KuroWidgetActionReceiver.ACTION_FAVORITE, id * 10 + 4)
-        if (!square) {
-            setAction(context, views, R.id.widget_repeat, KuroWidgetActionReceiver.ACTION_REPEAT, id * 10 + 5)
-        }
+        setAction(context, views, R.id.widget_repeat, KuroWidgetActionReceiver.ACTION_REPEAT, id * 10 + 5)
         manager.updateAppWidget(id, views)
     }
 
     /* Per-second ticker path: only the progress views change, so send a
-       partial update instead of re-parceling the artwork background and
-       every control each second. Position/duration/playing come from the
+       partial update instead of re-parceling the artwork and every
+       control each second. Position/duration/playing come from the
        player's in-memory state (efficiency #1): no persisted snapshot is
        read or written per tick, so a process death mid-song restores the
        position from the last play/pause/seek/track-change persist. */
@@ -475,20 +517,57 @@ private object WidgetRenderer {
                 val fraction = if (duration > 0) (position.toFloat() / duration.toFloat()).coerceIn(0f, 1f) else 0f
                 /* One hairline bitmap shared by every widget. */
                 val progressBitmap = renderHairlineProgress(fraction)
+                val remaining = (duration - position).coerceAtLeast(0L)
                 compactIds.forEach { id ->
                     val views = RemoteViews(context.packageName, R.layout.widget_kuro_compact)
                     views.setImageViewBitmap(R.id.widget_progress_wave, progressBitmap)
                     views.setTextViewText(R.id.widget_time_elapsed, formatWidgetTime(position))
-                    views.setTextViewText(R.id.widget_time_total, formatWidgetTime(duration))
+                    views.setTextViewText(R.id.widget_time_remaining, "-" + formatWidgetTime(remaining))
                     manager.partiallyUpdateAppWidget(id, views)
                 }
                 squareIds.forEach { id ->
-                    val views = RemoteViews(context.packageName, R.layout.widget_kuro_square)
-                    views.setImageViewBitmap(R.id.widget_progress_wave, progressBitmap)
-                    manager.partiallyUpdateAppWidget(id, views)
+                    /* After a process restart the layout-choice cache is
+                       empty; resolve it once from widget options instead
+                       of assuming the large layout. */
+                    val known = synchronized(stateLock) { largeUsesCompactLayout[id] }
+                    val compactFallback = known ?: !usesLargeLayout(manager, id)
+                    if (compactFallback) {
+                        val views = RemoteViews(context.packageName, R.layout.widget_kuro_compact)
+                        views.setImageViewBitmap(R.id.widget_progress_wave, progressBitmap)
+                        views.setTextViewText(R.id.widget_time_elapsed, formatWidgetTime(position))
+                        views.setTextViewText(R.id.widget_time_remaining, "-" + formatWidgetTime(remaining))
+                        manager.partiallyUpdateAppWidget(id, views)
+                    } else {
+                        val views = RemoteViews(context.packageName, R.layout.widget_kuro_square)
+                        views.setImageViewBitmap(R.id.widget_progress_wave, progressBitmap)
+                        views.setTextViewText(R.id.widget_time_elapsed, formatWidgetTime(position))
+                        views.setTextViewText(R.id.widget_time_total, formatWidgetTime(duration))
+                        manager.partiallyUpdateAppWidget(id, views)
+                    }
                 }
             } catch (_: Exception) {}
         }
+    }
+
+    /* Same hairline look as the progress bar, but a fresh bitmap: the
+       volume level must not share the reused progress bitmap, which the
+       ticker redraws every second. Only rendered on full updates. */
+    private fun renderHairlineBitmap(fraction: Float): Bitmap {
+        val width = 480
+        val height = 28
+        val output = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(output)
+        val midY = height / 2f
+        val knobRadius = 8f
+        val startX = knobRadius
+        val endX = width - knobRadius
+        val knobX = startX + (endX - startX) * fraction.coerceIn(0f, 1f)
+        canvas.drawLine(startX, midY, endX, midY, progressTrackPaint)
+        if (knobX > startX) {
+            canvas.drawLine(startX, midY, knobX, midY, progressFilledPaint)
+        }
+        canvas.drawCircle(knobX, midY, knobRadius, progressKnobPaint)
+        return output
     }
 
     private fun formatWidgetTime(ms: Long): String {
@@ -527,90 +606,6 @@ private object WidgetRenderer {
             canvas.drawLine(startX, midY, knobX, midY, progressFilledPaint)
         }
         canvas.drawCircle(knobX, midY, knobRadius, progressKnobPaint)
-        return output
-    }
-
-    /* Monochrome widget card: near-black background with the artwork
-       melting into it, from the left on compact and from the top on
-       square, so color stays an accent instead of covering the widget.
-       Rounded corners and a hairline border are baked in. Cached per
-       track, shape, and size; the per-second ticker never re-renders
-       or re-sends it. A null source renders the plain black fallback. */
-    private fun renderMonochromeBackground(trackId: String, source: Bitmap?, square: Boolean, width: Int, height: Int, cornerRadius: Float): Bitmap {
-        val bgWidth = (width * 2).coerceIn(400, 640)
-        val bgHeight = (height * 2).coerceIn(200, 480)
-        val cacheKey = "${trackId}_${if (source == null) "none" else "art"}_${bgWidth}x${bgHeight}_${cornerRadius.toInt()}"
-        synchronized(stateLock) {
-            val existing = if (square) cachedSquareBgBitmap else cachedCompactBgBitmap
-            val existingKey = if (square) cachedSquareBgKey else cachedCompactBgKey
-            if (existingKey == cacheKey && existing != null && !existing.isRecycled) {
-                return existing
-            }
-        }
-        val cardColor = Color.rgb(10, 10, 12)
-        val output = Bitmap.createBitmap(bgWidth, bgHeight, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(output)
-        val radius = cornerRadius * 2f
-        val clipPath = Path().apply {
-            addRoundRect(RectF(0f, 0f, bgWidth.toFloat(), bgHeight.toFloat()), radius, radius, Path.Direction.CW)
-        }
-        canvas.clipPath(clipPath)
-        canvas.drawColor(cardColor)
-        if (source != null) {
-            val regionWidth = if (square) bgWidth.toFloat() else bgWidth * 0.46f
-            val regionHeight = if (square) bgHeight * 0.66f else bgHeight.toFloat()
-            val scale = maxOf(regionWidth / source.width, regionHeight / source.height)
-            val dx = (regionWidth - source.width * scale) * 0.5f
-            val dy = (regionHeight - source.height * scale) * 0.5f
-            val matrix = android.graphics.Matrix().apply {
-                setScale(scale, scale)
-                postTranslate(dx, dy)
-            }
-            canvas.save()
-            canvas.clipRect(0f, 0f, regionWidth, regionHeight)
-            canvas.drawBitmap(source, matrix, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
-            /* Slight calm-down so bright covers sit in the monochrome card. */
-            canvas.drawColor(Color.argb(28, 5, 5, 8))
-            canvas.restore()
-            val fadePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                shader = if (square) {
-                    LinearGradient(
-                        0f, bgHeight * 0.22f, 0f, bgHeight * 0.72f,
-                        intArrayOf(Color.TRANSPARENT, cardColor),
-                        floatArrayOf(0f, 1f),
-                        Shader.TileMode.CLAMP
-                    )
-                } else {
-                    LinearGradient(
-                        bgWidth * 0.16f, 0f, bgWidth * 0.48f, 0f,
-                        intArrayOf(Color.TRANSPARENT, cardColor),
-                        floatArrayOf(0f, 1f),
-                        Shader.TileMode.CLAMP
-                    )
-                }
-            }
-            canvas.drawRect(0f, 0f, bgWidth.toFloat(), bgHeight.toFloat(), fadePaint)
-        }
-        val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeWidth = 2f
-            color = Color.argb(40, 255, 255, 255)
-        }
-        canvas.drawRoundRect(
-            RectF(1f, 1f, bgWidth - 1f, bgHeight - 1f),
-            (radius - 1f).coerceAtLeast(0f),
-            (radius - 1f).coerceAtLeast(0f),
-            strokePaint
-        )
-        synchronized(stateLock) {
-            if (square) {
-                cachedSquareBgKey = cacheKey
-                cachedSquareBgBitmap = output
-            } else {
-                cachedCompactBgKey = cacheKey
-                cachedCompactBgBitmap = output
-            }
-        }
         return output
     }
 
@@ -663,26 +658,29 @@ private object WidgetRenderer {
                     if (artworkLoadInProgressFor == track.id) artworkLoadInProgressFor = null
                     return@launch
                 }
-                val rounded = roundedBitmap(bitmap)
+                val rounded = roundedBitmap(bitmap, 192, 192, 38f)
                 clearArtworkFailure()
                 synchronized(stateLock) {
                     cachedArtworkBitmap = rounded
                     cachedSourceBitmap = bitmap
-                    cachedCompactBgKey = null
-                    cachedCompactBgBitmap = null
-                    cachedSquareBgKey = null
-                    cachedSquareBgBitmap = null
+                    cachedLargeArtKey = null
+                    cachedLargeArtBitmap = null
                     artworkLoadedFor = track.id
                 }
                 val (compactIds, squareIds) = widgetIds(context)
-                (compactIds + squareIds).forEach { id ->
+                compactIds.forEach { id ->
                     if (context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_TRACK, null)?.let(::decodeTrack)?.id != track.id) return@forEach
-                    val isSquare = id in squareIds
-                    val (wPx, hPx, radiusPx) = resolveWidgetDimensions(context, manager, id, isSquare)
-                    val views = RemoteViews(context.packageName, if (isSquare) R.layout.widget_kuro_square else R.layout.widget_kuro_compact)
+                    val views = RemoteViews(context.packageName, R.layout.widget_kuro_compact)
+                    views.setImageViewBitmap(R.id.widget_artwork, rounded)
+                    manager.partiallyUpdateAppWidget(id, views)
+                }
+                squareIds.forEach { id ->
+                    if (context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_TRACK, null)?.let(::decodeTrack)?.id != track.id) return@forEach
+                    val large = usesLargeLayout(manager, id)
+                    val views = RemoteViews(context.packageName, if (large) R.layout.widget_kuro_square else R.layout.widget_kuro_compact)
                     views.setImageViewBitmap(
-                        R.id.widget_bg_art,
-                        renderMonochromeBackground(track.id, bitmap, isSquare, wPx, hPx, radiusPx)
+                        R.id.widget_artwork,
+                        artworkBitmapFor(track.id, large, manager, id) ?: rounded
                     )
                     manager.partiallyUpdateAppWidget(id, views)
                 }
@@ -699,30 +697,35 @@ private object WidgetRenderer {
             }
         }
     }
-    private fun roundedBitmap(source: Bitmap): Bitmap {
-        val size = 192
-        val radius = 38f
-        val output = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+    /* Center-crop the source into a rounded-rect bitmap of the exact
+       slot size, so artwork is cropped, never stretched. */
+    private fun roundedBitmap(source: Bitmap, width: Int, height: Int, radius: Float): Bitmap {
+        val output = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(output)
         val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
         val shader = android.graphics.BitmapShader(source, android.graphics.Shader.TileMode.CLAMP, android.graphics.Shader.TileMode.CLAMP)
-        val scale = maxOf(size.toFloat() / source.width, size.toFloat() / source.height)
-        val dx = (size.toFloat() - source.width * scale) * 0.5f
-        val dy = (size.toFloat() - source.height * scale) * 0.5f
+        val scale = maxOf(width.toFloat() / source.width, height.toFloat() / source.height)
+        val dx = (width.toFloat() - source.width * scale) * 0.5f
+        val dy = (height.toFloat() - source.height * scale) * 0.5f
         val matrix = android.graphics.Matrix().apply {
             setScale(scale, scale)
             postTranslate(dx, dy)
         }
         shader.setLocalMatrix(matrix)
         paint.shader = shader
-        val rect = RectF(0f, 0f, size.toFloat(), size.toFloat())
+        val rect = RectF(0f, 0f, width.toFloat(), height.toFloat())
         canvas.drawRoundRect(rect, radius, radius, paint)
         val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
             strokeWidth = 1.5f
             color = Color.argb(38, 255, 255, 255)
         }
-        canvas.drawRoundRect(RectF(0.75f, 0.75f, size - 0.75f, size - 0.75f), radius - 0.75f, radius - 0.75f, borderPaint)
+        canvas.drawRoundRect(
+            RectF(0.75f, 0.75f, width - 0.75f, height - 0.75f),
+            (radius - 0.75f).coerceAtLeast(0f),
+            (radius - 0.75f).coerceAtLeast(0f),
+            borderPaint
+        )
         return output
     }
 }
@@ -759,6 +762,8 @@ class KuroWidgetActionReceiver : android.content.BroadcastReceiver() {
         const val ACTION_PREVIOUS = "com.ayashii.kuro.widget.PREVIOUS"
         const val ACTION_FAVORITE = "com.ayashii.kuro.widget.FAVORITE"
         const val ACTION_REPEAT = "com.ayashii.kuro.widget.REPEAT"
+        const val ACTION_VOLUME_DOWN = "com.ayashii.kuro.widget.VOLUME_DOWN"
+        const val ACTION_VOLUME_UP = "com.ayashii.kuro.widget.VOLUME_UP"
     }
 
     override fun onReceive(context: Context, intent: Intent) {
@@ -766,6 +771,22 @@ class KuroWidgetActionReceiver : android.content.BroadcastReceiver() {
         if (command == null) return
 
         val appContext = context.applicationContext
+        /* Volume buttons act on the system music stream directly; no
+           playback controller needed, and they work while paused. */
+        if (command == ACTION_VOLUME_DOWN || command == ACTION_VOLUME_UP) {
+            try {
+                val audio = appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                audio.adjustStreamVolume(
+                    AudioManager.STREAM_MUSIC,
+                    if (command == ACTION_VOLUME_UP) AudioManager.ADJUST_RAISE else AudioManager.ADJUST_LOWER,
+                    0
+                )
+            } catch (e: Exception) {
+                android.util.Log.e(TAG, "Widget volume command failed: ${e.message}")
+            }
+            WidgetRenderer.updateNow(appContext, force = true)
+            return
+        }
         val pendingResult = goAsync()
         val handler = android.os.Handler(android.os.Looper.getMainLooper())
         val finished = java.util.concurrent.atomic.AtomicBoolean(false)

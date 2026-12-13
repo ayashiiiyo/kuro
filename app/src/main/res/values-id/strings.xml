@@ -8,9 +8,9 @@
     <string name="trending_title">Lagu Populer</string>
     <string name="library_title">Koleksi Anda</string>
     <string name="widget_compact_description">Pemutar musik Kuro ringkas</string>
-    <string name="widget_square_description">Pemutar musik Kuro mini</string>
+    <string name="widget_square_description">Pemutar musik Kuro besar</string>
     <string name="widget_compact_name">Kuro · Pemutar Ringkas</string>
-    <string name="widget_square_name">Kuro · Pemutar Mini</string>
+    <string name="widget_square_name">Kuro · Pemutar Besar</string>
     <string name="widget_placeholder_title">Buka Kuro untuk memutar</string>
     <string name="widget_placeholder_artist">Musikmu, selalu dekat</string>
     <string name="widget_artwork_desc">Gambar album</string>

@@ -4,6 +4,39 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+
+/* Widget picker previews must be raster PNGs: several OEM launchers
+   ignore previewLayout and vector previewImage drawables and show a
+   grey grid instead. The PNGs live in the repo as base64 text under
+   src/main/widget-previews (so they can travel through text-only
+   pushes) and are decoded into a generated drawable-nodpi resource
+   directory at build time. */
+val widgetPreviewSourceDir = layout.projectDirectory.dir("src/main/widget-previews")
+val widgetPreviewResDir = layout.buildDirectory.dir("generated/widgetPreviews/res")
+val generateWidgetPreviews by tasks.registering {
+    inputs.dir(widgetPreviewSourceDir)
+    outputs.dir(widgetPreviewResDir)
+    doLast {
+        val outDir = widgetPreviewResDir.get().asFile.resolve("drawable-nodpi")
+        outDir.deleteRecursively()
+        outDir.mkdirs()
+        widgetPreviewSourceDir.asFile.listFiles { f -> f.name.endsWith(".png.b64") }
+            ?.forEach { encoded ->
+                val pngName = encoded.name.removeSuffix(".b64")
+                val bytes = java.util.Base64.getMimeDecoder()
+                    .decode(encoded.readText())
+                outDir.resolve(pngName).writeBytes(bytes)
+            }
+    }
+}
+tasks.configureEach {
+    if (name.contains("Resources") || name.startsWith("package") ||
+        name.startsWith("lint")
+    ) {
+        dependsOn(generateWidgetPreviews)
+    }
+}
+
 android {
     namespace = "com.ayashii.kuro"
     compileSdk = 34
@@ -12,8 +45,8 @@ android {
         applicationId = "com.ayashii.kuro"
         minSdk = 26
         targetSdk = 34
-        versionCode = 82
-        versionName = "4.2.1"
+        versionCode = 83
+        versionName = "4.2.2"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -65,6 +98,11 @@ android {
     buildFeatures {
         compose = true
         buildConfig = true
+    }
+    sourceSets {
+        getByName("main") {
+            res.srcDir(widgetPreviewResDir.get().asFile)
+        }
     }
     lint {
         checkReleaseBuilds = false
