@@ -498,6 +498,7 @@ fun FullScreenLyricsSheet(
                     .onGloballyPositioned { viewportTopPx = it.positionInRoot().y }
             ) {
                 val viewportMaxHeight = maxHeight
+                val viewportMaxWidth = maxWidth
                 Box(
                     modifier = Modifier.fillMaxSize()
                 ) {
@@ -585,7 +586,7 @@ fun FullScreenLyricsSheet(
                             modifier = Modifier
                                 .align(Alignment.TopCenter)
                                 .offset(x = (-16).dp)
-                                .width(maxWidth + 32.dp)
+                                .width(viewportMaxWidth + 32.dp)
                                 .height(topFadeHeight)
                         )
                         LyricsEdgeFade(
@@ -597,7 +598,7 @@ fun FullScreenLyricsSheet(
                             modifier = Modifier
                                 .align(Alignment.BottomCenter)
                                 .offset(x = (-16).dp)
-                                .width(maxWidth + 32.dp)
+                                .width(viewportMaxWidth + 32.dp)
                                 .height(bottomFadeHeight)
                         )
                     }
