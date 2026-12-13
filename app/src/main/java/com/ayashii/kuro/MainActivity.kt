@@ -289,8 +289,11 @@ fun MainAppScreen(viewModel: MusicViewModel, onPageChanged: (Int) -> Unit = {}) 
     }
 
     LaunchedEffect(Unit) {
-        if (!UpdateManager.hasCheckedThisSession && savedUpdateVersion.isBlank()) {
-            UpdateManager.hasCheckedThisSession = true
+        /* No per-process session gate: the playback service keeps this
+           process alive for days, so gating on it meant reopening the app
+           never rechecked. checkForUpdate itself throttles the network
+           fetch and returns the cached result between checks. */
+        if (savedUpdateVersion.isBlank()) {
             val update = UpdateManager.getInstance(context).checkForUpdate(force = false)
             if (update != null) {
                 savedUpdateVersion = update.versionName
@@ -684,6 +687,7 @@ fun MainAppScreen(viewModel: MusicViewModel, onPageChanged: (Int) -> Unit = {}) 
                     UpdateManager.getInstance(context).startDownloadAndInstall(updateInfo)
                 },
                 onDismiss = {
+                    UpdateManager.getInstance(context).markUpdateDismissed(updateInfo.versionName)
                     savedUpdateVersion = ""
                     savedUpdateNotes = ""
                     savedUpdateUrl = ""

@@ -46,9 +46,20 @@ class UpdateManager private constructor(private val context: Context) {
         private const val TAG = "KuroUpdateManager"
         private const val PREFS_NAME = "kuro_update_prefs"
         private const val KEY_LAST_CHECK_TIME = "last_check_timestamp"
-        /* 6h: avoid burning the GitHub API rate limit on periodic polls; cached*/
-        /* results are still surfaced between checks.*/
-        private const val MIN_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000L
+        private const val KEY_CACHED_VERSION = "cached_update_version"
+        private const val KEY_CACHED_NOTES = "cached_update_notes"
+        private const val KEY_CACHED_URL = "cached_update_url"
+        private const val KEY_CACHED_APK_NAME = "cached_update_apk_name"
+        private const val KEY_DISMISSED_VERSION = "dismissed_update_version"
+        /* A failed fetch retries after this, not on every app open. */
+        private const val FAILURE_BACKOFF_MS = 10 * 60 * 1000L
+        /* 1h between network fetches: far below the unauthenticated GitHub*/
+        /* API rate limit, short enough that a same-day release is offered*/
+        /* automatically. The last found update is cached and surfaced*/
+        /* between checks. (The old 6h window, with the timestamp written*/
+        /* before the fetch and no cache, hid same-day releases and made*/
+        /* users update manually.)*/
+        private const val MIN_CHECK_INTERVAL_MS = 60 * 60 * 1000L
         private const val NOTIFICATION_CHANNEL_UPDATE = "kuro_app_update_channel"
         private const val NOTIFICATION_ID_UPDATE = 2002
         private const val GITHUB_RELEASES_API_URL = "https://api.github.com/repos/ayashiiiyo/kuro/releases/latest"
@@ -56,9 +67,6 @@ class UpdateManager private constructor(private val context: Context) {
 
         @Volatile
         private var instance: UpdateManager? = null
-
-        @Volatile
-        var hasCheckedThisSession = false
 
         fun getInstance(context: Context): UpdateManager {
             return instance ?: synchronized(this) {
@@ -103,12 +111,11 @@ class UpdateManager private constructor(private val context: Context) {
         val now = System.currentTimeMillis()
 
         if (!force && (now - lastCheck < MIN_CHECK_INTERVAL_MS)) {
-            Log.d(TAG, "Update check throttled. Skipping.")
-            return@withContext null
+            Log.d(TAG, "Update check throttled. Returning cached result.")
+            return@withContext cachedUpdate(prefs)?.takeUnless { isDismissed(prefs, it.versionName) }
         }
 
         try {
-            prefs.edit().putLong(KEY_LAST_CHECK_TIME, now).apply()
             val request = Request.Builder()
                 .url(GITHUB_RELEASES_API_URL)
                 .header("Accept", "application/vnd.github+json")
@@ -119,6 +126,7 @@ class UpdateManager private constructor(private val context: Context) {
             if (!response.isSuccessful) {
                 Log.w(TAG, "GitHub API returned ${response.code}")
                 response.close()
+                recordCheckFailure(prefs, now)
                 return@withContext null
             }
 
@@ -126,12 +134,24 @@ class UpdateManager private constructor(private val context: Context) {
                 response.body.readStringCapped(MAX_RELEASE_JSON_BYTES)
             } finally {
                 response.close()
-            } ?: return@withContext null
+            } ?: run {
+                recordCheckFailure(prefs, now)
+                return@withContext null
+            }
             val json = JSONObject(bodyString)
             val tagName = json.optString("tag_name", "").trim().removePrefix("v").removePrefix("V").trim()
             val releaseNotes = json.optString("body", "").trim()
 
-            if (tagName.isBlank()) return@withContext null
+            if (tagName.isBlank()) {
+                recordCheckFailure(prefs, now)
+                return@withContext null
+            }
+
+            /* Only a successful fetch starts the throttle window. Writing
+               the timestamp before the request (as before) meant one
+               failed or rate-limited check silently suppressed automatic
+               update detection for the next 6 hours. */
+            prefs.edit().putLong(KEY_LAST_CHECK_TIME, now).apply()
 
             val currentVersion = BuildConfig.VERSION_NAME
             if (isNewerVersion(currentVersion, tagName)) {
@@ -175,18 +195,90 @@ class UpdateManager private constructor(private val context: Context) {
                     isTrustedUpdateDownloadUrl(downloadUrl) &&
                     isSafeApkFileName(fileName)
                 ) {
-                    return@withContext UpdateInfo(
+                    val update = UpdateInfo(
                         versionName = tagName,
                         releaseNotes = cleanReleaseNotes(releaseNotes),
                         downloadUrl = downloadUrl,
                         apkFileName = fileName
                     )
+                    cacheUpdate(prefs, update)
+                    /* Automatic checks do not re-prompt a version the
+                       user already dismissed; a manual check still
+                       offers it, and a newer version prompts again. */
+                    return@withContext if (!force && isDismissed(prefs, update.versionName)) null else update
                 }
+            } else {
+                /* Latest release is not newer than the installed build
+                   (e.g. the user just updated): drop any stale cache so
+                   the old prompt does not resurface between checks. */
+                clearCachedUpdate(prefs)
             }
         } catch (e: Exception) {
             Log.e(TAG, "Error checking for update: ${e.message}")
+            recordCheckFailure(prefs, now)
         }
         null
+    }
+
+    fun markUpdateDismissed(versionName: String) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putString(KEY_DISMISSED_VERSION, versionName).apply()
+    }
+
+    private fun isDismissed(prefs: android.content.SharedPreferences, versionName: String): Boolean =
+        prefs.getString(KEY_DISMISSED_VERSION, null) == versionName
+
+    /* Stamp the throttle so the next automatic retry happens after the
+       backoff instead of on every activity start, without locking out
+       detection for the full interval like the old pre-fetch write. */
+    private fun recordCheckFailure(prefs: android.content.SharedPreferences, now: Long) {
+        prefs.edit()
+            .putLong(KEY_LAST_CHECK_TIME, now - MIN_CHECK_INTERVAL_MS + FAILURE_BACKOFF_MS)
+            .apply()
+    }
+
+    private fun cacheUpdate(prefs: android.content.SharedPreferences, update: UpdateInfo) {
+        prefs.edit()
+            .putString(KEY_CACHED_VERSION, update.versionName)
+            .putString(KEY_CACHED_NOTES, update.releaseNotes)
+            .putString(KEY_CACHED_URL, update.downloadUrl)
+            .putString(KEY_CACHED_APK_NAME, update.apkFileName)
+            .apply()
+    }
+
+    private fun clearCachedUpdate(prefs: android.content.SharedPreferences) {
+        prefs.edit()
+            .remove(KEY_CACHED_VERSION)
+            .remove(KEY_CACHED_NOTES)
+            .remove(KEY_CACHED_URL)
+            .remove(KEY_CACHED_APK_NAME)
+            .apply()
+    }
+
+    /* The update found by the last successful check, revalidated against
+       the installed version and the same trust rules as a fresh result,
+       so a stale or tampered cache can never offer a downgrade or an
+       untrusted download. */
+    private fun cachedUpdate(prefs: android.content.SharedPreferences): UpdateInfo? {
+        val version = prefs.getString(KEY_CACHED_VERSION, null)?.takeIf { it.isNotBlank() }
+            ?: return null
+        val url = prefs.getString(KEY_CACHED_URL, null)?.takeIf { it.isNotBlank() }
+            ?: return null
+        val apkName = prefs.getString(KEY_CACHED_APK_NAME, null)?.takeIf { it.isNotBlank() }
+            ?: return null
+        if (!isNewerVersion(BuildConfig.VERSION_NAME, version) ||
+            !isTrustedUpdateDownloadUrl(url) ||
+            !isSafeApkFileName(apkName)
+        ) {
+            clearCachedUpdate(prefs)
+            return null
+        }
+        return UpdateInfo(
+            versionName = version,
+            releaseNotes = prefs.getString(KEY_CACHED_NOTES, "") ?: "",
+            downloadUrl = url,
+            apkFileName = apkName
+        )
     }
 
     private fun cleanReleaseNotes(raw: String): String {

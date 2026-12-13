@@ -21,6 +21,8 @@
     <string name="widget_repeat_desc">Repeat mode</string>
     <string name="widget_label">Kuro</string>
     <string name="widget_progress_desc">Playback progress</string>
+    <string name="widget_preview_title">Midnight Drive</string>
+    <string name="widget_preview_artist">Kuro</string>
 
     <!-- Common actions -->
     <string name="action_close">Close</string>

@@ -22,7 +22,6 @@ import androidx.media3.session.MediaController
 import androidx.media3.session.SessionCommand
 import androidx.media3.session.SessionToken
 import com.ayashii.kuro.data.player.PlayerQueueManager
-import androidx.palette.graphics.Palette
 import coil.Coil
 import coil.request.ImageRequest
 import coil.request.SuccessResult
@@ -40,7 +39,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlin.math.sin
 
 private const val COMMAND_ACTION = "com.ayashii.kuro.widget.COMMAND"
 const val WIDGET_SOURCE_URL_KEY = "kuro_source_url"
@@ -57,19 +55,18 @@ private object WidgetRenderer {
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val stateLock = Any()
     /* Serializes full renders and per-second partial updates: both parcel
-       the shared wave bitmap (below), so it must not be redrawn while a
+       the shared progress bitmap (below), so it must not be redrawn while a
        previous update is still being marshalled to the launcher. */
     private val renderLock = Any()
     @Volatile private var artworkLoadedFor: String? = null
     @Volatile private var artworkLoadInProgressFor: String? = null
     @Volatile private var artworkJob: Job? = null
     @Volatile private var cachedArtworkBitmap: Bitmap? = null
-    @Volatile private var cachedAccentColor: Int = Color.parseColor("#1E1F24")
-    @Volatile private var cachedBackdropKey: String? = null
-    @Volatile private var cachedBackdropBitmap: Bitmap? = null
     @Volatile private var cachedSourceBitmap: Bitmap? = null
     @Volatile private var cachedCompactBgKey: String? = null
     @Volatile private var cachedCompactBgBitmap: Bitmap? = null
+    @Volatile private var cachedSquareBgKey: String? = null
+    @Volatile private var cachedSquareBgBitmap: Bitmap? = null
 
     /* Finding 29: the widget providers are exported, so any app can send
        APPWIDGET_UPDATE broadcasts. External updates are coalesced to at
@@ -97,29 +94,28 @@ private object WidgetRenderer {
     private var cachedCompactIds: IntArray? = null
     private var cachedSquareIds: IntArray? = null
     private var cachedWidgetIdsAtMs = 0L
-    /* One wave bitmap reused across ticks and shared by every compact
-       widget, instead of a fresh 640x52 (130KiB) allocation per widget per
+    /* One hairline bitmap reused across ticks and shared by every compact
+       widget, instead of a fresh 640x28 (72KiB) allocation per widget per
        second. Only touched under renderLock; RemoteViews parceling copies
        the pixels during updateAppWidget, so redrawing it on the next tick
        cannot corrupt what the launcher already received. */
-    private var cachedWaveBitmap: Bitmap? = null
-    private val waveTrackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    private var cachedProgressBitmap: Bitmap? = null
+    private val progressTrackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        strokeWidth = 7f
+        strokeWidth = 3f
         strokeCap = Paint.Cap.ROUND
-        color = Color.argb(90, 255, 255, 255)
+        color = Color.argb(64, 255, 255, 255)
     }
-    private val waveFilledPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    private val progressFilledPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        strokeWidth = 10f
+        strokeWidth = 3.5f
         strokeCap = Paint.Cap.ROUND
         color = Color.WHITE
     }
-    private val waveKnobPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    private val progressKnobPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
         color = Color.WHITE
     }
-    private val wavePath = Path()
     @Volatile private var artworkFailureTrackId: String? = null
     @Volatile private var artworkFailureCount = 0
     @Volatile private var artworkNextRetryMs = 0L
@@ -312,12 +308,11 @@ private object WidgetRenderer {
             artworkLoadedFor = null
             artworkLoadInProgressFor = null
             cachedArtworkBitmap = null
-            cachedAccentColor = Color.parseColor("#1E1F24")
-            cachedBackdropKey = null
-            cachedBackdropBitmap = null
             cachedSourceBitmap = null
             cachedCompactBgKey = null
             cachedCompactBgBitmap = null
+            cachedSquareBgKey = null
+            cachedSquareBgBitmap = null
         }
     }
 
@@ -340,7 +335,8 @@ private object WidgetRenderer {
                 cachedSourceBitmap = null
                 cachedCompactBgKey = null
                 cachedCompactBgBitmap = null
-                cachedAccentColor = Color.parseColor("#1E1F24")
+                cachedSquareBgKey = null
+                cachedSquareBgBitmap = null
             }
         }
         val playing = prefs.getBoolean(KEY_PLAYING, false)
@@ -363,14 +359,14 @@ private object WidgetRenderer {
             append(artworkLoadedFor.orEmpty()).append('|').append(artworkInBackoff)
         }
         if (!force && signature == lastRenderedSignature) return
-        /* One wave bitmap for every compact widget in this render. */
+        /* One hairline bitmap shared by every widget in this render. */
         val fraction = if (duration > 0) (position.toFloat() / duration.toFloat()).coerceIn(0f, 1f) else 0f
-        val waveBitmap = if (compactIds.isNotEmpty()) renderWavyProgress(fraction, playing) else null
+        val progressBitmap = renderHairlineProgress(fraction)
         compactIds.forEach { id ->
-            render(context, manager, id, false, track, playing, position, duration, repeatMode, waveBitmap)
+            render(context, manager, id, false, track, playing, position, duration, repeatMode, progressBitmap)
         }
         squareIds.forEach { id ->
-            render(context, manager, id, true, track, playing, position, duration, repeatMode, null)
+            render(context, manager, id, true, track, playing, position, duration, repeatMode, progressBitmap)
         }
         lastRenderedSignature = signature
         track?.let {
@@ -392,8 +388,8 @@ private object WidgetRenderer {
 
     private fun resolveWidgetDimensions(context: Context, manager: AppWidgetManager, id: Int, square: Boolean): Triple<Int, Int, Float> {
         val options = try { manager.getAppWidgetOptions(id) } catch (_: Exception) { null }
-        val defaultW = if (square) 320 else 340
-        val defaultH = if (square) 156 else 170
+        val defaultW = if (square) 180 else 340
+        val defaultH = if (square) 180 else 170
         val minW = options?.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, 0)?.takeIf { it > 0 } ?: defaultW
         val maxW = options?.getInt(AppWidgetManager.OPTION_APPWIDGET_MAX_WIDTH, 0)?.takeIf { it > 0 } ?: minW
         val minH = options?.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, 0)?.takeIf { it > 0 } ?: defaultH
@@ -407,7 +403,7 @@ private object WidgetRenderer {
         return Triple(widthPx, heightPx, cornerRadiusPx)
     }
 
-    private fun render(context: Context, manager: AppWidgetManager, id: Int, square: Boolean, track: Track?, playing: Boolean, position: Long, duration: Long, repeatMode: Int, waveBitmap: Bitmap?) {
+    private fun render(context: Context, manager: AppWidgetManager, id: Int, square: Boolean, track: Track?, playing: Boolean, position: Long, duration: Long, repeatMode: Int, progressBitmap: Bitmap?) {
         val views = RemoteViews(context.packageName, if (square) R.layout.widget_kuro_square else R.layout.widget_kuro_compact)
         val open = Intent(context, MainActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
@@ -420,29 +416,18 @@ private object WidgetRenderer {
         views.setTextViewText(R.id.widget_artist, artist)
         val (wPx, hPx, radiusPx) = resolveWidgetDimensions(context, manager, id, square)
         val artworkReady = cachedArtworkBitmap != null && artworkLoadedFor == track?.id
-        if (square) {
-            if (artworkReady) {
-                views.setInt(R.id.widget_art, "setBackgroundResource", 0)
-                views.setImageViewBitmap(R.id.widget_art, cachedArtworkBitmap)
-                views.setImageViewBitmap(R.id.widget_bg_art, renderGradientBackdrop(wPx, hPx, radiusPx, cachedAccentColor))
-            } else {
-                views.setInt(R.id.widget_art, "setBackgroundResource", R.drawable.widget_art_background)
-                views.setImageViewResource(R.id.widget_art, R.drawable.widget_art_background)
-                views.setImageViewBitmap(R.id.widget_bg_art, renderGradientBackdrop(wPx, hPx, radiusPx, Color.parseColor("#18181D")))
-            }
-            views.setProgressBar(R.id.widget_progress, 1000, if (duration > 0) ((position * 1000) / duration).toInt().coerceIn(0, 1000) else 0, false)
-        } else {
-            /* Compact: the artwork itself is the background, darkened by a
-               scrim so white text stays readable on bright covers. Without
-               artwork it falls back to the monochrome gradient card. */
-            val source = cachedSourceBitmap
-            if (artworkReady && source != null) {
-                views.setImageViewBitmap(R.id.widget_bg_art, renderCompactBackground(track?.id.orEmpty(), source, wPx, hPx, radiusPx))
-            } else {
-                views.setImageViewBitmap(R.id.widget_bg_art, renderGradientBackdrop(wPx, hPx, radiusPx, Color.parseColor("#18181D")))
-            }
-            val fraction = if (duration > 0) (position.toFloat() / duration.toFloat()).coerceIn(0f, 1f) else 0f
-            views.setImageViewBitmap(R.id.widget_progress_wave, waveBitmap ?: renderWavyProgress(fraction, playing))
+        /* Monochrome card for both widgets: artwork melts into black
+           (from the left on compact, from the top on square) instead of
+           covering the whole widget in color. Without artwork it is a
+           plain black card. */
+        val source = if (artworkReady) cachedSourceBitmap else null
+        views.setImageViewBitmap(
+            R.id.widget_bg_art,
+            renderMonochromeBackground(track?.id.orEmpty(), source, square, wPx, hPx, radiusPx)
+        )
+        val fraction = if (duration > 0) (position.toFloat() / duration.toFloat()).coerceIn(0f, 1f) else 0f
+        views.setImageViewBitmap(R.id.widget_progress_wave, progressBitmap ?: renderHairlineProgress(fraction))
+        if (!square) {
             views.setTextViewText(R.id.widget_time_elapsed, formatWidgetTime(position))
             views.setTextViewText(R.id.widget_time_total, formatWidgetTime(duration))
         }
@@ -459,13 +444,17 @@ private object WidgetRenderer {
             Player.REPEAT_MODE_ALL -> R.drawable.ic_notif_repeat_all
             else -> R.drawable.ic_notif_repeat_off
         }
-        views.setImageViewResource(R.id.widget_repeat, repeatRes)
-        views.setContentDescription(R.id.widget_repeat, context.getString(R.string.widget_repeat_desc))
+        if (!square) {
+            views.setImageViewResource(R.id.widget_repeat, repeatRes)
+            views.setContentDescription(R.id.widget_repeat, context.getString(R.string.widget_repeat_desc))
+        }
         setAction(context, views, R.id.widget_play, KuroWidgetActionReceiver.ACTION_PLAY_PAUSE, id * 10 + 1)
         setAction(context, views, R.id.widget_next, KuroWidgetActionReceiver.ACTION_NEXT, id * 10 + 2)
         setAction(context, views, R.id.widget_previous, KuroWidgetActionReceiver.ACTION_PREVIOUS, id * 10 + 3)
         setAction(context, views, R.id.widget_favorite, KuroWidgetActionReceiver.ACTION_FAVORITE, id * 10 + 4)
-        setAction(context, views, R.id.widget_repeat, KuroWidgetActionReceiver.ACTION_REPEAT, id * 10 + 5)
+        if (!square) {
+            setAction(context, views, R.id.widget_repeat, KuroWidgetActionReceiver.ACTION_REPEAT, id * 10 + 5)
+        }
         manager.updateAppWidget(id, views)
     }
 
@@ -484,18 +473,18 @@ private object WidgetRenderer {
                 val position = positionMs.coerceAtLeast(0L)
                 val duration = durationMs.coerceAtLeast(0L)
                 val fraction = if (duration > 0) (position.toFloat() / duration.toFloat()).coerceIn(0f, 1f) else 0f
-                /* One wave bitmap shared by every compact widget. */
-                val waveBitmap = if (compactIds.isNotEmpty()) renderWavyProgress(fraction, playing) else null
+                /* One hairline bitmap shared by every widget. */
+                val progressBitmap = renderHairlineProgress(fraction)
                 compactIds.forEach { id ->
                     val views = RemoteViews(context.packageName, R.layout.widget_kuro_compact)
-                    waveBitmap?.let { views.setImageViewBitmap(R.id.widget_progress_wave, it) }
+                    views.setImageViewBitmap(R.id.widget_progress_wave, progressBitmap)
                     views.setTextViewText(R.id.widget_time_elapsed, formatWidgetTime(position))
                     views.setTextViewText(R.id.widget_time_total, formatWidgetTime(duration))
                     manager.partiallyUpdateAppWidget(id, views)
                 }
                 squareIds.forEach { id ->
                     val views = RemoteViews(context.packageName, R.layout.widget_kuro_square)
-                    views.setProgressBar(R.id.widget_progress, 1000, (fraction * 1000).toInt(), false)
+                    views.setImageViewBitmap(R.id.widget_progress_wave, progressBitmap)
                     manager.partiallyUpdateAppWidget(id, views)
                 }
             } catch (_: Exception) {}
@@ -514,61 +503,51 @@ private object WidgetRenderer {
         }
     }
 
-    /* Wavy progress like the reference: a sine stroke, bright up to the
-       knob and translucent after it. Rendered small (640x52) and only on
-       the per-second partial update, never with the background bitmap.
-       Paused flattens the wave, matching the reference player's cue.
-       The bitmap, paints, and path are reused across ticks (efficiency
-       #1); callers must hold renderLock so the bitmap is never redrawn
-       while a previous update is still being parcelled. */
-    private fun renderWavyProgress(fraction: Float, playing: Boolean): Bitmap {
+    /* Hairline progress, Kuro's signature indicator: a thin white line
+       with a small knob over a translucent track. Rendered small
+       (640x28) and only on the per-second partial update, never with
+       the background bitmap. The bitmap and paints are reused across
+       ticks (efficiency #1); callers must hold renderLock so the bitmap
+       is never redrawn while a previous update is still being
+       parcelled. */
+    private fun renderHairlineProgress(fraction: Float): Bitmap {
         val width = 640
-        val height = 52
-        val output = cachedWaveBitmap?.takeIf { !it.isRecycled && it.width == width && it.height == height }
-            ?: Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also { cachedWaveBitmap = it }
+        val height = 28
+        val output = cachedProgressBitmap?.takeIf { !it.isRecycled && it.width == width && it.height == height }
+            ?: Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also { cachedProgressBitmap = it }
         output.eraseColor(Color.TRANSPARENT)
         val canvas = Canvas(output)
         val midY = height / 2f
-        val amplitude = if (playing) 9f else 0f
-        val wavelength = 88f
-        val knobRadius = 13f
+        val knobRadius = 8f
         val startX = knobRadius
         val endX = width - knobRadius
         val knobX = startX + (endX - startX) * fraction.coerceIn(0f, 1f)
-        fun waveY(x: Float): Float =
-            midY + amplitude * sin(((x - startX) / wavelength) * 2f * Math.PI.toFloat())
-        fun buildWavePath(fromX: Float, toX: Float): Path {
-            wavePath.reset()
-            wavePath.moveTo(fromX, waveY(fromX))
-            var x = fromX
-            while (x < toX) {
-                x = (x + 8f).coerceAtMost(toX)
-                wavePath.lineTo(x, waveY(x))
-            }
-            return wavePath
-        }
-        canvas.drawPath(buildWavePath(startX, endX), waveTrackPaint)
+        canvas.drawLine(startX, midY, endX, midY, progressTrackPaint)
         if (knobX > startX) {
-            canvas.drawPath(buildWavePath(startX, knobX), waveFilledPaint)
+            canvas.drawLine(startX, midY, knobX, midY, progressFilledPaint)
         }
-        canvas.drawCircle(knobX, waveY(knobX), knobRadius, waveKnobPaint)
+        canvas.drawCircle(knobX, midY, knobRadius, progressKnobPaint)
         return output
     }
 
-    /* Center-cropped artwork background with a dark scrim (stronger at the
-       left and bottom, where the text and controls sit) and rounded
-       corners baked in. Cached per track and size; the per-second ticker
-       never re-renders or re-sends it. */
-    private fun renderCompactBackground(trackId: String, source: Bitmap, width: Int, height: Int, cornerRadius: Float): Bitmap {
-        val bgWidth = (width * 2).coerceIn(320, 640)
-        val bgHeight = (height * 2).coerceIn(160, 420)
-        val cacheKey = "${trackId}_${bgWidth}x${bgHeight}_${cornerRadius.toInt()}"
+    /* Monochrome widget card: near-black background with the artwork
+       melting into it, from the left on compact and from the top on
+       square, so color stays an accent instead of covering the widget.
+       Rounded corners and a hairline border are baked in. Cached per
+       track, shape, and size; the per-second ticker never re-renders
+       or re-sends it. A null source renders the plain black fallback. */
+    private fun renderMonochromeBackground(trackId: String, source: Bitmap?, square: Boolean, width: Int, height: Int, cornerRadius: Float): Bitmap {
+        val bgWidth = (width * 2).coerceIn(400, 640)
+        val bgHeight = (height * 2).coerceIn(200, 480)
+        val cacheKey = "${trackId}_${if (source == null) "none" else "art"}_${bgWidth}x${bgHeight}_${cornerRadius.toInt()}"
         synchronized(stateLock) {
-            val existing = cachedCompactBgBitmap
-            if (cachedCompactBgKey == cacheKey && existing != null && !existing.isRecycled) {
+            val existing = if (square) cachedSquareBgBitmap else cachedCompactBgBitmap
+            val existingKey = if (square) cachedSquareBgKey else cachedCompactBgKey
+            if (existingKey == cacheKey && existing != null && !existing.isRecycled) {
                 return existing
             }
         }
+        val cardColor = Color.rgb(10, 10, 12)
         val output = Bitmap.createBitmap(bgWidth, bgHeight, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(output)
         val radius = cornerRadius * 2f
@@ -576,31 +555,46 @@ private object WidgetRenderer {
             addRoundRect(RectF(0f, 0f, bgWidth.toFloat(), bgHeight.toFloat()), radius, radius, Path.Direction.CW)
         }
         canvas.clipPath(clipPath)
-        val scale = maxOf(bgWidth.toFloat() / source.width, bgHeight.toFloat() / source.height)
-        val dx = (bgWidth.toFloat() - source.width * scale) * 0.5f
-        val dy = (bgHeight.toFloat() - source.height * scale) * 0.5f
-        val matrix = android.graphics.Matrix().apply {
-            setScale(scale, scale)
-            postTranslate(dx, dy)
+        canvas.drawColor(cardColor)
+        if (source != null) {
+            val regionWidth = if (square) bgWidth.toFloat() else bgWidth * 0.46f
+            val regionHeight = if (square) bgHeight * 0.66f else bgHeight.toFloat()
+            val scale = maxOf(regionWidth / source.width, regionHeight / source.height)
+            val dx = (regionWidth - source.width * scale) * 0.5f
+            val dy = (regionHeight - source.height * scale) * 0.5f
+            val matrix = android.graphics.Matrix().apply {
+                setScale(scale, scale)
+                postTranslate(dx, dy)
+            }
+            canvas.save()
+            canvas.clipRect(0f, 0f, regionWidth, regionHeight)
+            canvas.drawBitmap(source, matrix, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
+            /* Slight calm-down so bright covers sit in the monochrome card. */
+            canvas.drawColor(Color.argb(28, 5, 5, 8))
+            canvas.restore()
+            val fadePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                shader = if (square) {
+                    LinearGradient(
+                        0f, bgHeight * 0.22f, 0f, bgHeight * 0.72f,
+                        intArrayOf(Color.TRANSPARENT, cardColor),
+                        floatArrayOf(0f, 1f),
+                        Shader.TileMode.CLAMP
+                    )
+                } else {
+                    LinearGradient(
+                        bgWidth * 0.16f, 0f, bgWidth * 0.48f, 0f,
+                        intArrayOf(Color.TRANSPARENT, cardColor),
+                        floatArrayOf(0f, 1f),
+                        Shader.TileMode.CLAMP
+                    )
+                }
+            }
+            canvas.drawRect(0f, 0f, bgWidth.toFloat(), bgHeight.toFloat(), fadePaint)
         }
-        canvas.drawBitmap(source, matrix, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
-        val scrimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            shader = LinearGradient(
-                0f, 0f, bgWidth.toFloat(), bgHeight.toFloat(),
-                intArrayOf(
-                    Color.argb(150, 5, 5, 8),
-                    Color.argb(105, 5, 5, 8),
-                    Color.argb(170, 5, 5, 8)
-                ),
-                floatArrayOf(0f, 0.55f, 1f),
-                Shader.TileMode.CLAMP
-            )
-        }
-        canvas.drawRect(0f, 0f, bgWidth.toFloat(), bgHeight.toFloat(), scrimPaint)
         val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
             strokeWidth = 2f
-            color = Color.argb(46, 255, 255, 255)
+            color = Color.argb(40, 255, 255, 255)
         }
         canvas.drawRoundRect(
             RectF(1f, 1f, bgWidth - 1f, bgHeight - 1f),
@@ -609,8 +603,13 @@ private object WidgetRenderer {
             strokePaint
         )
         synchronized(stateLock) {
-            cachedCompactBgKey = cacheKey
-            cachedCompactBgBitmap = output
+            if (square) {
+                cachedSquareBgKey = cacheKey
+                cachedSquareBgBitmap = output
+            } else {
+                cachedCompactBgKey = cacheKey
+                cachedCompactBgBitmap = output
+            }
         }
         return output
     }
@@ -665,14 +664,14 @@ private object WidgetRenderer {
                     return@launch
                 }
                 val rounded = roundedBitmap(bitmap)
-                val accentColor = extractWidgetAccentColor(bitmap)
                 clearArtworkFailure()
                 synchronized(stateLock) {
                     cachedArtworkBitmap = rounded
                     cachedSourceBitmap = bitmap
                     cachedCompactBgKey = null
                     cachedCompactBgBitmap = null
-                    cachedAccentColor = accentColor
+                    cachedSquareBgKey = null
+                    cachedSquareBgBitmap = null
                     artworkLoadedFor = track.id
                 }
                 val (compactIds, squareIds) = widgetIds(context)
@@ -681,13 +680,10 @@ private object WidgetRenderer {
                     val isSquare = id in squareIds
                     val (wPx, hPx, radiusPx) = resolveWidgetDimensions(context, manager, id, isSquare)
                     val views = RemoteViews(context.packageName, if (isSquare) R.layout.widget_kuro_square else R.layout.widget_kuro_compact)
-                    if (isSquare) {
-                        views.setInt(R.id.widget_art, "setBackgroundResource", 0)
-                        views.setImageViewBitmap(R.id.widget_art, rounded)
-                        views.setImageViewBitmap(R.id.widget_bg_art, renderGradientBackdrop(wPx, hPx, radiusPx, accentColor))
-                    } else {
-                        views.setImageViewBitmap(R.id.widget_bg_art, renderCompactBackground(track.id, bitmap, wPx, hPx, radiusPx))
-                    }
+                    views.setImageViewBitmap(
+                        R.id.widget_bg_art,
+                        renderMonochromeBackground(track.id, bitmap, isSquare, wPx, hPx, radiusPx)
+                    )
                     manager.partiallyUpdateAppWidget(id, views)
                 }
                 synchronized(stateLock) {
@@ -703,68 +699,6 @@ private object WidgetRenderer {
             }
         }
     }
-
-    private fun extractWidgetAccentColor(source: Bitmap): Int {
-        return try {
-            val palette = Palette.from(source).maximumColorCount(12).generate()
-            palette.darkVibrantSwatch?.rgb
-                ?: palette.dominantSwatch?.rgb
-                ?: palette.mutedSwatch?.rgb
-                ?: Color.parseColor("#1E1F24")
-        } catch (_: Exception) {
-            Color.parseColor("#1E1F24")
-        }
-    }
-
-    private fun renderGradientBackdrop(width: Int, height: Int, cornerRadius: Float, accentRgb: Int): Bitmap {
-        val cacheKey = "${width}x${height}_${cornerRadius.toInt()}_$accentRgb"
-        synchronized(stateLock) {
-            val existing = cachedBackdropBitmap
-            if (cachedBackdropKey == cacheKey && existing != null && !existing.isRecycled) {
-                return existing
-            }
-        }
-        val output = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(output)
-        val r = (Color.red(accentRgb) * 0.44f).toInt().coerceIn(12, 115)
-        val g = (Color.green(accentRgb) * 0.44f).toInt().coerceIn(12, 115)
-        val b = (Color.blue(accentRgb) * 0.44f).toInt().coerceIn(14, 125)
-        val startColor = Color.argb(248, r, g, b)
-        val midColor = Color.argb(250, (r * 0.45f).toInt().coerceAtLeast(10), (g * 0.45f).toInt().coerceAtLeast(10), (b * 0.45f).toInt().coerceAtLeast(13))
-        val endColor = Color.argb(252, 10, 10, 13)
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG).apply {
-            shader = LinearGradient(
-                0f,
-                0f,
-                width.toFloat(),
-                height.toFloat(),
-                intArrayOf(startColor, midColor, endColor),
-                floatArrayOf(0f, 0.55f, 1f),
-                Shader.TileMode.CLAMP
-            )
-        }
-        val rect = RectF(0f, 0f, width.toFloat(), height.toFloat())
-        canvas.drawRoundRect(rect, cornerRadius, cornerRadius, paint)
-        val strokeWidthPx = 2.2f
-        val inset = strokeWidthPx * 0.5f
-        val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeWidth = strokeWidthPx
-            color = Color.argb(46, (r + 95).coerceAtMost(255), (g + 95).coerceAtMost(255), (b + 95).coerceAtMost(255))
-        }
-        canvas.drawRoundRect(
-            RectF(inset, inset, width - inset, height - inset),
-            (cornerRadius - inset).coerceAtLeast(0f),
-            (cornerRadius - inset).coerceAtLeast(0f),
-            strokePaint
-        )
-        synchronized(stateLock) {
-            cachedBackdropKey = cacheKey
-            cachedBackdropBitmap = output
-        }
-        return output
-    }
-
     private fun roundedBitmap(source: Bitmap): Bitmap {
         val size = 192
         val radius = 38f
