@@ -1,3 +1,5 @@
+import java.util.Base64
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -23,7 +25,7 @@ val generateWidgetPreviews by tasks.registering {
         widgetPreviewSourceDir.asFile.listFiles { f -> f.name.endsWith(".png.b64") }
             ?.forEach { encoded ->
                 val pngName = encoded.name.removeSuffix(".b64")
-                val bytes = java.util.Base64.getMimeDecoder()
+                val bytes = Base64.getMimeDecoder()
                     .decode(encoded.readText())
                 outDir.resolve(pngName).writeBytes(bytes)
             }
