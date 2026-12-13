@@ -1,15 +1,22 @@
 package com.ayashii.kuro.data.remote
 
+import android.content.Context
+import android.os.SystemClock
 import android.util.Log
 import android.util.LruCache
+import com.ayashii.kuro.KuroApp
 import com.ayashii.kuro.data.model.CommentsResult
 import com.ayashii.kuro.data.model.HomeSection
 import com.ayashii.kuro.data.model.HomeSectionType
 import com.ayashii.kuro.data.model.PlaylistBrowseDetails
 import com.ayashii.kuro.data.model.Track
 import com.ayashii.kuro.data.model.YtmComment
+import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -40,9 +47,24 @@ data class UserPlaylistsSync(
 
 class MusicRepository {
 
-    private val service = ServiceList.YouTube
+    /* Lazy (batch 6 follow-up): touching ServiceList runs the clinit of
+       every NewPipe service. The repository is created for the first
+       frame, but the extractor is only needed when a stream, related
+       tracks, comments or a fallback search actually resolves, so defer
+       that class loading to first extractor use. Every use site calls
+       ensureExtractorReady() first, which also guarantees
+       NewPipe.init() has run (KuroApp starts it on a background thread;
+       without the wait an early resolve could race that init). */
+    private val service by lazy { ServiceList.YouTube }
     private val CACHE_EXPIRY_MS = 20 * 60 * 1000L
-    private val HOME_CACHE_TTL = 2 * 60 * 1000L
+    /* Full home loads (with explore rails) stay fresh 5 min, matching the
+       ViewModel foreground reload window. Refresh results are narrower
+       (no explore), so they are cached for a shorter window: long enough
+       that a foreground/language reload right after a pull-to-refresh
+       does not refetch, short enough that the explore rails return on
+       the next real load. */
+    private val HOME_CACHE_TTL = 5 * 60 * 1000L
+    private val HOME_REFRESH_CACHE_TTL = 2 * 60 * 1000L
     private val SEARCH_CACHE_TTL = 5 * 60 * 1000L
     private val RADIO_CACHE_TTL = 30 * 60 * 1000L
 
@@ -57,10 +79,12 @@ class MusicRepository {
         private const val YTM_PARAMS_ARTISTS = "EgWKAQIgAWoKEAkQBRAKEAMQBA=="
         private const val YTM_PARAMS_PLAYLISTS = "EgWKAQIoAWoKEAkQBRAKEAMQBA=="
 
-        /* Home feed continuation depth: a cold start may page deeper to fill */
-        /* the first screen, while a pull-to-refresh stops early so one swipe */
-        /* no longer fires up to eight /browse continuation calls. */
-        private const val MAX_CONT_PAGES_INITIAL = 8
+        /* Home feed continuation depth (efficiency #4): initial load and
+           pull-to-refresh both stop after 3 continuation pages. A cold
+           start used to page 8 deep (home + explore + 8 continuations =
+           up to 10 /browse calls before the first screen settled); the
+           first pages already fill the visible shelves. */
+        private const val MAX_CONT_PAGES_INITIAL = 3
         private const val MAX_CONT_PAGES_REFRESH = 3
 
         /* Hard bounds for one playlist sync run, so a malicious or broken
@@ -73,8 +97,16 @@ class MusicRepository {
 
         /* Hard cap for InnerTube JSON bodies (search/browse/next/comments/
            player). Real responses are a few MB at most; anything past this
-           is treated as a fetch failure instead of being buffered whole. */
-        private const val MAX_INNERTUBE_BYTES = 16L * 1024L * 1024L
+           is treated as a fetch failure instead of being buffered whole.
+           8 MB (efficiency #3) still leaves generous headroom over real
+           payloads while halving the worst-case buffer + DOM parse on
+           low-RAM devices. */
+        private const val MAX_INNERTUBE_BYTES = 8L * 1024L * 1024L
+
+        /* After a failed visitorData fetch, concurrent/nearby callers
+           return null immediately instead of serially retrying the same
+           failing request (single-flight lock below). */
+        private const val VISITOR_DATA_FAILURE_BACKOFF_MS = 30_000L
 
         private val THUMB_WH_CHECK_REGEX = Regex("=w\\d+-h\\d+")
         private val THUMB_WH_REGEX = Regex("=w\\d+-h\\d+[^&?]*")
@@ -98,21 +130,70 @@ class MusicRepository {
         /* Keys of comment posts currently in flight, so a double-tap (or a
            second caller) cannot submit the same comment twice. */
         private val inFlightCommentPosts = HashSet<String>()
-        private var homeCache: Pair<List<HomeSection>, Long>? = null
+
+        /* Home cache entry; [fromRefresh] entries are narrower (the
+           refresh path skips FEmusic_explore) and get a shorter TTL.
+           [key] binds the entry to the language/region and account
+           it was fetched for: a language or account change must
+           never be served the previous entry from cache, even if
+           an invalidation was missed. */
+        private class HomeCacheEntry(
+            val sections: List<HomeSection>,
+            val storedAtMs: Long,
+            val fromRefresh: Boolean,
+            val key: String
+        )
+
+        private var homeCache: HomeCacheEntry? = null
         private val homeCacheLock = Any()
         private val searchCache = LruCache<String, Pair<List<Track>, Long>>(30)
         /* Slightly larger pool so an ongoing playlist fetch doesn't evict the*/
         /* radio queue entries of the currently playing track.*/
         private val radioCache = LruCache<String, Pair<List<Track>, Long>>(100)
+        /* Efficiency #5: resolved best-thumbnail URL per track id, so
+           replaying a track does not repeat the maxresdefault HEAD
+           probe. The answer for a given video id does not change. */
+        private val bestThumbnailCache = LruCache<String, String>(200)
+
+        /* Single-flight radio fetches (efficiency #15): the ViewModel and
+           PlaybackService routinely ask for the same track's radio at the
+           same time. Keyed by account generation + cache key so work is
+           never shared across accounts. The Deferred lives in
+           [repositoryScope], not in a caller's job: one caller cancelling
+           does not kill the fetch for the others, and the result still
+           lands in radioCache for the next caller. */
+        private val repositoryScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        private val radioInFlight = HashMap<String, Deferred<List<Track>>>()
+
         private val VISITOR_DATA_REGEX = Regex("\"VISITOR_DATA\"\\s*:\\s*\"([^\"]+)\"")
 
         @Volatile
         private var cachedVisitorData: String? = null
 
+        /* Single-flight guard for ensureVisitorData(): search alone fires
+           three parallel requests that each used to fetch visitorData. */
+        private val visitorDataLock = Any()
+
+        @Volatile
+        private var lastVisitorDataFailureAtMs = -VISITOR_DATA_FAILURE_BACKOFF_MS
+
+        /* Application context captured from whichever caller provides
+           one (ViewModel, PlaybackService, widget). Only used to run
+           KuroApp.ensureNewPipeInitialized() before extractor use.
+           When no caller provided one — service/widget cold start
+           with no ViewModel ever created — ensureExtractorReady
+           falls back to the context KuroApp captured in onCreate,
+           so extractor init never depends on a ViewModel existing. */
+        @Volatile
+        private var appContext: Context? = null
+
         @Volatile
         private var INSTANCE: MusicRepository? = null
 
-        fun getInstance(): MusicRepository {
+        fun getInstance(context: Context? = null): MusicRepository {
+            /* Never overwrite a captured context with null (a Service
+               passed before attach has a null applicationContext). */
+            context?.applicationContext?.let { appContext = it }
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: MusicRepository().also { INSTANCE = it }
             }
@@ -132,6 +213,23 @@ class MusicRepository {
     private fun isGenerationCurrent(generation: Long?): Boolean =
         generation == null || accountGenerationOrNull() == generation
 
+    /* Must run before any `service`/StreamInfo/CommentsInfo access:
+       waits for (or performs) the one-time NewPipe.init() that KuroApp
+       starts on a background thread, so an early resolve cannot race it
+       and fail with an uninitialized extractor. No-op once initialized.
+       Works without a ViewModel: falls back to the application context
+       KuroApp captured in onCreate, which precedes any service/widget
+       cold start. */
+    private fun ensureExtractorReady() {
+        val ctx = appContext ?: KuroApp.applicationContextOrNull()
+        if (ctx != null) {
+            appContext = ctx
+            KuroApp.ensureNewPipeInitialized(ctx)
+        } else {
+            KuroApp.ensureNewPipeInitialized()
+        }
+    }
+
     /* Clears every personalized cache, not just home/search: signed stream
        URLs, personalized radio queues, visitor data and home chip tokens
        are all account-scoped and must not survive logout/account switch. */
@@ -149,31 +247,70 @@ class MusicRepository {
             streamUrlCache.evictAll()
         }
         cachedVisitorData = null
+        /* A new account/session must be able to fetch visitorData right
+           away, not sit out the previous session's failure backoff. */
+        lastVisitorDataFailureAtMs = -VISITOR_DATA_FAILURE_BACKOFF_MS
         homeChipTokens = emptyMap()
     }
 
+    /* Single-flight (efficiency #15): the first caller fetches while
+       holding the lock, everyone else waits and then reads the cache,
+       instead of up to three parallel sw.js_data downloads per search.
+       A failure arms a short backoff so waiters return null immediately
+       rather than serially retrying the same failing request. */
     private fun ensureVisitorData(): String? {
         cachedVisitorData?.let { return it }
-        val generation = accountGenerationOrNull()
-        return try {
-            val req = okhttp3.Request.Builder()
-                .url("https://music.youtube.com/sw.js_data")
-                .header("User-Agent", YTM_USER_AGENT)
-                .header("Referer", "https://music.youtube.com/")
-                .build()
-            HttpClientProvider.baseClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return null
-                val raw = resp.body.readStringCapped(MAX_INNERTUBE_BYTES).orEmpty()
-                val match = VISITOR_DATA_REGEX.find(raw)?.groupValues?.getOrNull(1)
-                    ?: Regex("\"visitorData\"\\s*:\\s*\"([^\"]+)\"").find(raw)?.groupValues?.getOrNull(1)
-                if (!match.isNullOrBlank() && isGenerationCurrent(generation)) {
-                    cachedVisitorData = match
-                }
-                if (isGenerationCurrent(generation)) cachedVisitorData else null
+        synchronized(visitorDataLock) {
+            cachedVisitorData?.let { return it }
+            if (SystemClock.elapsedRealtime() - lastVisitorDataFailureAtMs <
+                VISITOR_DATA_FAILURE_BACKOFF_MS
+            ) {
+                return null
             }
-        } catch (_: Exception) {
-            null
+            val generation = accountGenerationOrNull()
+            val fetched = try {
+                val req = okhttp3.Request.Builder()
+                    .url("https://music.youtube.com/sw.js_data")
+                    .header("User-Agent", YTM_USER_AGENT)
+                    .header("Referer", "https://music.youtube.com/")
+                    .build()
+                HttpClientProvider.baseClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        null
+                    } else {
+                        val raw = resp.body.readStringCapped(MAX_INNERTUBE_BYTES).orEmpty()
+                        VISITOR_DATA_REGEX.find(raw)?.groupValues?.getOrNull(1)
+                            ?: Regex("\"visitorData\"\\s*:\\s*\"([^\"]+)\"")
+                                .find(raw)?.groupValues?.getOrNull(1)
+                    }
+                }
+            } catch (_: Exception) {
+                null
+            }
+            if (!fetched.isNullOrBlank()) {
+                if (!isGenerationCurrent(generation)) return null
+                cachedVisitorData = fetched
+                return fetched
+            }
+            /* A failure under a since-switched account must not back off
+               the new account's first fetch. */
+            if (isGenerationCurrent(generation)) {
+                lastVisitorDataFailureAtMs = SystemClock.elapsedRealtime()
+            }
+            return null
         }
+    }
+
+    /* Home cache key: effective language/region + account identity.
+       Generation changes on login/logout/switch; the fingerprint
+       distinguishes accounts even if a generation were ever reused. */
+    private fun homeCacheKey(generation: Long?): String {
+        val (hlCode, glCode) = resolveHlGl()
+        val fingerprint = runCatching {
+            com.ayashii.kuro.data.auth.AuthManager.getInstance()
+                .currentAccountFingerprint()
+        }.getOrNull().orEmpty()
+        return "$hlCode|$glCode|${generation ?: -1L}|$fingerprint"
     }
 
     private fun resolveHlGl(): Pair<String, String> {
@@ -227,11 +364,23 @@ class MusicRepository {
         return u
     }
 
+    /* Best-effort artwork upgrade. Callers must not await this before
+       starting playback (efficiency #5): the HEAD probe below can take
+       seconds on a slow network, so PlaybackService publishes the
+       track with its existing thumbnail and applies this result
+       asynchronously when it lands. */
     suspend fun resolveBestThumbnail(track: Track): String = withContext(Dispatchers.IO) {
+        if (track.id.isNotBlank()) {
+            synchronized(bestThumbnailCache) {
+                bestThumbnailCache.get(track.id)?.let { return@withContext it }
+            }
+        }
         val upgraded = upgradeThumbnailUrl(track.thumbnailUrl)
         val alreadyHighRes = upgraded.contains("googleusercontent.com") ||
             upgraded.contains("=w1080") ||
             upgraded.contains("maxresdefault")
+        var best = upgraded
+        var cacheable = alreadyHighRes
         if (!alreadyHighRes && upgraded.contains("ytimg.com") && track.id.isNotBlank()) {
             val maxres = "https://i.ytimg.com/vi/${track.id}/maxresdefault.jpg"
             try {
@@ -241,14 +390,28 @@ class MusicRepository {
                     .header("User-Agent", "Mozilla/5.0")
                     .build()
                 val client = HttpClientProvider.client
-                client.newCall(req).execute().use { resp ->
+                /* Cancellable: skipping the track aborts the probe
+                   instead of letting it run to the socket timeout. */
+                client.newCall(req).executeCancellable().use { resp ->
                     if (resp.isSuccessful) {
-                        return@withContext maxres
+                        best = maxres
+                        cacheable = true
+                    } else if (resp.code == 404) {
+                        /* Verified: no maxres for this video. A transient
+                           failure must not be cached as that answer. */
+                        cacheable = true
                     }
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (_: Exception) {}
         }
-        upgraded
+        if (cacheable && track.id.isNotBlank() && best.isNotBlank()) {
+            synchronized(bestThumbnailCache) {
+                bestThumbnailCache.put(track.id, best)
+            }
+        }
+        best
     }
 
     private fun parseDurationToSeconds(durationStr: String): Long {
@@ -481,6 +644,7 @@ class MusicRepository {
 
     private fun fetchNewPipeSearchTracks(query: String): List<Track> {
         return try {
+            ensureExtractorReady()
             val searchExtractor = service.getSearchExtractor(
                 query,
                 listOf("videos"),
@@ -512,7 +676,10 @@ class MusicRepository {
         }
     }
 
-    private fun searchYouTubeMusicByParams(query: String, params: String?, generation: Long? = accountGenerationOrNull()): List<Track> {
+    /* Suspend so the OkHttp Call can be cancelled for real when the
+       caller's job is cancelled (efficiency #3); previously a cancelled
+       search kept downloading and parsing until execute() returned. */
+    private suspend fun searchYouTubeMusicByParams(query: String, params: String?, generation: Long? = accountGenerationOrNull()): List<Track> {
         return try {
             val auth = com.ayashii.kuro.data.auth.AuthManager.getInstance()
             val origin = "https://music.youtube.com"
@@ -558,13 +725,18 @@ class MusicRepository {
             val reqBody = payload.toString().toRequestBody("application/json".toMediaType())
             reqBuilder.post(reqBody)
 
-            val response = client.newCall(reqBuilder.build()).execute()
+            /* ensureVisitorData() above may have blocked while this job
+               was cancelled; do not start the POST in that case. */
+            coroutineContext.ensureActive()
+            val response = client.newCall(reqBuilder.build()).executeCancellable()
             val jsonStr = response.use { it.body.readStringCapped(MAX_INNERTUBE_BYTES) } ?: return emptyList()
             val canUseNativeSongParser = params == null || params == YTM_PARAMS_SONGS || params == YTM_PARAMS_VIDEOS
             val nativeParsed = if (canUseNativeSongParser) {
                 com.ayashii.kuro.data.native.KuroNativeCore.parseYtmSearch(jsonStr)
             } else null
             nativeParsed ?: parseYtmSearchTracks(org.json.JSONObject(jsonStr))
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.e("MusicRepository", "YTM Search exception: ${e.message}")
             emptyList()
@@ -762,9 +934,12 @@ class MusicRepository {
             }
             reqBuilder.post(payload.toString().toRequestBody("application/json".toMediaType()))
 
-            val jsonStr = HttpClientProvider.client.newCall(reqBuilder.build()).execute().use { resp ->
-                if (resp.isSuccessful) resp.body.readStringCapped(MAX_INNERTUBE_BYTES) else null
-            }
+            /* Cancellable Call: typing the next character cancels this
+               request instead of letting it finish and be discarded. */
+            val jsonStr = HttpClientProvider.client.newCall(reqBuilder.build())
+                .executeCancellable().use { resp ->
+                    if (resp.isSuccessful) resp.body.readStringCapped(MAX_INNERTUBE_BYTES) else null
+                }
             if (!jsonStr.isNullOrBlank()) {
                 val root = org.json.JSONObject(jsonStr)
                 val sections = root.optJSONArray("contents")
@@ -805,6 +980,8 @@ class MusicRepository {
                     }
                 }
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.d("MusicRepository", "YTM suggestions fallback: ${e.message}")
         }
@@ -816,29 +993,62 @@ class MusicRepository {
 
     fun getDiscoveredMoodChips(): Map<String, String> = homeChipTokens
 
-    suspend fun getHomeShelves(forceRefresh: Boolean = false, filterParams: String? = null): List<HomeSection> = withContext(Dispatchers.IO) {
+    /**
+     * [forceRefresh] only bypasses the home cache (and resets the
+     * anonymous visitorData); it does not narrow the fetch.
+     * [skipExplore] is the separate pull-to-refresh optimisation:
+     * skip the FEmusic_explore rails, which also makes the cached
+     * entry narrower and shorter-lived. A forced reload after an
+     * account/language change therefore still gets explore and
+     * stores a full cache entry.
+     */
+    suspend fun getHomeShelves(
+        forceRefresh: Boolean = false,
+        filterParams: String? = null,
+        skipExplore: Boolean = false
+    ): List<HomeSection> = withContext(Dispatchers.IO) {
         val generation = accountGenerationOrNull()
+        val cacheKey = homeCacheKey(generation)
         val now = System.currentTimeMillis()
         if (!forceRefresh && filterParams.isNullOrBlank()) {
             synchronized(homeCacheLock) {
-                homeCache?.let { (cached, time) ->
-                    if (now - time < HOME_CACHE_TTL) {
-                        return@withContext cached
+                homeCache?.let { entry ->
+                    val ttl = if (entry.fromRefresh) HOME_REFRESH_CACHE_TTL else HOME_CACHE_TTL
+                    if (entry.key == cacheKey && now - entry.storedAtMs < ttl) {
+                        return@withContext entry.sections
                     }
                 }
             }
         }
         if (forceRefresh && !com.ayashii.kuro.data.auth.AuthManager.getInstance().isLoggedIn()) {
             cachedVisitorData = null
+            lastVisitorDataFailureAtMs = -VISITOR_DATA_FAILURE_BACKOFF_MS
         }
-        val ytmShelves = fetchYouTubeMusicShelves(filterParams = filterParams, forceRefresh = forceRefresh, generation = generation)
+        val ytmShelves = fetchYouTubeMusicShelves(filterParams = filterParams, skipExplore = skipExplore, generation = generation)
         if (ytmShelves.isNotEmpty()) {
-            /* A pull-to-refresh fetch skips FEmusic_explore, so its result is*/
-            /* intentionally narrower than a full load. Only full (initial)*/
-            /* fetches repopulate the shared cache; a refresh therefore never*/
-            /* downgrades the shelves a later cold start would read.*/
-            if (filterParams.isNullOrBlank() && !forceRefresh && isGenerationCurrent(generation)) {
-                synchronized(homeCacheLock) { homeCache = Pair(ytmShelves, now) }
+            /* Cache refresh results too (efficiency #4): previously a
+               pull-to-refresh was thrown away, so the next foreground or
+               language reload refetched the whole feed. Only a
+               skipExplore fetch is narrower than a full load, so only
+               its entry carries the shorter refresh TTL and the
+               explore rails return on the next real load; a forced
+               reload that fetched explore stores a full entry.
+               Mood-filtered shelves are different content and stay
+               uncached. The timestamp is taken at completion, not
+               fetch start. */
+            if (filterParams.isNullOrBlank() && isGenerationCurrent(generation)) {
+                synchronized(homeCacheLock) {
+                    homeCache = HomeCacheEntry(
+                        sections = ytmShelves,
+                        storedAtMs = System.currentTimeMillis(),
+                        fromRefresh = skipExplore,
+                        /* Key captured at fetch start: if language/
+                           account changed mid-fetch, the entry stays
+                           bound to the old key and the next load
+                           misses instead of serving stale content. */
+                        key = cacheKey
+                    )
+                }
             }
             return@withContext ytmShelves
         }
@@ -1097,20 +1307,50 @@ class MusicRepository {
         emptyList()
     }
 
-    suspend fun getRadioTracks(videoId: String, tunerSetting: String? = null, forceRefresh: Boolean = false): List<Track> = withContext(Dispatchers.IO) {
-        if (videoId.isBlank()) return@withContext emptyList()
+    suspend fun getRadioTracks(videoId: String, tunerSetting: String? = null, forceRefresh: Boolean = false): List<Track> {
+        if (videoId.isBlank()) return emptyList()
         val generation = accountGenerationOrNull()
         val cacheKey = if (tunerSetting != null) "${videoId}_$tunerSetting" else videoId
-        val now = System.currentTimeMillis()
         if (!forceRefresh) {
+            val now = System.currentTimeMillis()
             synchronized(radioCache) {
                 radioCache.get(cacheKey)?.let { (cached, time) ->
                     if (now - time < RADIO_CACHE_TTL) {
-                        return@withContext cached
+                        return cached
                     }
                 }
             }
         }
+        /* Single-flight (efficiency #15): concurrent callers for the same
+           track/tuner under the same account share one /next fetch. A
+           forceRefresh caller joins an in-flight fetch instead of
+           starting a second one — that fetch is already producing fresh
+           data. Cancelling one caller does not cancel the shared fetch. */
+        val flightKey = "${generation ?: -1L}|$cacheKey"
+        val deferred = synchronized(radioInFlight) {
+            radioInFlight[flightKey] ?: repositoryScope.async {
+                fetchRadioTracksUncached(videoId, tunerSetting, generation, cacheKey)
+            }.also { created ->
+                radioInFlight[flightKey] = created
+                created.invokeOnCompletion {
+                    synchronized(radioInFlight) {
+                        if (radioInFlight[flightKey] === created) {
+                            radioInFlight.remove(flightKey)
+                        }
+                    }
+                }
+            }
+        }
+        return deferred.await()
+    }
+
+    private suspend fun fetchRadioTracksUncached(
+        videoId: String,
+        tunerSetting: String?,
+        generation: Long?,
+        cacheKey: String
+    ): List<Track> = withContext(Dispatchers.IO) {
+        val now = System.currentTimeMillis()
         try {
             val auth = com.ayashii.kuro.data.auth.AuthManager.getInstance()
             val origin = "https://music.youtube.com"
@@ -1234,6 +1474,7 @@ class MusicRepository {
 
     private fun fetchNewPipeRelatedTracks(videoId: String): List<Track> {
         return try {
+            ensureExtractorReady()
             val streamInfo = StreamInfo.getInfo(service, "https://www.youtube.com/watch?v=$videoId")
             streamInfo.relatedItems
                 .filterIsInstance<StreamInfoItem>()
@@ -1358,7 +1599,7 @@ class MusicRepository {
         }
     }
 
-    private suspend fun fetchYouTubeMusicShelves(filterParams: String? = null, forceRefresh: Boolean = false, generation: Long? = accountGenerationOrNull()): List<HomeSection> = withContext(Dispatchers.IO) {
+    private suspend fun fetchYouTubeMusicShelves(filterParams: String? = null, skipExplore: Boolean = false, generation: Long? = accountGenerationOrNull()): List<HomeSection> = withContext(Dispatchers.IO) {
         val result = mutableListOf<HomeSection>()
         try {
             val auth = com.ayashii.kuro.data.auth.AuthManager.getInstance()
@@ -1419,9 +1660,10 @@ class MusicRepository {
             coroutineScope {
                 val homeDeferred = async { fetchBrowse("FEmusic_home", params = filterParams) }
                 /* FEmusic_explore only contributes the mood/genre rails and is not*/
-                /* rendered from the refresh path, so a pull-to-refresh skips it to*/
-                /* save a full browse round trip. Initial loads keep it.*/
-                val exploreDeferred = if (filterParams.isNullOrBlank() && !forceRefresh) {
+                /* rendered from the refresh path, so a pull-to-refresh (skipExplore)*/
+                /* skips it to save a full browse round trip. Initial and forced*/
+                /* loads keep it.*/
+                val exploreDeferred = if (filterParams.isNullOrBlank() && !skipExplore) {
                     async { fetchBrowse("FEmusic_explore") }
                 } else null
                 val homeJson = homeDeferred.await()
@@ -1445,7 +1687,7 @@ class MusicRepository {
                         ?.optJSONObject("nextContinuationData")
                         ?.optString("continuation")
                         ?.takeIf { it.isNotBlank() }
-                    val maxContPages = if (forceRefresh) {
+                    val maxContPages = if (skipExplore) {
                         MAX_CONT_PAGES_REFRESH
                     } else if (filterParams.isNullOrBlank()) {
                         MAX_CONT_PAGES_INITIAL
@@ -1549,16 +1791,36 @@ class MusicRepository {
 
                 val items = shelfObj.optJSONArray("contents") ?: shelfObj.optJSONArray("items") ?: continue
                 val tracks = mutableListOf<Track>()
+                /* Precomputed dedup keys (efficiency #7, same pattern as
+                   KuroNativeCore.rankRadioTracks): normalize each track's
+                   title/artist once instead of re-normalizing both sides
+                   (4 JNI title cleans) for every O(n^2) comparison. */
+                val trackTitleKeys = ArrayList<String>()
+                val trackArtistKeys = ArrayList<String>()
                 var hasResponsiveRows = false
                 for (i in 0 until items.length()) {
                     val it = items.optJSONObject(i) ?: continue
                     if (it.has("musicResponsiveListItemRenderer")) hasResponsiveRows = true
-                    val track = parseSingleTrackItem(it)
-                    if (track != null && tracks.none { existing ->
-                            com.ayashii.kuro.data.native.KuroNativeCore.isDuplicateOrVariantTrack(track, existing)
+                    val track = parseSingleTrackItem(it) ?: continue
+                    val titleKey = com.ayashii.kuro.data.native.KuroNativeCore
+                        .normalizeSongTitleKey(track.title)
+                    val artistKey = com.ayashii.kuro.data.native.KuroNativeCore
+                        .normalizeSongTitleKey(track.artist)
+                    var duplicate = false
+                    for (keptIdx in tracks.indices) {
+                        if (com.ayashii.kuro.data.native.KuroNativeCore.isDuplicateOrVariantTrack(
+                                track.id, titleKey, artistKey,
+                                tracks[keptIdx].id, trackTitleKeys[keptIdx], trackArtistKeys[keptIdx]
+                            )
+                        ) {
+                            duplicate = true
+                            break
                         }
-                    ) {
+                    }
+                    if (!duplicate) {
                         tracks.add(track)
+                        trackTitleKeys.add(titleKey)
+                        trackArtistKeys.add(artistKey)
                     }
                 }
 
@@ -1790,6 +2052,7 @@ class MusicRepository {
         }
 
         try {
+            ensureExtractorReady()
             val streamInfo = StreamInfo.getInfo(service, url)
             val audioStreams = streamInfo.audioStreams
             /* Only https streams on googlevideo/youtube hosts may reach the
@@ -1915,6 +2178,7 @@ class MusicRepository {
 
     suspend fun getFallbackStreamUrl(url: String): String? = withContext(Dispatchers.IO) {
         try {
+            ensureExtractorReady()
             val streamInfo = StreamInfo.getInfo(service, url)
             val audioStreams = streamInfo.audioStreams
             val httpAudios = audioStreams.filter { it.content != null && TrustedHosts.isStreamUrl(it.content) }
@@ -2419,6 +2683,7 @@ class MusicRepository {
 
         if (!isGenerationCurrent(generation)) return@withContext null
         try {
+            ensureExtractorReady()
             val playlistExtractor = service.getPlaylistExtractor("https://www.youtube.com/playlist?list=LL")
             playlistExtractor.fetchPage()
             val allTracks = mutableListOf<Track>()
@@ -2936,6 +3201,7 @@ class MusicRepository {
 
         if (commentsList.isEmpty()) {
             try {
+                ensureExtractorReady()
                 val commentsInfo = org.schabi.newpipe.extractor.comments.CommentsInfo.getInfo(
                     service,
                     "https://www.youtube.com/watch?v=$videoId"

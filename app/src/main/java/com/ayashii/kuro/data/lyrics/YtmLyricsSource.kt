@@ -1,6 +1,8 @@
 package com.ayashii.kuro.data.lyrics
 
 import com.ayashii.kuro.data.remote.HttpClientProvider
+import com.ayashii.kuro.data.remote.executeCancellable
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -68,6 +70,9 @@ object YtmLyricsSource {
                     isSynced = false
                 )
             )
+        } catch (e: CancellationException) {
+            /* Provider timeout / track skip must stop the calls. */
+            throw e
         } catch (_: StackOverflowError) {
             /* Deeply nested server JSON must not crash the app (primitive 10). */
             YtmLyricsOutcome.Unavailable
@@ -82,7 +87,7 @@ object YtmLyricsSource {
        watchEndpoint matches) before falling back to a defensive whole-tree walk,
        so lyrics menus of OTHER queue tracks are never preferred over the
        requested one.*/
-    private fun resolveLyricsBrowseId(videoId: String): String? {
+    private suspend fun resolveLyricsBrowseId(videoId: String): String? {
         val root = postYtmJson("next", buildPayload(videoId = videoId)) ?: return null
 
         var targeted: String? = null
@@ -122,7 +127,7 @@ object YtmLyricsSource {
 
     /* POST /browse with the MPLYt browseId and pull the plain text out of the
        musicDescriptionShelfRenderer (text.runs[*].text, defensively stringified).*/
-    private fun fetchPlainLyricsText(browseId: String): String? {
+    private suspend fun fetchPlainLyricsText(browseId: String): String? {
         val root = postYtmJson("browse", buildPayload(browseId = browseId)) ?: return null
         var text: String? = null
         walkJsonObjects(root) { obj ->
@@ -244,7 +249,7 @@ object YtmLyricsSource {
         return String(out.toByteArray(), charset)
     }
 
-    private fun buildPayload(videoId: String? = null, browseId: String? = null): JSONObject {
+    private suspend fun buildPayload(videoId: String? = null, browseId: String? = null): JSONObject {
         val visitorData = ensureVisitorData()
         val (hlCode, glCode) = resolveHlGl()
         return JSONObject().apply {
@@ -264,7 +269,7 @@ object YtmLyricsSource {
         }
     }
 
-    private fun postYtmJson(path: String, payload: JSONObject): JSONObject? {
+    private suspend fun postYtmJson(path: String, payload: JSONObject): JSONObject? {
         return try {
             val visitorData = payload.optJSONObject("context")
                 ?.optJSONObject("client")
@@ -283,7 +288,7 @@ object YtmLyricsSource {
             if (visitorData.isNotBlank()) {
                 reqBuilder.header("X-Goog-Visitor-Id", visitorData)
             }
-            HttpClientProvider.client.newCall(reqBuilder.build()).execute().use { resp ->
+            HttpClientProvider.client.newCall(reqBuilder.build()).executeCancellable().use { resp ->
                 if (!resp.isSuccessful) {
                     null
                 } else {
@@ -291,12 +296,14 @@ object YtmLyricsSource {
                     if (jsonDepthExceeds(raw, MAX_JSON_DEPTH)) null else JSONObject(raw)
                 }
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Exception) {
             null
         }
     }
 
-    private fun ensureVisitorData(): String? {
+    private suspend fun ensureVisitorData(): String? {
         cachedVisitorData?.let { return it }
         return try {
             val req = Request.Builder()
@@ -304,7 +311,7 @@ object YtmLyricsSource {
                 .header("User-Agent", YTM_USER_AGENT)
                 .header("Referer", "$YTM_ORIGIN/")
                 .build()
-            HttpClientProvider.baseClient.newCall(req).execute().use { resp ->
+            HttpClientProvider.baseClient.newCall(req).executeCancellable().use { resp ->
                 if (!resp.isSuccessful) return null
                 val raw = readBodyCapped(resp.body)
                 val match = VISITOR_DATA_REGEX.find(raw)?.groupValues?.getOrNull(1)
@@ -314,6 +321,8 @@ object YtmLyricsSource {
                 }
                 cachedVisitorData
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Exception) {
             null
         }

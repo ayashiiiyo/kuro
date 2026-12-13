@@ -63,7 +63,9 @@ import com.ayashii.kuro.data.settings.AudioSubQuality
 import com.ayashii.kuro.data.settings.SettingsManager
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.TextButton
+import com.ayashii.kuro.ui.theme.ArtworkBucket
 import com.ayashii.kuro.ui.theme.KuroAppTheme
+import com.ayashii.kuro.ui.theme.artworkUrl
 import com.ayashii.kuro.ui.theme.Typography
 import com.ayashii.kuro.viewmodel.MusicViewModel
 
@@ -125,7 +127,7 @@ fun TrackOptionsBottomSheet(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 AsyncImage(
-                    model = track.thumbnailUrlForDisplay(144),
+                    model = track.artworkUrl(ArtworkBucket.SMALL),
                     contentDescription = track.title,
                     modifier = Modifier
                         .size(48.dp)

@@ -62,7 +62,9 @@ import com.ayashii.kuro.data.model.Track
 import com.ayashii.kuro.ui.motion.KuroFlowEngine
 import com.ayashii.kuro.ui.motion.KuroFlowEngine.kuroElasticPress
 import com.ayashii.kuro.ui.motion.KuroMotion
+import com.ayashii.kuro.ui.theme.ArtworkBucket
 import com.ayashii.kuro.ui.theme.KuroAppTheme
+import com.ayashii.kuro.ui.theme.artworkUrl
 import com.ayashii.kuro.ui.theme.KuroRadius
 import com.ayashii.kuro.ui.theme.KuroSpacing
 import com.ayashii.kuro.ui.theme.Typography
@@ -264,16 +266,14 @@ fun MiniPlayer(
                     } else {
                         Modifier
                     }
-                    /* Morph-side artwork request matches the full player (768): both*/
-                    /* ends of the sharedElement ("art-<id>") resolve to the SAME*/
-                    /* cached bitmap so the morph never decodes mid-animation. This*/
-                    /* AnimatedContent slot only hosts the shared artwork; other*/
-                    /* (non-morph) mini contexts keep the small 160 request below.*/
-                    val artworkRequest = if (sharedTransitionScope != null && animatedVisibilityScope != null) {
-                        animatedTrack.thumbnailUrlForDisplay(768)
-                    } else {
-                        animatedTrack.thumbnailUrlForDisplay(160)
-                    }
+                    /* Slot 48dp selalu bucket SMALL (audit efisiensi #17):
+                       sebelumnya konteks morph meminta varian 768 supaya
+                       sama dengan FullPlayer, jadi setiap ganti lagu
+                       mengunduh/mendecode artwork besar untuk thumbnail
+                       kecil. Konsekuensinya expand pertama ke FullPlayer
+                       mengambil varian LARGE (crossfade 200ms di sana
+                       menutupi transisinya); sesudah itu ter-cache. */
+                    val artworkRequest = animatedTrack.artworkUrl(ArtworkBucket.SMALL)
                     AsyncImage(
                         model = artworkRequest,
                         contentDescription = animatedTrack.title,

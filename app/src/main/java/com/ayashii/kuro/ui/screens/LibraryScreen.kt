@@ -101,7 +101,9 @@ import com.ayashii.kuro.ui.components.SettingsDialog
 import com.ayashii.kuro.ui.components.TrackItem
 import com.ayashii.kuro.ui.components.TrackOptionsBottomSheet
 import com.ayashii.kuro.ui.components.rememberReducedMotion
+import com.ayashii.kuro.ui.theme.ArtworkBucket
 import com.ayashii.kuro.ui.theme.KuroAppTheme
+import com.ayashii.kuro.ui.theme.artworkUrl
 import com.ayashii.kuro.ui.motion.KuroMotion
 import com.ayashii.kuro.ui.motion.KuroMotion.pagerMotionBlurTransition
 import com.ayashii.kuro.ui.theme.Typography
@@ -121,6 +123,7 @@ fun LibraryScreen(
     val offlineTracks by viewModel.offlineTracks.collectAsState()
     val isLoadingTrack by viewModel.isLoadingTrack.collectAsState()
     val isPlayerExpanded by viewModel.isPlayerExpanded.collectAsState()
+    val isPlaybackPlaying by viewModel.isPlaying.collectAsState()
     val currentTrack by viewModel.currentTrack.collectAsState()
     val currentAccount by viewModel.authState.collectAsState()
     val favoriteIds = remember(favorites) { favorites.mapTo(HashSet()) { it.id } }
@@ -267,11 +270,11 @@ fun LibraryScreen(
                                         .clickable {
                                             when (selectedTab) {
                                                 0 -> {
-                                                    viewModel.syncLikedSongs()
-                                                    viewModel.syncUserPlaylists()
+                                                    viewModel.syncLikedSongs(force = true)
+                                                    viewModel.syncUserPlaylists(force = true)
                                                 }
-                                                1 -> viewModel.syncLikedSongs()
-                                                else -> viewModel.syncUserPlaylists()
+                                                1 -> viewModel.syncLikedSongs(force = true)
+                                                else -> viewModel.syncUserPlaylists(force = true)
                                             }
                                         }
                                         .padding(horizontal = 12.dp, vertical = 6.dp),
@@ -513,7 +516,9 @@ fun LibraryScreen(
                                             LazyColumn(modifier = Modifier.fillMaxSize()) {
                                                 items(favorites, key = { it.id }, contentType = { "track" }) { track ->
                                                     TrackItem(
-                                                        track = track.copy(isFavorite = true),
+                                                        track = track,
+                                                        isFavorite = true,
+                                                        animateEqualizer = isPlaybackPlaying && !isPlayerExpanded,
                                                         isPlaying = currentTrack?.id == track.id,
                                                         isLoading = isLoadingTrack && currentTrack?.id == track.id,
                                                         onClick = { viewModel.playTrack(track, favorites) },
@@ -585,7 +590,9 @@ fun LibraryScreen(
                                                 items(watchLaterTracks, key = { "wl_${it.id}" }, contentType = { "track" }) { track ->
                                                     val isFav = track.id in favoriteIds
                                                     TrackItem(
-                                                        track = track.copy(isFavorite = isFav),
+                                                        track = track,
+                                                        isFavorite = isFav,
+                                                        animateEqualizer = isPlaybackPlaying && !isPlayerExpanded,
                                                         isPlaying = currentTrack?.id == track.id,
                                                         isLoading = isLoadingTrack && currentTrack?.id == track.id,
                                                         onClick = { viewModel.playWatchLater(startTrack = track) },
@@ -620,7 +627,9 @@ fun LibraryScreen(
                                                 items(offlineTracks, key = { "offline_${it.track.id}" }) { item ->
                                                     val isFav = item.track.id in favoriteIds
                                                     TrackItem(
-                                                        track = item.track.copy(isFavorite = isFav),
+                                                        track = item.track,
+                                                        isFavorite = isFav,
+                                                        animateEqualizer = isPlaybackPlaying && !isPlayerExpanded,
                                                         isPlaying = currentTrack?.id == item.track.id,
                                                         isLoading = isLoadingTrack && currentTrack?.id == item.track.id,
                                                         onClick = { viewModel.playTrack(item.track, offlineQueue) },
@@ -891,13 +900,13 @@ fun PlaylistCollageIcon(playlist: Playlist, size: Int = 50) {
                     horizontalArrangement = Arrangement.spacedBy(1.dp)
                 ) {
                     AsyncImage(
-                        model = tracks[0].thumbnailUrlForDisplay(192),
+                        model = tracks[0].artworkUrl(ArtworkBucket.SMALL),
                         contentDescription = null,
                         modifier = Modifier.weight(1f).fillMaxSize(),
                         contentScale = ContentScale.Crop
                     )
                     AsyncImage(
-                        model = tracks[1].thumbnailUrlForDisplay(192),
+                        model = tracks[1].artworkUrl(ArtworkBucket.SMALL),
                         contentDescription = null,
                         modifier = Modifier.weight(1f).fillMaxSize(),
                         contentScale = ContentScale.Crop
@@ -908,13 +917,13 @@ fun PlaylistCollageIcon(playlist: Playlist, size: Int = 50) {
                     horizontalArrangement = Arrangement.spacedBy(1.dp)
                 ) {
                     AsyncImage(
-                        model = tracks[2].thumbnailUrlForDisplay(192),
+                        model = tracks[2].artworkUrl(ArtworkBucket.SMALL),
                         contentDescription = null,
                         modifier = Modifier.weight(1f).fillMaxSize(),
                         contentScale = ContentScale.Crop
                     )
                     AsyncImage(
-                        model = tracks[3].thumbnailUrlForDisplay(192),
+                        model = tracks[3].artworkUrl(ArtworkBucket.SMALL),
                         contentDescription = null,
                         modifier = Modifier.weight(1f).fillMaxSize(),
                         contentScale = ContentScale.Crop
@@ -923,7 +932,9 @@ fun PlaylistCollageIcon(playlist: Playlist, size: Int = 50) {
             }
         } else if (tracks.isNotEmpty()) {
             AsyncImage(
-                model = tracks[0].thumbnailUrlForDisplay(512),
+                model = tracks[0].artworkUrl(
+                    if (size > 90) ArtworkBucket.MEDIUM else ArtworkBucket.SMALL
+                ),
                 contentDescription = null,
                 modifier = Modifier.fillMaxSize(),
                 contentScale = ContentScale.Crop
@@ -952,6 +963,8 @@ fun PlaylistDetailView(
 ) {
     val colors = KuroAppTheme.colors
     val haptic = LocalHapticFeedback.current
+    val isPlaybackPlaying by viewModel.isPlaying.collectAsState()
+    val isPlayerExpanded by viewModel.isPlayerExpanded.collectAsState()
     var dragBackX by remember { mutableFloatStateOf(0f) }
     var isDraggingBack by remember { mutableStateOf(false) }
 
@@ -1110,7 +1123,9 @@ fun PlaylistDetailView(
                 items(playlist.tracks, key = { it.id }, contentType = { "track" }) { track ->
                     val isFav = track.id in favoriteIds
                     TrackItem(
-                        track = track.copy(isFavorite = isFav),
+                        track = track,
+                        isFavorite = isFav,
+                        animateEqualizer = isPlaybackPlaying && !isPlayerExpanded,
                         isPlaying = currentTrack?.id == track.id,
                         isLoading = isLoadingTrack && currentTrack?.id == track.id,
                         onClick = { viewModel.playPlaylist(playlist, startTrack = track) },

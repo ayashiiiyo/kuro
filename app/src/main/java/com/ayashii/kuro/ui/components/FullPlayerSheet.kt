@@ -21,11 +21,9 @@ import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
-import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -44,8 +42,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.pager.HorizontalPager
-import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -105,7 +101,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -145,6 +140,9 @@ import com.ayashii.kuro.ui.motion.KuroMotion as ThemeKuroMotion
 import com.ayashii.kuro.ui.theme.PureBlack
 import com.ayashii.kuro.ui.theme.PureWhite
 import com.ayashii.kuro.ui.theme.Typography
+import com.ayashii.kuro.ui.theme.ArtworkBucket
+import com.ayashii.kuro.ui.theme.artworkUrl
+import com.ayashii.kuro.ui.theme.dominantGradientBackground
 import com.ayashii.kuro.ui.theme.rememberDynamicDominantColor
 import com.ayashii.kuro.viewmodel.MusicViewModel
 import kotlinx.coroutines.delay
@@ -261,23 +259,12 @@ fun FullPlayerSheet(
     }
 
     val colors = KuroAppTheme.colors
-    val dominantColor = rememberDynamicDominantColor(track.thumbnailUrlForDisplay(768))
+    /* State warna dominan hanya dibaca di leaf background di bawah
+       (fase draw): tween 450ms tidak lagi me-recompose seluruh sheet
+       per frame (audit efisiensi #2). Ekstraksi memakai varian SMALL,
+       bukan artwork 640/768. */
+    val dominantColorState = rememberDynamicDominantColor(track.artworkUrl(ArtworkBucket.SMALL))
     val baseBg = colors.background
-    /* Background crossfade toward the artwork's extracted color (KuroMotion.slowEffects*/
-    /* pacing is handled by rememberDynamicDominantColor's 450ms animateColorAsState;*/
-    /* the lerp weights below keep the ambience subtle rather than a flat fill).*/
-    val ambientGradient = remember(dominantColor, baseBg, colors.isDark) {
-        val topWeight = if (colors.isDark) 0.42f else 0.22f
-        val midWeight = if (colors.isDark) 0.16f else 0.08f
-        val topTint = androidx.compose.ui.graphics.lerp(baseBg, dominantColor, topWeight)
-        val midTint = androidx.compose.ui.graphics.lerp(baseBg, dominantColor, midWeight)
-        Brush.verticalGradient(
-            0.0f to topTint,
-            0.38f to midTint,
-            0.70f to baseBg,
-            1.0f to baseBg
-        )
-    }
 
     val validLyricsLines = remember(currentLyrics) {
         currentLyrics?.let { LrcParser.sanitizeLines(it.lines) }
@@ -386,7 +373,20 @@ fun FullPlayerSheet(
                 alpha = 1f - (dismissProgress * 0.16f)
             }
             .background(baseBg)
-            .background(ambientGradient)
+            /* Background crossfade toward the artwork's extracted color
+               (pacing is handled by rememberDynamicDominantColor's 450ms
+               animateColorAsState; the lerp weights keep the ambience
+               subtle rather than a flat fill). */
+            .dominantGradientBackground(dominantColorState) { dominantColor ->
+                val topWeight = if (colors.isDark) 0.42f else 0.22f
+                val midWeight = if (colors.isDark) 0.16f else 0.08f
+                Brush.verticalGradient(
+                    0.0f to androidx.compose.ui.graphics.lerp(baseBg, dominantColor, topWeight),
+                    0.38f to androidx.compose.ui.graphics.lerp(baseBg, dominantColor, midWeight),
+                    0.70f to baseBg,
+                    1.0f to baseBg
+                )
+            }
             .nestedScroll(nestedScrollConnection)
     ) {
         Column(
@@ -547,15 +547,12 @@ fun FullPlayerSheet(
                         .padding(horizontal = 24.dp),
                     contentAlignment = Alignment.Center
                 ) {
-                    ArtworkPagerSection(
+                    ArtworkSection(
                         track = track,
                         viewModel = viewModel,
-                        isPlaying = isPlaying,
                         sharedTransitionScope = sharedTransitionScope,
                         animatedVisibilityScope = animatedVisibilityScope,
                         kuroHaptics = kuroHaptics,
-                        onSkipNextClick = onSkipNextClick,
-                        onSkipPreviousClick = onSkipPreviousClick,
                         onSeekBy = viewModel::seekBy,
                         topSwitchMode = topSwitchMode,
                         sanitizedLyricsData = sanitizedLyricsData,
@@ -618,7 +615,7 @@ fun FullPlayerSheet(
                         targetState = track,
                         contentKey = { it.id },
                         transitionSpec = {
-                            /* Judul/artist fade-slide pendek mengikuti swipe pager*/
+                            /* Judul/artist fade-slide pendek saat lagu berganti*/
                             /* (KuroMotion.defaultEffects pacing, offset 8-12dp).*/
                             val forward = targetState.id != initialState.id
                             (fadeIn(defaultEffects()) +
@@ -914,7 +911,7 @@ fun FullPlayerSheet(
                                 modifier = Modifier.size(72.dp)
                             ) {
                                 /* PLAY/PAUSE MORPH: crossfade+scale between icons in the*/
-                                /* same button (150-200ms), matching the artwork breathing.*/
+                                /* same button (150-200ms), matching the artwork.*/
                                 AnimatedContent(
                                     targetState = isPlaying,
                                     transitionSpec = {
@@ -1371,7 +1368,7 @@ private fun RelatedTracksBottomSheet(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             AsyncImage(
-                                model = item.thumbnailUrlForDisplay(160),
+                                model = item.artworkUrl(ArtworkBucket.SMALL),
                                 contentDescription = item.title,
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier
@@ -1680,33 +1677,20 @@ private fun formatMs(ms: Long): String {
 }
 
 /**
- * ARTWORK PAGER (feature 2) + PLAY/PAUSE BREATHING (feature 3) + DOUBLE-TAP SEEK
- * (feature 4), extracted from the old hand-rolled swipe Box.
- *
- * - HorizontalPager over the queue: swipe left = next, right = previous. Pages
- *   render full-bleed inside the framed card (zero contentPadding and zero
- *   pageSpacing), so exactly one artwork is visible with no neighbor slivers in
- *   the gutters; swipe navigation between artworks is preserved. When a page
- *   settles past half its width, the track is committed via playTrackAtIndex.
- * - External track changes (notification / queue skips) snap the pager with
- *   scrollToPage (no animation) so the visible page always equals the playing track.
- * - The artwork breathes: scale 1.0 while playing, 0.92 while paused
- *   (KuroMotion.spatialSpring), and the play/pause icon morphs inside one button.
- * - Double-tap left/right half seeks ±10s with a fading side indicator + soft haptic.
- * - HERO MORPH: the current page's artwork is a sharedElement ("art-<id>") and the
- *   pager card surface carries sharedBounds ("player-surface" peer artwork bounds).
+ * Static artwork card. The artwork stays full size whether playing or
+ * paused, and there is no swipe-to-skip pager: track changes happen only
+ * via the next/previous buttons and the queue. Double-tap left/right
+ * half still seeks +/-10s with a fading side indicator + soft haptic,
+ * and the artwork is a sharedElement ("art-<id>") for the hero morph.
  */
-@OptIn(ExperimentalSharedTransitionApi::class, ExperimentalFoundationApi::class)
+@OptIn(ExperimentalSharedTransitionApi::class)
 @Composable
-private fun ArtworkPagerSection(
+private fun ArtworkSection(
     track: Track,
     viewModel: MusicViewModel,
-    isPlaying: Boolean,
     sharedTransitionScope: SharedTransitionScope?,
     animatedVisibilityScope: AnimatedVisibilityScope?,
     kuroHaptics: com.ayashii.kuro.ui.motion.KuroHaptics,
-    onSkipNextClick: () -> Unit,
-    onSkipPreviousClick: () -> Unit,
     onSeekBy: (Long) -> Unit,
     topSwitchMode: Int,
     sanitizedLyricsData: LyricsData?,
@@ -1716,40 +1700,6 @@ private fun ArtworkPagerSection(
     onDoubleTapFavorite: (() -> Unit)? = null
 ) {
     val colors = KuroAppTheme.colors
-    val queueTracks by viewModel.queueState.collectAsState()
-
-    val pageCount = queueTracks.size.coerceAtLeast(1)
-    val initialPage = queueTracks.indexOfFirst { it.id == track.id }
-        .takeIf { it >= 0 }
-        ?: viewModel.getCurrentQueueIndex().coerceIn(0, pageCount - 1)
-    val pagerState = rememberPagerState(initialPage = initialPage) { pageCount }
-
-    /* External sync: skip via notification/queue changes must snap (no animation).*/
-    LaunchedEffect(track.id, queueTracks) {
-        val targetPage = queueTracks.indexOfFirst { it.id == track.id }
-        if (targetPage >= 0 && pagerState.settledPage != targetPage) {
-            pagerState.scrollToPage(targetPage)
-        }
-    }
-
-    /* Commit a page change once the swipe settles past half a page: settledPage only*/
-    /* updates after the fling/snap resolves, which is exactly the half-page decision*/
-    /* point of HorizontalPager.*/
-    LaunchedEffect(pagerState, queueTracks) {
-        snapshotFlow { pagerState.settledPage }.collect { settled ->
-            val settledTrack = queueTracks.getOrNull(settled)
-            if (settledTrack != null && settledTrack.id != track.id) {
-                viewModel.playTrackAtIndex(settled)
-            }
-        }
-    }
-
-    /* PLAY/PAUSE BREATHING: 1.0 playing -> 0.92 paused.*/
-    val breathingScale by animateFloatAsState(
-        targetValue = if (isPlaying) 1f else 0.92f,
-        animationSpec = spatialSpring(),
-        label = "artwork_breathing_scale"
-    )
 
     /* DOUBLE-TAP SEEK indicator state.*/
     var seekIndicatorSide by remember { mutableStateOf(0) } /* -1 back, +1 forward, 0 none*/
@@ -1760,11 +1710,6 @@ private fun ArtworkPagerSection(
         }
     }
 
-    /* Double-tap favorite (heart burst) is owned by the parent FullPlayerSheet and*/
-    /* wired in as a callback so this section stays stateless; onDoubleTapFavorite*/
-    /* shows the burst + toggles, exactly like the pre-pager gesture layer.*/
-    /* onDoubleTapFavorite is nullable: null disables the burst (lyrics pane mode).*/
-    /* Old behavior used a LongPress-strength haptic before the burst.*/
     val hapticFeedbackForBurst: () -> Unit = { kuroHaptics.longPress() }
 
     Box(
@@ -1787,8 +1732,6 @@ private fun ArtworkPagerSection(
                             seekIndicatorSide = 1
                             onSeekBy(10_000L)
                         }
-                        /* Preserved behavior: double-tap also fires the heart burst*/
-                        /* + favorite toggle (parent-owned), like the old artwork Box.*/
                         if (onDoubleTapFavorite != null) {
                             hapticFeedbackForBurst()
                             onDoubleTapFavorite()
@@ -1810,60 +1753,37 @@ private fun ArtworkPagerSection(
                 onExpandFull = onExpandFull
             )
         } else {
-            HorizontalPager(
-                state = pagerState,
-                pageSpacing = 0.dp,
-                contentPadding = PaddingValues(0.dp),
-                modifier = Modifier.fillMaxSize()
-            ) { page ->
-                val pageTrack = queueTracks.getOrNull(page) ?: track
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .let { base ->
-                            with(ThemeKuroMotion) {
-                                base.pagerMotionBlurTransition(
-                                    pageOffsetProvider = {
-                                        (pagerState.currentPage - page) +
-                                            pagerState.currentPageOffsetFraction
-                                    }
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .then(
+                        if (sharedTransitionScope != null &&
+                            animatedVisibilityScope != null
+                        ) {
+                            with(sharedTransitionScope) {
+                                Modifier.sharedElement(
+                                    state = rememberSharedContentState(
+                                        key = "art-${track.id}"
+                                    ),
+                                    animatedVisibilityScope = animatedVisibilityScope
                                 )
                             }
+                        } else {
+                            Modifier
                         }
-                        .graphicsLayer {
-                            scaleX = breathingScale
-                            scaleY = breathingScale
-                        }
-                        .then(
-                            if (pageTrack.id == track.id &&
-                                sharedTransitionScope != null &&
-                                animatedVisibilityScope != null
-                            ) {
-                                with(sharedTransitionScope) {
-                                    Modifier.sharedElement(
-                                        state = rememberSharedContentState(
-                                            key = "art-${pageTrack.id}"
-                                        ),
-                                        animatedVisibilityScope = animatedVisibilityScope
-                                    )
-                                }
-                            } else {
-                                Modifier
-                            }
-                        )
-                        .clip(RoundedCornerShape(16.dp)),
-                    contentAlignment = Alignment.Center
-                ) {
-                    AsyncImage(
-                        model = ImageRequest.Builder(LocalContext.current)
-                            .data(pageTrack.thumbnailUrlForDisplay(768))
-                            .crossfade(200)
-                            .build(),
-                        contentDescription = pageTrack.title,
-                        modifier = Modifier.fillMaxSize(),
-                        contentScale = ContentScale.Crop
                     )
-                }
+                    .clip(RoundedCornerShape(16.dp)),
+                contentAlignment = Alignment.Center
+            ) {
+                AsyncImage(
+                    model = ImageRequest.Builder(LocalContext.current)
+                        .data(track.artworkUrl(ArtworkBucket.LARGE))
+                        .crossfade(200)
+                        .build(),
+                    contentDescription = track.title,
+                    modifier = Modifier.fillMaxSize(),
+                    contentScale = ContentScale.Crop
+                )
             }
         }
 

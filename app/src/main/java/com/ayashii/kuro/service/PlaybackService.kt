@@ -7,15 +7,11 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.graphics.Canvas
-import android.graphics.Color
-import android.graphics.Paint
-import android.graphics.Path
-import android.graphics.RectF
 import android.graphics.drawable.BitmapDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
 import android.util.Log
 import android.util.LruCache
 import androidx.annotation.OptIn
@@ -67,9 +63,13 @@ import java.io.File
 import com.ayashii.kuro.data.remote.MusicRepository
 import com.ayashii.kuro.data.settings.SettingsManager
 import com.ayashii.kuro.widget.WIDGET_SOURCE_URL_KEY
+import com.ayashii.kuro.widget.cachedFavoriteIds
 import com.ayashii.kuro.widget.clearKuroWidgetState
+import com.ayashii.kuro.widget.invalidateFavoriteIdsCache
+import com.ayashii.kuro.widget.hasKuroWidgets
 import com.ayashii.kuro.widget.loadPersistedTrack
 import com.ayashii.kuro.widget.persist
+import com.ayashii.kuro.widget.updateKuroWidgetProgress
 import com.ayashii.kuro.widget.updateKuroWidgets
 import com.google.common.util.concurrent.ListenableFuture
 import com.google.common.util.concurrent.SettableFuture
@@ -78,7 +78,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.launch
@@ -91,7 +90,17 @@ private class KuroNotificationBitmapLoader(
 ) : BitmapLoader {
 
     private val is64Bit = try { android.os.Process.is64Bit() } catch (_: Throwable) { true }
-    private val bitmapCache = LruCache<String, Bitmap>(if (is64Bit) 10 else 4)
+
+    /* Efficiency #12: cap by bytes, not entry count. Ten 512x512 ARGB
+       bitmaps retained ~10 MiB; the budget is now 3 MiB on 64-bit and
+       2 MiB on 32-bit (where bitmaps are RGB_565, half the bytes).
+       LruCache maxSize is in KiB here via sizeOf. */
+    private val bitmapCache = object : LruCache<String, Bitmap>(
+        if (is64Bit) 3 * 1024 else 2 * 1024
+    ) {
+        override fun sizeOf(key: String, value: Bitmap): Int =
+            (value.byteCount / 1024).coerceAtLeast(1)
+    }
 
     fun clearCache() {
         synchronized(bitmapCache) {
@@ -130,16 +139,28 @@ private class KuroNotificationBitmapLoader(
                     return@launch
                 }
                 /* Sample by the larger dimension so extreme aspect ratios
-                   are bounded too, not just square images. */
+                   are bounded too, not just square images. The old
+                   condition (max/(sample*2) >= 512) left a 1023px image
+                   at sampleSize 1, decoding ~1023px for a 512px slot;
+                   now the decoded max dimension is <= 512. */
                 var sampleSize = 1
                 val maxDimension = maxOf(bounds.outWidth, bounds.outHeight)
-                while (maxDimension / (sampleSize * 2) >= MAX_ARTWORK_DECODE_PX) {
+                while (maxDimension / sampleSize > MAX_ARTWORK_DECODE_PX) {
                     sampleSize *= 2
                 }
-                val decodeOptions = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+                val decodeOptions = BitmapFactory.Options().apply {
+                    inSampleSize = sampleSize
+                    /* Honor the 32-bit RGB_565 tier instead of forcing
+                       ARGB_8888 (efficiency #12). */
+                    inPreferredConfig = if (is64Bit) {
+                        Bitmap.Config.ARGB_8888
+                    } else {
+                        Bitmap.Config.RGB_565
+                    }
+                }
                 val bmp = BitmapFactory.decodeByteArray(data, 0, data.size, decodeOptions)
                 if (bmp != null) {
-                    future.set(badgeNotificationArtwork(bmp))
+                    future.set(bmp)
                 } else {
                     future.setException(IllegalArgumentException("Failed to decode bitmap bytes"))
                 }
@@ -180,12 +201,11 @@ private class KuroNotificationBitmapLoader(
             try {
                 val loaded = fetchBitmapWithFallback(url)
                 if (loaded != null) {
-                    val badged = badgeNotificationArtwork(loaded)
                     synchronized(bitmapCache) {
-                        bitmapCache.put(url, badged)
+                        bitmapCache.put(url, loaded)
                         inFlightRequests.remove(url)
                     }
-                    future.set(badged)
+                    future.set(loaded)
                 } else {
                     synchronized(bitmapCache) {
                         inFlightRequests.remove(url)
@@ -226,7 +246,9 @@ private class KuroNotificationBitmapLoader(
                     .data(candidate)
                     .size(512, 512)
                     .allowHardware(false)
-                    .bitmapConfig(Bitmap.Config.ARGB_8888)
+                    .bitmapConfig(
+                        if (is64Bit) Bitmap.Config.ARGB_8888 else Bitmap.Config.RGB_565
+                    )
                     .memoryCachePolicy(CachePolicy.ENABLED)
                     .diskCachePolicy(CachePolicy.ENABLED)
                     .build()
@@ -240,101 +262,6 @@ private class KuroNotificationBitmapLoader(
         return null
     }
 
-    /**
-     * Composites a sleek Kuro logo badge onto the notification artwork thumbnail
-     * (similar to Spotify's branded badge on media notification cards).
-     */
-    private fun badgeNotificationArtwork(source: Bitmap): Bitmap {
-        return try {
-            val size = if (is64Bit) 512 else 256
-            val cfg = if (is64Bit) Bitmap.Config.ARGB_8888 else Bitmap.Config.RGB_565
-            val out = Bitmap.createBitmap(size, size, cfg)
-            val canvas = Canvas(out)
-            val imgPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-
-            val scale = maxOf(size.toFloat() / source.width, size.toFloat() / source.height)
-            val dx = (size.toFloat() - source.width * scale) * 0.5f
-            val dy = (size.toFloat() - source.height * scale) * 0.5f
-            val matrix = android.graphics.Matrix().apply {
-                setScale(scale, scale)
-                postTranslate(dx, dy)
-            }
-            canvas.drawBitmap(source, matrix, imgPaint)
-
-            val badgeRadius = 38f
-            val cx = size - 54f
-            val cy = size - 54f
-
-            val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                style = Paint.Style.FILL
-                color = Color.argb(222, 9, 9, 11)
-            }
-            canvas.drawCircle(cx, cy, badgeRadius, bgPaint)
-
-            val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                style = Paint.Style.STROKE
-                strokeWidth = 2.2f
-                color = Color.argb(95, 255, 255, 255)
-            }
-            canvas.drawCircle(cx, cy, badgeRadius - 1.1f, ringPaint)
-
-            canvas.save()
-            val logoScale = (badgeRadius * 1.48f) / 68f
-            canvas.translate(cx - 34f * logoScale, cy - 34f * logoScale)
-            canvas.scale(logoScale, logoScale)
-            canvas.translate(-21f, -20f)
-
-            val arcPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                style = Paint.Style.STROKE
-                strokeWidth = 3.2f
-                strokeCap = Paint.Cap.ROUND
-                color = Color.argb(185, 212, 212, 216)
-            }
-            canvas.drawArc(RectF(30f, 28f, 82f, 80f), -90f, 180f, false, arcPaint)
-
-            val wavePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                style = Paint.Style.STROKE
-                strokeWidth = 5.4f
-                strokeCap = Paint.Cap.ROUND
-                strokeJoin = Paint.Join.ROUND
-                color = Color.argb(240, 228, 228, 231)
-            }
-            val wavePath = Path().apply {
-                moveTo(29f, 56f)
-                cubicTo(33f, 56f, 35f, 48f, 39f, 48f)
-                cubicTo(43f, 48f, 44f, 64f, 48f, 64f)
-                cubicTo(51f, 64f, 53f, 54f, 57f, 54f)
-                lineTo(71f, 69f)
-            }
-            canvas.drawPath(wavePath, wavePaint)
-
-            val kPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                style = Paint.Style.STROKE
-                strokeWidth = 5.8f
-                strokeCap = Paint.Cap.ROUND
-                strokeJoin = Paint.Join.ROUND
-                color = Color.WHITE
-            }
-            val kPath = Path().apply {
-                moveTo(48f, 37f)
-                lineTo(48f, 71f)
-                moveTo(52f, 55f)
-                cubicTo(57f, 49f, 63f, 43f, 71f, 38f)
-            }
-            canvas.drawPath(kPath, kPaint)
-
-            val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                style = Paint.Style.FILL
-                color = Color.WHITE
-            }
-            canvas.drawCircle(71f, 38f, 3.0f, dotPaint)
-            canvas.restore()
-
-            out
-        } catch (_: Throwable) {
-            source
-        }
-    }
 }
 
 class PlaybackService : MediaSessionService() {
@@ -343,7 +270,13 @@ class PlaybackService : MediaSessionService() {
     private var mediaSession: MediaSession? = null
     private var notificationBitmapLoader: KuroNotificationBitmapLoader? = null
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private val repository = MusicRepository.getInstance()
+    /* Lazy with the service as context: a cold start straight into
+       the service (widget/notification, no ViewModel ever created)
+       must still give the repository a context so
+       ensureExtractorReady can run NewPipe init. Lazy because a
+       Service's applicationContext is null until attach, which
+       happens after construction but before any repository use. */
+    private val repository by lazy { MusicRepository.getInstance(this) }
 
     /* Atomic guard for session restore: compareAndSet prevents the two entry paths*/
     /* (forwardingPlayer.play() and CUSTOM_ACTION_PLAY_CURRENT) from both resolving+playing.*/
@@ -351,6 +284,13 @@ class PlaybackService : MediaSessionService() {
     private var pendingPlayCurrentRequest = false
     private var streamSimpleCache: SimpleCache? = null
     private var pauseTimeoutJob: Job? = null
+    private var widgetProgressJob: Job? = null
+    private var pendingSyncJob: Job? = null
+    private var lastSyncMs = 0L
+    private var lastNotificationLayoutSignature: String? = null
+    private val powerManager: PowerManager? by lazy {
+        getSystemService(Context.POWER_SERVICE) as? PowerManager
+    }
     private var queuePersistJob: Job? = null
     private var servicePlayJob: Job? = null
     private var lastFallbackTriedTrackId: String? = null
@@ -385,6 +325,30 @@ class PlaybackService : MediaSessionService() {
         private const val KEY_QUEUE_SHUFFLE = "queue_shuffle"
         private const val KEY_QUEUE_ACCOUNT_FP = "queue_account_fp"
         private const val QUEUE_PERSIST_DEBOUNCE_MS = 800L
+        /* Efficiency #9: radio-grown queue cap. History before the
+           current track is trimmed only as far as needed to fit new
+           radio tracks under the cap, always keeping at least this
+           many previous tracks for prev-navigation. This cap applies
+           to radio additions only — never to a user queue. */
+        private const val MAX_QUEUE_SIZE = 200
+        private const val MIN_QUEUE_HISTORY_KEEP = 50
+        /* Restore bound for the persisted queue: a user queue restores
+           whole up to this size (a large playlist must not lose its
+           upcoming tracks to the 200 radio cap on cold start). Only a
+           persisted queue beyond this — far past any real playlist —
+           restores as a window around the current track, keeping the
+           upcoming side. Radio additions stay capped at
+           MAX_QUEUE_SIZE, so a restored 1000-track queue simply gets
+           no radio until history can be trimmed under the cap. */
+        private const val MAX_RESTORE_QUEUE_SIZE = 1000
+        /* Efficiency #14: one track change fires several player callbacks,
+           each syncing notification + widgets. Leading+trailing throttle:
+           first sync immediate, the rest coalesce into one trailing sync
+           with the settled state. */
+        private const val SYNC_MIN_INTERVAL_MS = 200L
+        /* While the screen is off or no widget is placed, the progress
+           ticker only re-checks this often instead of every second. */
+        private const val WIDGET_TICKER_IDLE_RECHECK_MS = 3_000L
     }
 
     private class PersistedQueue(
@@ -466,10 +430,20 @@ class PlaybackService : MediaSessionService() {
             .setMp4ExtractorFlags(androidx.media3.extractor.mp4.Mp4Extractor.FLAG_WORKAROUND_IGNORE_EDIT_LISTS)
             .setFragmentedMp4ExtractorFlags(androidx.media3.extractor.mp4.FragmentedMp4Extractor.FLAG_WORKAROUND_IGNORE_EDIT_LISTS)
 
+        /* Efficiency #10: low-RAM tier. isLowRamDevice devices (the
+           2-3 GB class) get a smaller stream cache and buffer window
+           below; everyone else keeps the previous sizes. */
+        val isLowRamDevice = runCatching {
+            (getSystemService(Context.ACTIVITY_SERVICE) as? android.app.ActivityManager)
+                ?.isLowRamDevice == true
+        }.getOrDefault(false)
+
         val streamCacheDir = File(cacheDir, "exo_stream_cache").apply { mkdirs() }
         val streamCache = SimpleCache(
             streamCacheDir,
-            LeastRecentlyUsedCacheEvictor(128L * 1024L * 1024L),
+            LeastRecentlyUsedCacheEvictor(
+                if (isLowRamDevice) 48L * 1024L * 1024L else 128L * 1024L * 1024L
+            ),
             StandaloneDatabaseProvider(this)
         )
         streamSimpleCache = streamCache
@@ -483,10 +457,15 @@ class PlaybackService : MediaSessionService() {
         val defaultDataSourceFactory = androidx.media3.datasource.DefaultDataSource.Factory(this, cacheDataSourceFactory)
         val mediaSourceFactory = DefaultMediaSourceFactory(defaultDataSourceFactory, extractorsFactory)
 
+        /* Low-RAM: 15-60 s buffer window instead of 30-120 s. Start/
+           rebuffer thresholds are unchanged so playback start latency
+           and stall recovery behave the same; only how far ahead the
+           player hoards audio (RAM + write-through cache churn) drops.
+           The 10 MB chunked-range anti-throttle upstream is untouched. */
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
-                30_000,
-                120_000,
+                if (isLowRamDevice) 15_000 else 30_000,
+                if (isLowRamDevice) 60_000 else 120_000,
                 500,
                 1_500
             )
@@ -549,6 +528,10 @@ class PlaybackService : MediaSessionService() {
                                 .setMediaId(fallbackTrack.id)
                                 .setUri(fallbackUrl)
                                 .setMediaMetadata(buildTrackMediaMetadata(fallbackTrack))
+                                .apply {
+                                    streamCustomCacheKey(fallbackTrack.id, fallbackUrl, null)
+                                        ?.let { setCustomCacheKey(it) }
+                                }
                                 .build()
                             exoPlayer.setMediaItem(item, resumePositionMs)
                             exoPlayer.prepare()
@@ -609,6 +592,20 @@ class PlaybackService : MediaSessionService() {
 
             override fun onMediaMetadataChanged(mediaMetadata: MediaMetadata) {
                 syncNotificationAndWidgets()
+            }
+
+            override fun onPositionDiscontinuity(
+                oldPosition: Player.PositionInfo,
+                newPosition: Player.PositionInfo,
+                reason: Int
+            ) {
+                /* Seek is a persist point for the widget snapshot now that
+                   the per-second ticker no longer writes it (efficiency
+                   #1); other discontinuities ride along with the track
+                   transition / state callbacks above. */
+                if (reason == Player.DISCONTINUITY_REASON_SEEK) {
+                    syncNotificationAndWidgets()
+                }
             }
         })
 
@@ -887,25 +884,24 @@ class PlaybackService : MediaSessionService() {
         val mediaId = current?.id?.takeIf { it.isNotBlank() }
             ?: player?.currentMediaItem?.mediaId?.takeIf { it.isNotBlank() }
             ?: return false
-        val prefs = getSharedPreferences("kuro_favorites", Context.MODE_PRIVATE)
-        val raw = prefs.getString("fav_list", null) ?: return current?.isFavorite == true
-        return try {
-            val arr = JSONArray(raw)
-            (0 until arr.length()).any { arr.optJSONObject(it)?.optString("id") == mediaId }
-        } catch (_: Exception) {
-            current?.isFavorite == true
-        }
+        /* Cached favorite ID set (efficiency #8): no full fav_list JSON
+           parse per notification layout build / track transition. Null
+           means no stored list or unreadable, so fall back to the
+           track's own flag as before. */
+        val favoriteIds = cachedFavoriteIds(this) ?: return current?.isFavorite == true
+        return mediaId in favoriteIds
     }
 
-    private fun buildNotificationCustomLayout(): List<CommandButton> {
-        val isFav = isCurrentTrackFavorite()
+    private fun buildNotificationCustomLayout(
+        isFav: Boolean = isCurrentTrackFavorite(),
+        repeatMode: Int = PlayerQueueManager.repeatMode.value
+    ): List<CommandButton> {
         val favButton = CommandButton.Builder()
             .setDisplayName(getString(if (isFav) R.string.player_saved else R.string.player_save))
             .setIconResId(if (isFav) R.drawable.ic_widget_heart_filled else R.drawable.ic_widget_heart_outline)
             .setSessionCommand(SessionCommand(CUSTOM_ACTION_FAVORITE, Bundle.EMPTY))
             .build()
 
-        val repeatMode = PlayerQueueManager.repeatMode.value
         val repeatIcon = when (repeatMode) {
             Player.REPEAT_MODE_ONE -> R.drawable.ic_notif_repeat_one
             Player.REPEAT_MODE_ALL -> R.drawable.ic_notif_repeat_all
@@ -922,7 +918,20 @@ class PlaybackService : MediaSessionService() {
 
     private fun updateNotificationCustomLayout() {
         val session = mediaSession ?: return
-        session.setCustomLayout(buildNotificationCustomLayout())
+        val isFav = isCurrentTrackFavorite()
+        val repeatMode = PlayerQueueManager.repeatMode.value
+        /* Efficiency #14: the repeat/current-track collectors and every
+           player callback ask for a layout rebuild; setCustomLayout is an
+           IPC to every controller, so skip it when nothing shown changed.
+           A newly connecting controller still gets the layout from
+           onConnect. */
+        val mediaId = PlayerQueueManager.currentTrack.value?.id
+            ?: player?.currentMediaItem?.mediaId
+            ?: ""
+        val signature = "$mediaId|$isFav|$repeatMode"
+        if (signature == lastNotificationLayoutSignature) return
+        lastNotificationLayoutSignature = signature
+        session.setCustomLayout(buildNotificationCustomLayout(isFav, repeatMode))
     }
 
     private fun toggleCurrentTrackFavoriteFromNotification() {
@@ -978,6 +987,7 @@ class PlaybackService : MediaSessionService() {
                 .putString("fav_account_fp", currentAccountFingerprint().orEmpty()).apply()
         }
 
+        invalidateFavoriteIdsCache()
         if (current != null && current.id == id) {
             PlayerQueueManager.updateCurrentTrack(current.copy(isFavorite = isNowLiked))
         }
@@ -992,13 +1002,131 @@ class PlaybackService : MediaSessionService() {
         AuthManager.getInstance().currentAccountFingerprint()
     }.getOrNull()
 
+    /* State-change sync (play/pause, seek, track change, repeat,
+       favorite): persist the widget snapshot and full-render the widgets.
+       Throttled leading+trailing (SYNC_MIN_INTERVAL_MS) so a burst of
+       player callbacks for one transition does this once immediately and
+       once with the settled state, not once per callback. The trailing
+       sync always reads the latest player state, so the final position /
+       playing flag is what lands in the snapshot. */
     private fun syncNotificationAndWidgets() {
+        val now = android.os.SystemClock.elapsedRealtime()
+        val elapsed = now - lastSyncMs
+        if (lastSyncMs == 0L || elapsed >= SYNC_MIN_INTERVAL_MS) {
+            lastSyncMs = now
+            performSyncNotificationAndWidgets()
+            return
+        }
+        if (pendingSyncJob?.isActive == true) return
+        pendingSyncJob = serviceScope.launch {
+            delay(SYNC_MIN_INTERVAL_MS - elapsed)
+            pendingSyncJob = null
+            lastSyncMs = android.os.SystemClock.elapsedRealtime()
+            performSyncNotificationAndWidgets()
+        }
+    }
+
+    private fun performSyncNotificationAndWidgets() {
         val activePlayer = player ?: return
         updateNotificationCustomLayout()
         persist(this@PlaybackService, activePlayer)
         serviceScope.launch(Dispatchers.IO) {
             updateKuroWidgets(this@PlaybackService)
         }
+        updateWidgetProgressTicker()
+    }
+
+    /* Widget progress is not a live player binding and appwidget
+       updatePeriodMillis is 0, so without this ticker the bar only moved
+       when some unrelated playback-state callback happened to re-persist
+       the position, which is why it usually sat at 0 while a song played.
+       Efficiency #1: the tick is a partial update from in-memory player
+       state only — no persist(), no favorite JSON parse, no account
+       fingerprint, no SharedPreferences write per second. The persisted
+       snapshot is written by syncNotificationAndWidgets on play/pause,
+       seek, and track change. Ticks are skipped while the screen is off
+       (nobody can see the widget) and while no widget is placed, with a
+       slower re-check so progress resumes shortly after unlock or after
+       a widget is added. Pause/end/idle stops the ticker after the sync
+       has written the final position. */
+    private fun updateWidgetProgressTicker() {
+        val activePlayer = player
+        val shouldTick = activePlayer != null &&
+            activePlayer.playWhenReady &&
+            activePlayer.mediaItemCount > 0 &&
+            (activePlayer.playbackState == Player.STATE_READY ||
+                activePlayer.playbackState == Player.STATE_BUFFERING)
+        if (!shouldTick) {
+            widgetProgressJob?.cancel()
+            widgetProgressJob = null
+            return
+        }
+        if (widgetProgressJob?.isActive == true) return
+        widgetProgressJob = serviceScope.launch {
+            var lastSentPositionMs = -1L
+            var lastSentDurationMs = -1L
+            while (true) {
+                delay(1_000L)
+                val currentPlayer = player ?: break
+                if (!currentPlayer.playWhenReady ||
+                    currentPlayer.mediaItemCount == 0 ||
+                    (currentPlayer.playbackState != Player.STATE_READY &&
+                        currentPlayer.playbackState != Player.STATE_BUFFERING)
+                ) {
+                    break
+                }
+                if (powerManager?.isInteractive == false || !hasKuroWidgets(this@PlaybackService)) {
+                    /* Force a send on resume even if the position froze
+                       (long buffering) while ticks were skipped. */
+                    lastSentPositionMs = -1L
+                    delay(WIDGET_TICKER_IDLE_RECHECK_MS)
+                    continue
+                }
+                /* Snapshot on the main thread (media3 objects are
+                   main-only), then send the partial update off it. The
+                   metadata duration fallback mirrors persist(): player
+                   duration is TIME_UNSET until the timeline is ready. */
+                val metadataDurationMs = currentPlayer.currentMediaItem?.mediaMetadata
+                    ?.extras?.getLong("duration_ms", 0L) ?: 0L
+                val durationMs = currentPlayer.duration.takeIf { it > 0 }
+                    ?: metadataDurationMs.takeIf { it > 0 }
+                    ?: 0L
+                val positionMs = currentPlayer.currentPosition.coerceAtLeast(0L)
+                    .let { if (durationMs > 0) it.coerceAtMost(durationMs) else it }
+                val playing = currentPlayer.playWhenReady
+                /* Buffering stall: the progress views would not change,
+                   so skip the partial-update IPC entirely. */
+                if (positionMs == lastSentPositionMs && durationMs == lastSentDurationMs) continue
+                lastSentPositionMs = positionMs
+                lastSentDurationMs = durationMs
+                withContext(Dispatchers.IO) {
+                    /* Partial progress-only update: the compact widget
+                       background is a full-bleed artwork bitmap and must
+                       not be re-sent every second. */
+                    updateKuroWidgetProgress(this@PlaybackService, positionMs, durationMs, playing)
+                }
+            }
+            widgetProgressJob = null
+        }
+    }
+
+    /* Efficiency #10: stable SimpleCache key per track. The default
+       key is the signed stream URL, which changes every session, so
+       cached spans almost never hit across restarts. The key must
+       still identify the exact byte stream: track id + itag (the
+       format/bitrate selector inside the signed URL) + mime. Without
+       an itag we cannot prove two resolves are the same format, so
+       return null and keep the default URL key rather than risk
+       mixing spans from different encodings under one key. */
+    private fun streamCustomCacheKey(trackId: String, streamUrl: String, mimeType: String?): String? {
+        if (trackId.isBlank()) return null
+        val itag = runCatching { Uri.parse(streamUrl).getQueryParameter("itag") }
+            .getOrNull()
+            ?.takeIf { it.isNotBlank() && it.all(Char::isDigit) }
+            ?: return null
+        val safeTrackId = trackId.replace(Regex("[^A-Za-z0-9_-]"), "_")
+        val safeMime = mimeType.orEmpty().replace(Regex("[^A-Za-z0-9/_+.-]"), "_")
+        return "kuro-stream:$safeTrackId:$itag:$safeMime"
     }
 
     private fun buildTrackMediaMetadata(track: Track): MediaMetadata {
@@ -1012,6 +1140,7 @@ class PlaybackService : MediaSessionService() {
             .setExtras(Bundle().apply {
                 putString(WIDGET_SOURCE_URL_KEY, track.url)
                 putString("track_id", track.id)
+                putLong("duration_ms", track.durationSeconds.coerceAtLeast(0L) * 1000L)
             })
             .build()
     }
@@ -1215,25 +1344,51 @@ class PlaybackService : MediaSessionService() {
         }
     }
 
+    /* Efficiency #9: append radio tracks as ONE queue emission with a
+       hard cap, via PlayerQueueManager.addAllToQueue. That API appends
+       atomically under the queue lock and preserves playbackHistory
+       and the existing shuffle deck (the previous setQueue publish
+       cleared prev-history and regenerated the deck, breaking
+       shuffle/prev after every radio append). The cap only trims
+       played history / limits radio additions; upcoming user tracks
+       are never dropped. */
     private fun appendUniqueRadioTracks(candidates: List<Track>) {
         if (candidates.isEmpty()) return
         /* Serialize append+dedupe: without this, the delayed prefetch job and*/
         /* the auto-advance path can each compute a "unique" set from the same*/
         /* stale queue snapshot and append the same tracks twice.*/
         synchronized(radioAppendLock) {
-            val currentQ = PlayerQueueManager.queueState.value
-            val existingIds = currentQ.mapTo(HashSet()) { it.id }
-            val existingTitles = currentQ.mapNotNullTo(HashSet()) {
-                com.ayashii.kuro.data.native.KuroNativeCore.normalizeSongTitleKey(it.title).takeIf(String::isNotEmpty)
-            }
-            val uniqueRadio = candidates.filter { cand ->
-                if (cand.id in existingIds) false
-                else {
-                    val tk = com.ayashii.kuro.data.native.KuroNativeCore.normalizeSongTitleKey(cand.title)
-                    tk.isEmpty() || existingTitles.add(tk)
+            /* Recompute once if the queue changed under us (user edit
+               from the UI) so dedupe runs against the fresh queue.
+               addAllToQueue itself is atomic and never clobbers a
+               concurrent edit, so a second change only risks a
+               duplicate radio track, never a lost user edit. */
+            repeat(2) { attempt ->
+                val currentQ = PlayerQueueManager.queueState.value
+                val existingIds = currentQ.mapTo(HashSet()) { it.id }
+                val existingTitles = currentQ.mapNotNullTo(HashSet()) {
+                    com.ayashii.kuro.data.native.KuroNativeCore.normalizeSongTitleKey(it.title).takeIf(String::isNotEmpty)
                 }
+                val uniqueRadio = candidates.filter { cand ->
+                    if (cand.id in existingIds) false
+                    else {
+                        val tk = com.ayashii.kuro.data.native.KuroNativeCore.normalizeSongTitleKey(cand.title)
+                        tk.isEmpty() || existingTitles.add(tk)
+                    }
+                }
+                if (uniqueRadio.isEmpty()) return
+                if (attempt == 0 &&
+                    PlayerQueueManager.queueState.value !== currentQ
+                ) {
+                    return@repeat
+                }
+                PlayerQueueManager.addAllToQueue(
+                    uniqueRadio,
+                    maxQueueSize = MAX_QUEUE_SIZE,
+                    minHistoryKeep = MIN_QUEUE_HISTORY_KEEP
+                )
+                return
             }
-            uniqueRadio.forEach { PlayerQueueManager.addToQueue(it) }
         }
     }
 
@@ -1257,17 +1412,14 @@ class PlaybackService : MediaSessionService() {
                 val offlineAudio = offlineMgr.getLocalAudioInfo(track.id)
                 val offlineUri = offlineAudio?.first
                 val offlineThumbUri = offlineMgr.getLocalThumbnailUri(track.id)
-                /* Resolve artwork in parallel with the stream so the track is published*/
-                /* to the UI exactly once. Previously the artwork was upgraded after*/
-                /* playback started, which swapped the cover + background color a*/
-                /* second or two later (the "UI refreshes by itself" glitch).*/
-                val bestThumbDeferred = if (offlineAudio == null) {
-                    async(Dispatchers.IO) {
-                        withTimeoutOrNull(3_000L) {
-                            runCatching { repository.resolveBestThumbnail(track) }.getOrNull()
-                        }
-                    }
-                } else null
+                /* Efficiency #5: artwork resolution (a HEAD probe for
+                   maxresdefault) must never gate playback. The track is
+                   published with its existing thumbnail and setMediaItem
+                   runs as soon as the stream resolves; the upgraded
+                   artwork is applied asynchronously below. Tradeoff:
+                   the cover/background color may upgrade once shortly
+                   after playback starts instead of delaying audio by
+                   up to the probe timeout. */
                 val resolved = if (offlineAudio != null) {
                     com.ayashii.kuro.data.remote.ResolvedStream(url = offlineAudio.first, mimeType = offlineAudio.second)
                 } else {
@@ -1275,7 +1427,6 @@ class PlaybackService : MediaSessionService() {
                         runCatching { repository.getAudioStream(track.url, quality) }.getOrNull()
                     }
                 }
-                val bestThumb = bestThumbDeferred?.await()
                 if (resolved == null) {
                     Log.e(TAG, "Failed to resolve stream for ${track.title}")
                     try {
@@ -1294,7 +1445,7 @@ class PlaybackService : MediaSessionService() {
                 }
 
                 val updatedTrack = track.copy(
-                    thumbnailUrl = offlineThumbUri ?: bestThumb?.takeIf { it.isNotBlank() } ?: track.thumbnailUrl,
+                    thumbnailUrl = offlineThumbUri ?: track.thumbnailUrl,
                     streamUrl = resolved.url,
                     mimeType = resolved.mimeType
                 )
@@ -1325,6 +1476,10 @@ class PlaybackService : MediaSessionService() {
                 if (!resolved.mimeType.isNullOrBlank()) {
                     builder.setMimeType(resolved.mimeType)
                 }
+                if (offlineUri == null) {
+                    streamCustomCacheKey(updatedTrack.id, resolved.url, resolved.mimeType)
+                        ?.let { builder.setCustomCacheKey(it) }
+                }
 
                 player?.run {
                     setMediaItem(builder.build())
@@ -1332,6 +1487,30 @@ class PlaybackService : MediaSessionService() {
                     playWhenReady = true
                 }
                 syncNotificationAndWidgets()
+
+                if (offlineAudio == null) {
+                    /* Artwork upgrade follows asynchronously; cancelling
+                       servicePlayJob on the next track aborts the probe.
+                       Only the published track is updated — the playing
+                       MediaItem is left untouched so playback cannot be
+                       disturbed, and the notification keeps the initial
+                       (already display-sized) artwork for this track. */
+                    launch(Dispatchers.IO) {
+                        val bestThumb = withTimeoutOrNull(3_000L) {
+                            runCatching { repository.resolveBestThumbnail(track) }.getOrNull()
+                        }
+                        if (!bestThumb.isNullOrBlank() && bestThumb != updatedTrack.thumbnailUrl) {
+                            withContext(Dispatchers.Main) {
+                                val current = PlayerQueueManager.currentTrack.value
+                                if (current?.id == track.id) {
+                                    PlayerQueueManager.updateCurrentTrack(
+                                        current.copy(thumbnailUrl = bestThumb)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
 
                 if (offlineUri == null) {
                 launch(Dispatchers.IO) {
@@ -1436,6 +1615,10 @@ class PlaybackService : MediaSessionService() {
                 if (!resolved.mimeType.isNullOrBlank()) {
                     builder.setMimeType(resolved.mimeType)
                 }
+                if (offlineAudio == null) {
+                    streamCustomCacheKey(track.id, resolved.url, resolved.mimeType)
+                        ?.let { builder.setCustomCacheKey(it) }
+                }
 
                 player?.run {
                     setMediaItem(builder.build())
@@ -1499,9 +1682,30 @@ class PlaybackService : MediaSessionService() {
             }
             if (tracks.isEmpty()) return null
             val storedIndex = prefs.getInt(KEY_QUEUE_INDEX, 0)
+                .coerceIn(0, tracks.size - 1)
+            /* Restore the user queue whole up to
+               MAX_RESTORE_QUEUE_SIZE; the 200 cap is for radio
+               additions only and must not amputate upcoming user
+               tracks on cold start. Beyond the restore bound, keep a
+               window around the current track (history first to go,
+               upcoming side preserved as far as the bound allows). */
+            val windowStart = if (tracks.size > MAX_RESTORE_QUEUE_SIZE) {
+                (storedIndex - MIN_QUEUE_HISTORY_KEEP)
+                    .coerceIn(0, tracks.size - MAX_RESTORE_QUEUE_SIZE)
+            } else {
+                0
+            }
+            val windowTracks = if (windowStart > 0 || tracks.size > MAX_RESTORE_QUEUE_SIZE) {
+                tracks.subList(
+                    windowStart,
+                    minOf(tracks.size, windowStart + MAX_RESTORE_QUEUE_SIZE)
+                ).toList()
+            } else {
+                tracks
+            }
             PersistedQueue(
-                tracks = tracks,
-                index = storedIndex.coerceIn(0, tracks.size - 1),
+                tracks = windowTracks,
+                index = (storedIndex - windowStart).coerceIn(0, windowTracks.size - 1),
                 repeatMode = prefs.getInt(KEY_QUEUE_REPEAT, Player.REPEAT_MODE_OFF),
                 shuffle = prefs.getBoolean(KEY_QUEUE_SHUFFLE, false)
             )
@@ -1600,6 +1804,11 @@ class PlaybackService : MediaSessionService() {
     }
 
     override fun onDestroy() {
+        if (pendingSyncJob?.isActive == true) {
+            pendingSyncJob?.cancel()
+            pendingSyncJob = null
+            performSyncNotificationAndWidgets()
+        }
         persistQueueNow()
         queuePersistJob?.cancel()
         queuePersistJob = null
@@ -1611,6 +1820,8 @@ class PlaybackService : MediaSessionService() {
         } catch (_: Exception) {}
         pauseTimeoutJob?.cancel()
         pauseTimeoutJob = null
+        widgetProgressJob?.cancel()
+        widgetProgressJob = null
         servicePlayJob?.cancel()
         servicePlayJob = null
         serviceScope.cancel()

@@ -122,7 +122,8 @@ import com.ayashii.kuro.ui.motion.KuroMotion
 import com.ayashii.kuro.ui.theme.PureBlack
 import com.ayashii.kuro.ui.theme.PureWhite
 import com.ayashii.kuro.ui.theme.Typography
-import com.ayashii.kuro.ui.theme.rememberDynamicDominantColor
+import com.ayashii.kuro.ui.theme.ArtworkBucket
+import com.ayashii.kuro.ui.theme.artworkUrl
 import com.ayashii.kuro.viewmodel.MusicViewModel
 
 private fun resolveEffectiveLayout(section: HomeSection): HomeSectionType = section.layoutType
@@ -210,7 +211,8 @@ internal fun HomeShelvesColumn(
                 if (layoutType == HomeSectionType.SIMILAR_TO) {
                     SimilarToSectionHeader(
                         title = section.title,
-                        avatarUrl = section.headerAvatarUrl ?: section.tracks.firstOrNull()?.thumbnailUrlForDisplay(160),
+                        avatarUrl = section.headerAvatarUrl.artworkUrl(ArtworkBucket.SMALL)
+                            ?: section.tracks.firstOrNull()?.artworkUrl(ArtworkBucket.SMALL),
                         onClick = {
                             section.tracks.firstOrNull()?.let { first ->
                                 onItemTap(first, section.tracks)
@@ -271,9 +273,7 @@ internal fun HomeShelvesColumn(
                                 items(cols.size, key = { c -> "col_${idx}_$c" }) { colIdx ->
                                     val colTracks = cols[colIdx]
                                     Column(
-                                        modifier = Modifier
-                                            .width(300.dp)
-                                            .animateItem()
+                                        modifier = Modifier.width(300.dp)
                                     ) {
                                         colTracks.forEach { track ->
                                             HomeCompactTrackRow(
@@ -316,7 +316,7 @@ internal fun HomeShelvesColumn(
                                         .nestedScroll(shelfNestedScroll)
                                 ) {
                                     items(pages.size, key = { p -> "sd_${idx}_$p" }) { pIdx ->
-                                        Box(modifier = Modifier.animateItem()) {
+                                        Box {
                                             SpeedDialGridPage(
                                                 tracks = pages[pIdx],
                                                 currentTrackId = currentTrackId,
@@ -368,7 +368,7 @@ internal fun HomeShelvesColumn(
                                     .nestedScroll(shelfNestedScroll)
                             ) {
                                 items(section.tracks, key = { "wide_${idx}_${it.id}" }) { track ->
-                                    Box(modifier = Modifier.animateItem()) {
+                                    Box {
                                         WideVideoMusicCard(
                                             track = track,
                                             isPlaying = currentTrackId == track.id,
@@ -396,7 +396,7 @@ internal fun HomeShelvesColumn(
                                     .nestedScroll(shelfNestedScroll)
                             ) {
                                 items(section.tracks, key = { "sq_${idx}_${it.id}" }) { track ->
-                                    Box(modifier = Modifier.animateItem()) {
+                                    Box {
                                         YtmMusicCard(
                                             track = track,
                                             isPlaying = currentTrackId == track.id,
@@ -417,7 +417,7 @@ internal fun HomeShelvesColumn(
         }
 
         item(key = "home_explore_tiles") {
-            Box(modifier = Modifier.animateItem()) {
+            Box {
                 HomeExploreQuickRow(
                     onSelectGenre = onSelectExplore
                 )
@@ -572,6 +572,7 @@ private fun SimilarToSectionHeader(
         verticalAlignment = Alignment.CenterVertically
     ) {
         val validatedAvatarUrl = ArtworkUrls.sanitizedArtworkUrl(avatarUrl)
+            .artworkUrl(ArtworkBucket.SMALL)
         if (validatedAvatarUrl != null) {
             AsyncImage(
                 model = validatedAvatarUrl,

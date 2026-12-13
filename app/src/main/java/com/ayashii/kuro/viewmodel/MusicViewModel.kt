@@ -58,9 +58,22 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         const val SPEED_DIAL_SLOTS = 27
         /* Upper bound on how long the skip spinner may stay visible. */
         const val LOADING_TRACK_TIMEOUT_MS = 15_000L
+        /* Burst window for coalescing favorites snapshots (see
+           saveStoredFavorites). */
+        const val FAVORITES_COALESCE_WINDOW_MS = 500L
+        /* Full search may not start until typing has been quiet this
+           long; see searchWithFilter's settle gate. */
+        const val SEARCH_TYPING_SETTLE_MS = 1_000L
+        /* Liked/playlist sync throttle: minimum gap between starts, and
+           the longer gap after a successful sync. */
+        const val SYNC_MIN_START_INTERVAL_MS = 10_000L
+        const val SYNC_SUCCESS_THROTTLE_MS = 45_000L
     }
 
-    private val repository = MusicRepository.getInstance()
+    /* Pass the application so the repository can run
+       KuroApp.ensureNewPipeInitialized() before its first extractor use
+       (its `service` is lazy now and must not race the background init). */
+    private val repository = MusicRepository.getInstance(application)
     private val queueManager = PlayerQueueManager.getInstance()
     private var controllerFuture: ListenableFuture<MediaController>? = null
     private var mediaController: MediaController? = null
@@ -138,6 +151,54 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
        after a newer one in kuro_favorites. */
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     private val favoritesPersistDispatcher = Dispatchers.IO.limitedParallelism(1)
+
+    /* Coalesced favorites persistence (efficiency #13): the whole list is
+       serialized on every save, so a burst (rapid toggles, toggle + sync)
+       used to rewrite the full JSON per mutation. The first save in a
+       burst still writes immediately (leading edge — widget/service
+       toggles read-modify-write the same prefs, so the single-toggle
+       race window must not grow); further saves inside the window
+       collapse into one trailing write of the latest snapshot, with all
+       queued onSaved callbacks firing after it. */
+    private class PendingFavoritesSave(
+        val list: List<Track>,
+        val generation: Long,
+        val fingerprint: String?,
+        val callbacks: MutableList<() -> Unit>,
+        /* Raw fav_list in prefs when this burst's first snapshot was
+           taken. Before any write lands, prefs are re-read and
+           compared against this (and against our own last write):
+           a difference means the widget/notification toggled a
+           favorite externally during the coalescing window, and
+           that change is merged into the snapshot instead of being
+           overwritten by the trailing write. */
+        val basePrefsRaw: String?
+    )
+
+    private val favoritesPersistLock = Any()
+    private var pendingFavoritesSave: PendingFavoritesSave? = null
+    private var favoritesPersistJob: Job? = null
+    private var lastFavoritesWriteStartedAtMs = -FAVORITES_COALESCE_WINDOW_MS
+    /* Raw fav_list this ViewModel last wrote (guarded by
+       favoritesPersistLock): prefs differing from both a snapshot's
+       base and this value were changed externally. */
+    private var lastWrittenFavoritesRaw: String? = null
+    /* External widget/notification changes already merged into a
+       landed write but not yet reflected in _favorites (the trailing
+       snapshot was taken before the toggle). Applied to later
+       snapshots until reloadFavoritesFromPrefs incorporates them
+       into the UI state, after which new snapshots reflect them. */
+    private var externalFavoritesAdded: List<Track> = emptyList()
+    private var externalFavoritesRemovedIds: Set<String> = emptySet()
+    private var externalFavoritesIncorporated = false
+    /* Raw fav_list whose external diff reloadFavoritesFromPrefs has
+       already consumed into the UI/pending snapshot (guarded by
+       favoritesPersistLock). It is newer than lastWrittenFavoritesRaw,
+       so a further external toggle on top of it must diff against
+       this raw, not against our older write — diffing against the
+       older write would re-include the consumed diff. Cleared once
+       a write of ours lands and supersedes it. */
+    private var consumedExternalPrefsRaw: String? = null
     /* Likes confirmed by the server; remote truth may delete anything else. */
     private val confirmedLikedIds = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
@@ -151,6 +212,11 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             return emptyList()
         }
         val jsonStr = favPrefs.getString("fav_list", null) ?: return emptyList()
+        return parseStoredFavorites(jsonStr)
+    }
+
+    private fun parseStoredFavorites(jsonStr: String?): List<Track> {
+        if (jsonStr.isNullOrBlank()) return emptyList()
         return try {
             val arr = JSONArray(jsonStr)
             val list = mutableListOf<Track>()
@@ -176,16 +242,158 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /**
+     * Merge external (widget/notification) favorites changes into
+     * [snapshotList]. Must be called under favoritesPersistLock.
+     *
+     * Prefs are re-read: if the current raw fav_list differs from
+     * both [basePrefsRaw] (prefs when the snapshot burst started)
+     * and our own last write, an external toggle landed in between.
+     * Its diff against the last state we know prefs held (our last
+     * write, else the base) — tracks added / ids removed — is
+     * applied on top of the snapshot and remembered as carry-over,
+     * so a trailing snapshot taken before the toggle cannot undo
+     * it either. With no new external change, any not-yet-
+     * incorporated carry-over is still applied.
+     *
+     * Returns the merged list paired with the raw fav_list observed
+     * in prefs: a caller incorporating the merge into a pending
+     * snapshot must advance that snapshot's base to this raw, or
+     * the same external diff is re-detected at write time and
+     * re-applied over a deliberate user re-toggle made meanwhile.
+     */
+    private fun mergeExternalFavoritesLocked(
+        snapshotList: List<Track>,
+        basePrefsRaw: String?
+    ): Pair<List<Track>, String?> {
+        val currentRaw = favPrefs.getString("fav_list", null)
+        if (currentRaw != basePrefsRaw && currentRaw != lastWrittenFavoritesRaw) {
+            /* Diff against the newest prefs state the external writer
+               built on: the consumed raw when this snapshot's base
+               was advanced to it, else our own last write. */
+            val diffBaseRaw = if (basePrefsRaw != null &&
+                basePrefsRaw == consumedExternalPrefsRaw
+            ) {
+                basePrefsRaw
+            } else {
+                lastWrittenFavoritesRaw ?: basePrefsRaw
+            }
+            val diffBase = parseStoredFavorites(diffBaseRaw)
+            val external = parseStoredFavorites(currentRaw)
+            val diffBaseIds = diffBase.mapTo(HashSet()) { it.id }
+            val externalIds = external.mapTo(HashSet()) { it.id }
+            val added = external.filter { it.id !in diffBaseIds }
+            val removedIds = diffBaseIds - externalIds
+            if (added.isNotEmpty() || removedIds.isNotEmpty()) {
+                externalFavoritesAdded =
+                    (added + externalFavoritesAdded).distinctBy { it.id }
+                        .filter { it.id !in removedIds }
+                externalFavoritesRemovedIds =
+                    (externalFavoritesRemovedIds + removedIds) -
+                        added.mapTo(HashSet()) { it.id }
+                externalFavoritesIncorporated = false
+            }
+        }
+        if (externalFavoritesAdded.isEmpty() && externalFavoritesRemovedIds.isEmpty()) {
+            return snapshotList to currentRaw
+        }
+        val snapshotIds = snapshotList.mapTo(HashSet()) { it.id }
+        val prepended = externalFavoritesAdded.filter { it.id !in snapshotIds }
+        val kept = snapshotList.filter { it.id !in externalFavoritesRemovedIds }
+        val merged = if (prepended.isEmpty() && kept.size == snapshotList.size) {
+            snapshotList
+        } else {
+            prepended + kept
+        }
+        return merged to currentRaw
+    }
+
     private fun saveStoredFavorites(list: List<Track>, onSaved: (() -> Unit)? = null) {
         val generation = currentAccountGeneration()
         val fingerprint = currentAccountFingerprint()
+        val nowMs = SystemClock.elapsedRealtime()
+        var writeNow: PendingFavoritesSave? = null
+        var scheduleTrailingInMs: Long? = null
+        synchronized(favoritesPersistLock) {
+            /* Once the UI state has incorporated external changes,
+               new snapshots already reflect them (including a
+               deliberate re-toggle), so the carry-over must not
+               re-apply on top. */
+            if (externalFavoritesIncorporated) {
+                externalFavoritesAdded = emptyList()
+                externalFavoritesRemovedIds = emptySet()
+                externalFavoritesIncorporated = false
+            }
+            val basePrefsRaw = favPrefs.getString("fav_list", null)
+            val pending = pendingFavoritesSave
+            when {
+                pending != null && pending.generation == generation -> {
+                    /* Same burst: keep only the latest snapshot, but every
+                       queued callback still fires after the trailing write.
+                       The burst keeps its original base so an external
+                       toggle anywhere in the window is still detected. */
+                    pendingFavoritesSave = PendingFavoritesSave(
+                        list, generation, fingerprint,
+                        pending.callbacks.apply { onSaved?.let { add(it) } },
+                        pending.basePrefsRaw
+                    )
+                }
+                nowMs - lastFavoritesWriteStartedAtMs >= FAVORITES_COALESCE_WINDOW_MS -> {
+                    /* Leading edge: write immediately, as before coalescing. */
+                    lastFavoritesWriteStartedAtMs = nowMs
+                    writeNow = PendingFavoritesSave(
+                        list, generation, fingerprint,
+                        mutableListOf<() -> Unit>().apply { onSaved?.let { add(it) } },
+                        basePrefsRaw
+                    )
+                }
+                else -> {
+                    /* Inside the burst window (or a stale-generation
+                       pending snapshot): replace with the latest snapshot.
+                       Callbacks from a previous account are dropped with
+                       its snapshot instead of firing for the new one. */
+                    pendingFavoritesSave = PendingFavoritesSave(
+                        list, generation, fingerprint,
+                        mutableListOf<() -> Unit>().apply { onSaved?.let { add(it) } },
+                        basePrefsRaw
+                    )
+                    scheduleTrailingInMs =
+                        FAVORITES_COALESCE_WINDOW_MS - (nowMs - lastFavoritesWriteStartedAtMs)
+                }
+            }
+        }
+        writeNow?.let { writeFavoritesSnapshot(it) }
+        scheduleTrailingInMs?.let { delayMs ->
+            favoritesPersistJob?.cancel()
+            favoritesPersistJob = viewModelScope.launch {
+                delay(delayMs)
+                val snapshot = synchronized(favoritesPersistLock) {
+                    val pending = pendingFavoritesSave
+                    pendingFavoritesSave = null
+                    if (pending != null) {
+                        lastFavoritesWriteStartedAtMs = SystemClock.elapsedRealtime()
+                    }
+                    pending
+                }
+                if (snapshot != null) writeFavoritesSnapshot(snapshot)
+            }
+        }
+    }
+
+    private fun writeFavoritesSnapshot(snapshot: PendingFavoritesSave) {
         viewModelScope.launch(favoritesPersistDispatcher) {
             /* A save queued before logout/switch must not write the previous
                account's favorites back after they were cleared. */
-            if (!isCurrentAccountGeneration(generation)) return@launch
+            if (!isCurrentAccountGeneration(snapshot.generation)) return@launch
             try {
+                /* Re-read prefs and merge any external widget/
+                   notification toggle that landed during the
+                   coalescing window instead of overwriting it. */
+                val mergedList = synchronized(favoritesPersistLock) {
+                    mergeExternalFavoritesLocked(snapshot.list, snapshot.basePrefsRaw).first
+                }
                 val arr = JSONArray()
-                list.forEach { t ->
+                mergedList.forEach { t ->
                     val obj = JSONObject().apply {
                         put("id", t.id)
                         put("url", t.url)
@@ -196,14 +404,43 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     arr.put(obj)
                 }
-                if (!isCurrentAccountGeneration(generation)) return@launch
+                if (!isCurrentAccountGeneration(snapshot.generation)) return@launch
+                /* commit() stays: coalescing already cut the write count,
+                   and favorites are worth the synchronous durability. */
+                val rawToWrite = arr.toString()
                 favPrefs.edit()
-                    .putString("fav_list", arr.toString())
-                    .putString("fav_account_fp", fingerprint.orEmpty())
+                    .putString("fav_list", rawToWrite)
+                    .putString("fav_account_fp", snapshot.fingerprint.orEmpty())
                     .commit()
-                if (onSaved != null && isCurrentAccountGeneration(generation)) {
+                synchronized(favoritesPersistLock) {
+                    lastWrittenFavoritesRaw = rawToWrite
+                    /* Our write supersedes any consumed external raw. */
+                    consumedExternalPrefsRaw = null
+                }
+                if (isCurrentAccountGeneration(snapshot.generation)) {
                     withContext(Dispatchers.Main.immediate) {
-                        onSaved.invoke()
+                        /* Reflect a merged external change in the UI
+                           when nothing newer has superseded this
+                           snapshot in the meantime. */
+                        if (mergedList !== snapshot.list &&
+                            _favorites.value.map { it.id } ==
+                            snapshot.list.map { it.id }
+                        ) {
+                            _favorites.value = mergedList
+                            synchronized(favoritesPersistLock) {
+                                externalFavoritesIncorporated = true
+                            }
+                            val cur = _currentTrack.value
+                            if (cur != null) {
+                                val isFav = mergedList.any { it.id == cur.id }
+                                if (cur.isFavorite != isFav) {
+                                    val updated = cur.copy(isFavorite = isFav)
+                                    _currentTrack.value = updated
+                                    queueManager.updateCurrentTrack(updated)
+                                }
+                            }
+                        }
+                        snapshot.callbacks.forEach { it.invoke() }
                     }
                 }
             } catch (e: Exception) {
@@ -426,6 +663,26 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     private var lastCommentsVideoId: String? = null
     private var hasPendingServicePlay = false
     private var lastLyricsLoadedForId: String? = null
+    private var lastRelatedLoadedForId: String? = null
+
+    /* Efficiency #5: lyrics / translation / related-radio are UI-only
+       fetches, so they must not fan out per track change while the app
+       is backgrounded or the screen is off (MainActivity onStop ->
+       onAppBackgrounded, onStart -> onAppForegrounded). Starts false:
+       the ViewModel is created in onCreate, before onStart, so an
+       early track trigger is deferred and flushed by the first
+       onAppForegrounded instead of racing the lifecycle. Playback's
+       own autoplay radio lives in PlaybackService and is NOT gated. */
+    @Volatile
+    private var appInForeground = false
+    /* Track whose UI fetches were deferred while backgrounded; only
+       the latest one is kept, so skipping through tracks from the
+       notification costs zero UI fetches and the track that is
+       actually playing on return is the one that loads. */
+    private var pendingUiFetchTrack: Track? = null
+    /* Deferred fetch must bypass the lastLyricsLoadedForId guard
+       (duration-resync / interrupted translation). */
+    private var pendingUiFetchForceLyrics = false
 
     private val mediaActionReceiver = object : android.content.BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -439,7 +696,47 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun reloadFavoritesFromPrefs() {
-        val latest = loadStoredFavorites()
+        /* A coalesced snapshot that has not landed in prefs yet is newer
+           than prefs; reloading prefs over it would resurrect a just-
+           removed favorite until the trailing write flips it back. But
+           this reload is usually triggered BY an external widget/
+           notification toggle, so merge that toggle into the pending
+           snapshot (and keep the merged list as the pending snapshot)
+           instead of ignoring prefs until the trailing write would
+           have overwritten the toggle. */
+        val pendingSnapshot = synchronized(favoritesPersistLock) {
+            val pending = pendingFavoritesSave?.takeIf {
+                it.generation == currentAccountGeneration()
+            }
+            if (pending == null) {
+                /* Prefs are about to be loaded into the UI as-is, so
+                   any carry-over is incorporated too: the next save
+                   must clear it instead of re-applying it over a
+                   deliberate user re-toggle. */
+                externalFavoritesIncorporated = true
+                consumedExternalPrefsRaw = favPrefs.getString("fav_list", null)
+                null
+            } else {
+                val (merged, consumedPrefsRaw) = mergeExternalFavoritesLocked(
+                    pending.list, pending.basePrefsRaw
+                )
+                /* Mark the external diff consumed even when the
+                   merged list is unchanged: advancing the pending
+                   base to the raw just read stops the trailing
+                   write from re-detecting the same diff and
+                   undoing a user re-toggle inside the window
+                   (saveStoredFavorites clears the carry-over once
+                   incorporated, but kept this base). */
+                pendingFavoritesSave = PendingFavoritesSave(
+                    merged, pending.generation, pending.fingerprint,
+                    pending.callbacks, consumedPrefsRaw
+                )
+                consumedExternalPrefsRaw = consumedPrefsRaw
+                externalFavoritesIncorporated = true
+                merged
+            }
+        }
+        val latest = pendingSnapshot ?: loadStoredFavorites()
         /* Merge optimistic likes whose save has not landed in prefs yet
            instead of replacing them wholesale (finding 24). */
         val latestIds = latest.mapTo(HashSet()) { it.id }
@@ -539,6 +836,16 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     ) {
         val data = sourceLyrics ?: return
         val trackId = data.trackId
+        if (!appInForeground) {
+            /* Language changed while backgrounded: defer the translation
+               fetch; force flag makes the foreground flush re-run it
+               even though lyrics for this track are already loaded. */
+            _currentTrack.value?.takeIf { it.id == trackId }?.let {
+                pendingUiFetchTrack = it
+                pendingUiFetchForceLyrics = true
+            }
+            return
+        }
         lyricsJob?.cancel()
         lyricsJob = viewModelScope.launch(Dispatchers.IO) {
             _isLoadingLyrics.value = true
@@ -556,6 +863,24 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun triggerLyricsAndRadioForTrack(track: Track) {
+        if (!appInForeground) {
+            /* Defer, don't drop: remember only the newest track and
+               flush on foreground. Drop stale lyrics from the previous
+               track so returning to the app never shows them under the
+               new title, and do not mark this track as loaded. */
+            pendingUiFetchTrack = track
+            lyricsJob?.cancel()
+            radioJob?.cancel()
+            if (_currentLyrics.value?.trackId != track.id) {
+                _currentLyrics.value = null
+            }
+            _isLoadingLyrics.value = false
+            return
+        }
+        if (pendingUiFetchTrack?.id == track.id) {
+            pendingUiFetchTrack = null
+            pendingUiFetchForceLyrics = false
+        }
         val generation = currentAccountGeneration()
         /* Lyrics opt-out: no automatic third-party fetch (and no stale
            lyrics from the previous track) when the user turned it off.
@@ -587,6 +912,13 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 _currentLyrics.value = data
 
                 if (data != null && data.lines.isNotEmpty() && settingsManager.autoTranslate.value) {
+                    if (!appInForeground) {
+                        /* Backgrounded mid-fetch: keep the lyrics, defer
+                           only the translation fetch to foreground. */
+                        pendingUiFetchTrack = track
+                        pendingUiFetchForceLyrics = true
+                        return@launch
+                    }
                     val translated = lyricsRepository.translateLyrics(data, settingsManager.lyricsLanguage.value)
                     if (_currentTrack.value?.id == track.id) {
                         _currentLyrics.value = translated
@@ -605,6 +937,12 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 delay(1800L)
                 if (_currentTrack.value?.id != track.id) return@launch
+                if (!appInForeground) {
+                    /* UI related-tracks only; PlaybackService autoplay
+                       radio is separate and keeps running. */
+                    pendingUiFetchTrack = track
+                    return@launch
+                }
                 val radioTracks = repository.getRadioTracks(track.id)
                 if (_currentTrack.value?.id != track.id ||
                     !isCurrentAccountGeneration(generation)
@@ -612,6 +950,9 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 /* Related tracks are UI-only now. Queue replenishment (autoplay)*/
                 /* has a single owner: PlaybackService, so two delayed jobs can no*/
                 /* longer append the same radio set twice from stale snapshots.*/
+                /* Mark even an empty result as loaded so a
+                   background/foreground cycle does not refetch it. */
+                lastRelatedLoadedForId = track.id
                 if (radioTracks.isNotEmpty()) {
                     _relatedTracks.value = radioTracks
                 }
@@ -680,7 +1021,11 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 if (newLang != lastObservedAppLang) {
                     lastObservedAppLang = newLang
                     repository.invalidateHomeCache()
-                    loadTrending()
+                    /* Force, like the account change above: a home load
+                       still running in the old language must be
+                       replaced, not block this reload and then serve
+                       its shelves. */
+                    loadTrending(force = true)
                 }
             }
         }
@@ -742,12 +1087,28 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         homeRefreshJob?.cancel()
         homeEnrichmentJob?.cancel()
         sleepTimerJob?.cancel()
+        /* Drop any coalesced favorites snapshot so its trailing write
+           cannot land after the prefs clear below (the generation check
+           in the writer is the second line of defense). */
+        favoritesPersistJob?.cancel()
+        synchronized(favoritesPersistLock) {
+            pendingFavoritesSave = null
+            lastWrittenFavoritesRaw = null
+            externalFavoritesAdded = emptyList()
+            externalFavoritesRemovedIds = emptySet()
+            externalFavoritesIncorporated = false
+            consumedExternalPrefsRaw = null
+        }
         _sleepTimerMinutes.value = null
         queueManager.sleepTimerEndOfTrack = false
 
         activeSearchEcho = null
+        typingQuery = null
         lastCommentsVideoId = null
         lastLyricsLoadedForId = null
+        lastRelatedLoadedForId = null
+        pendingUiFetchTrack = null
+        pendingUiFetchForceLyrics = false
         _suggestions.value = emptyList()
         _searchResults.value = emptyList()
         _genreTracks.value = emptyList()
@@ -867,7 +1228,13 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                                         val currentTrk = _currentTrack.value
                                         if (currentTrk != null && settingsManager.lyricsFetchEnabled.value && (currentLrc == null || !currentLrc.isSynced)) {
                                             val realDurSec = d / 1000L
-                                            if (realDurSec > 0 && realDurSec != currentTrk.durationSeconds) {
+                                            if (realDurSec > 0 && realDurSec != currentTrk.durationSeconds && !appInForeground) {
+                                                /* Defer the resync refetch; force
+                                                   flag bypasses the loaded guard
+                                                   on the foreground flush. */
+                                                pendingUiFetchTrack = currentTrk
+                                                pendingUiFetchForceLyrics = true
+                                            } else if (realDurSec > 0 && realDurSec != currentTrk.durationSeconds) {
                                                 lyricsJob?.cancel()
                                                 lyricsJob = viewModelScope.launch(Dispatchers.IO) {
                                                     try {
@@ -1004,7 +1371,6 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     private var anchorPosition = 0L
     private var anchorTimestamp = 0L
     private var lastGroundTruthSync = 0L
-    private var lastWidgetSync = 0L
     private var isSeeking = false
     private var lastSeekTimestamp = 0L
 
@@ -1065,10 +1431,10 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                     _playbackPosition.value = pos.coerceAtLeast(0L)
                 }
 
-                if (_isPlaying.value && (now - lastWidgetSync >= 5000L)) {
-                    lastWidgetSync = now
-                    syncWidgetState()
-                }
+                /* No periodic widget sync here (efficiency #1): the
+                   PlaybackService ticker sends per-second partial
+                   progress updates, and syncWidgetState() still runs on
+                   play/pause/state/track-change callbacks. */
 
                 /* Collapsed player polls at 1s (only the progress-bar leaf reads the*/
                 /* State); expanded keeps 250ms for scrubber + live lyrics smoothness.*/
@@ -1387,7 +1753,14 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         homeRefreshJob = viewModelScope.launch {
             try {
                 val token = buildHomeRefreshToken()
-                val ytmShelves = repository.getHomeShelves(forceRefresh = true)
+                /* Pull-to-refresh is the one path that skips the
+                   explore rails; a forced loadTrending (account /
+                   language change) bypasses the cache but still
+                   fetches them. */
+                val ytmShelves = repository.getHomeShelves(
+                    forceRefresh = true,
+                    skipExplore = true
+                )
                 if (generation != homeLoadGeneration ||
                     !isCurrentAccountGeneration(accountGeneration)
                 ) return@launch
@@ -1450,7 +1823,10 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         trendingJob = viewModelScope.launch {
             _isLoadingTrending.value = true
             try {
-                val ytmShelves = repository.getHomeShelves()
+                /* force must reach the repository cache too, not just
+                   replace a running job: an account/language change
+                   reload otherwise re-serves the cached shelves. */
+                val ytmShelves = repository.getHomeShelves(forceRefresh = force)
                 if (generation != homeLoadGeneration ||
                     !isCurrentAccountGeneration(accountGeneration)
                 ) return@launch
@@ -1544,22 +1920,36 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     private var activeSearchEcho: String? = null
 
+    /* Typing state for the search settle gate: the last query that came
+       from keystrokes (loadSuggestions) and when. */
+    private var typingQuery: String? = null
+    private var lastTypedAtMs = 0L
+
+    /* Typing only fetches suggestions (efficiency #3). Previously every
+       typing pause also fired the full search (3 parallel /search POSTs)
+       360 ms later, so one query cost 4 requests per pause. The full
+       search now runs on submit / suggestion tap / filter chip
+       (search/searchWithFilter). Cancelling searchJob here also cancels
+       the in-flight OkHttp Calls now that the repository binds them to
+       the coroutine. */
     fun loadSuggestions(query: String) {
         suggestJob?.cancel()
         searchJob?.cancel()
         if (query.isBlank()) {
             activeSearchEcho = null
+            typingQuery = null
             _suggestions.value = emptyList()
             _searchResults.value = emptyList()
             _isSearching.value = false
             return
         }
-        /* Clear stale results and raise the spinner immediately so the previous*/
-        /* query's songs never linger under the new query and the empty state*/
-        /* does not flash before the debounce elapses.*/
+        typingQuery = query
+        lastTypedAtMs = SystemClock.elapsedRealtime()
         activeSearchEcho = query
+        /* Clear the previous query's results so stale songs never linger
+           under the new query; suggestions replace them while typing. */
         _searchResults.value = emptyList()
-        _isSearching.value = true
+        _isSearching.value = false
         val accountGeneration = currentAccountGeneration()
         suggestJob = viewModelScope.launch {
             delay(180)
@@ -1570,68 +1960,119 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 _suggestions.value = list
             }
         }
+    }
+
+    /* How long a full search for [query] must still wait before it may
+       start. Only the search screen's AUTOMATIC filtered follow-up
+       (searchWithFilter(userInitiated = false), fired ~360 ms after
+       the last keystroke when a non-"All" filter is selected) is
+       gated: it waits until typing has been quiet for
+       SEARCH_TYPING_SETTLE_MS and is cancelled outright by the next
+       keystroke via loadSuggestions. Every explicit action — submit,
+       filter-chip tap, suggestion tap, voice, category/recent tap —
+       passes userInitiated = true (the default) and starts
+       immediately, even a fast submit right after typing. The old
+       timing heuristic could not tell a fast deliberate submit from
+       the automatic follow-up and delayed both. */
+    private fun searchSettleDelayMs(query: String, userInitiated: Boolean): Long {
+        if (userInitiated) return 0L
+        if (query != typingQuery) return 0L
+        val sinceTypedMs = SystemClock.elapsedRealtime() - lastTypedAtMs
+        return (SEARCH_TYPING_SETTLE_MS - sinceTypedMs).coerceAtLeast(0L)
+    }
+
+    fun search(query: String, userInitiated: Boolean = true) {
+        suggestJob?.cancel()
+        searchJob?.cancel()
+        if (query.isBlank()) {
+            activeSearchEcho = null
+            typingQuery = null
+            _suggestions.value = emptyList()
+            _searchResults.value = emptyList()
+            _isSearching.value = false
+            return
+        }
+        activeSearchEcho = query
+        if (userInitiated) typingQuery = null
+        val accountGeneration = currentAccountGeneration()
+        val settleDelayMs = searchSettleDelayMs(query, userInitiated)
+        /* A deferred automatic follow-up keeps the suggestions on screen
+           until the fetch actually starts; a deliberate submit clears
+           them right away. */
+        if (settleDelayMs == 0L) _suggestions.value = emptyList()
         searchJob = viewModelScope.launch {
             try {
-                delay(360)
+                if (settleDelayMs > 0L) {
+                    delay(settleDelayMs)
+                    _suggestions.value = emptyList()
+                }
+                _isSearching.value = true
                 val results = repository.searchTracks(query)
-                if (activeSearchEcho == query && isCurrentAccountGeneration(accountGeneration)) {
-                    _searchResults.value = results
+                if (activeSearchEcho != query ||
+                    !isCurrentAccountGeneration(accountGeneration)
+                ) return@launch
+                _searchResults.value = results
+
+                launch(Dispatchers.IO) {
+                    delay(1500)
+                    if (!isCurrentAccountGeneration(accountGeneration)) return@launch
+                    results.take(2).forEach {
+                        repository.getAudioStreamUrl(it.url, settingsManager.audioQuality.value)
+                    }
                 }
             } finally {
-                if (activeSearchEcho == query && isCurrentAccountGeneration(accountGeneration)) {
+                if (activeSearchEcho == query &&
+                    isCurrentAccountGeneration(accountGeneration)
+                ) {
                     _isSearching.value = false
                 }
             }
         }
     }
 
-    fun search(query: String) {
+    fun searchWithFilter(
+        query: String,
+        filterType: String,
+        userInitiated: Boolean = true
+    ) {
         suggestJob?.cancel()
         searchJob?.cancel()
-        _suggestions.value = emptyList()
         if (query.isBlank()) {
+            activeSearchEcho = null
+            typingQuery = null
+            _suggestions.value = emptyList()
             _searchResults.value = emptyList()
             _isSearching.value = false
             return
         }
+        activeSearchEcho = query
+        if (userInitiated) typingQuery = null
         val accountGeneration = currentAccountGeneration()
+        val settleDelayMs = searchSettleDelayMs(query, userInitiated)
+        if (settleDelayMs == 0L) _suggestions.value = emptyList()
         searchJob = viewModelScope.launch {
-            _isSearching.value = true
-            val results = repository.searchTracks(query)
-            if (!isCurrentAccountGeneration(accountGeneration)) return@launch
-            _searchResults.value = results
-            _isSearching.value = false
-
-            launch(Dispatchers.IO) {
-                delay(1500)
-                if (!isCurrentAccountGeneration(accountGeneration)) return@launch
-                results.take(2).forEach {
-                    repository.getAudioStreamUrl(it.url, settingsManager.audioQuality.value)
+            try {
+                if (settleDelayMs > 0L) {
+                    delay(settleDelayMs)
+                    _suggestions.value = emptyList()
+                }
+                _isSearching.value = true
+                val results = if (filterType == "All") {
+                    repository.searchTracks(query)
+                } else {
+                    repository.searchByCategoryFilter(query, filterType)
+                }
+                if (activeSearchEcho != query ||
+                    !isCurrentAccountGeneration(accountGeneration)
+                ) return@launch
+                _searchResults.value = results
+            } finally {
+                if (activeSearchEcho == query &&
+                    isCurrentAccountGeneration(accountGeneration)
+                ) {
+                    _isSearching.value = false
                 }
             }
-        }
-    }
-
-    fun searchWithFilter(query: String, filterType: String) {
-        suggestJob?.cancel()
-        searchJob?.cancel()
-        _suggestions.value = emptyList()
-        if (query.isBlank()) {
-            _searchResults.value = emptyList()
-            _isSearching.value = false
-            return
-        }
-        val accountGeneration = currentAccountGeneration()
-        searchJob = viewModelScope.launch {
-            _isSearching.value = true
-            val results = if (filterType == "All") {
-                repository.searchTracks(query)
-            } else {
-                repository.searchByCategoryFilter(query, filterType)
-            }
-            if (!isCurrentAccountGeneration(accountGeneration)) return@launch
-            _searchResults.value = results
-            _isSearching.value = false
         }
     }
 
@@ -1690,9 +2131,31 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 if (!isCurrentAccountGeneration(accountGeneration)) return@launch
                 val combined = ArrayList<Track>(results.size + ytmRadio.size)
+                /* Precomputed dedup keys (efficiency #7): normalize once
+                   per track instead of 4 JNI title cleans per comparison. */
+                val combinedTitleKeys = ArrayList<String>()
+                val combinedArtistKeys = ArrayList<String>()
                 for (t in (results.take(5) + ytmRadio + results.drop(5))) {
-                    if (combined.none { com.ayashii.kuro.data.native.KuroNativeCore.isDuplicateOrVariantTrack(t, it) }) {
+                    val titleKey = com.ayashii.kuro.data.native.KuroNativeCore
+                        .normalizeSongTitleKey(t.title)
+                    val artistKey = com.ayashii.kuro.data.native.KuroNativeCore
+                        .normalizeSongTitleKey(t.artist)
+                    var duplicate = false
+                    for (keptIdx in combined.indices) {
+                        if (com.ayashii.kuro.data.native.KuroNativeCore.isDuplicateOrVariantTrack(
+                                t.id, titleKey, artistKey,
+                                combined[keptIdx].id,
+                                combinedTitleKeys[keptIdx], combinedArtistKeys[keptIdx]
+                            )
+                        ) {
+                            duplicate = true
+                            break
+                        }
+                    }
+                    if (!duplicate) {
                         combined.add(t)
+                        combinedTitleKeys.add(titleKey)
+                        combinedArtistKeys.add(artistKey)
                     }
                 }
                 _genreTracks.value = combined
@@ -2146,16 +2609,56 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         _isPlayerExpanded.value = expand
     }
 
-    fun syncLikedSongs() {
+    /* Sync throttle state (efficiency #15), scoped to the account
+       generation so a switch/login is never throttled by the previous
+       account's sync. */
+    private var lastLikedSyncGeneration = -1L
+    private var lastLikedSyncStartedAtMs = 0L
+    private var lastLikedSyncSuccessAtMs = 0L
+    private var lastPlaylistSyncGeneration = -1L
+    private var lastPlaylistSyncStartedAtMs = 0L
+    private var lastPlaylistSyncSuccessAtMs = 0L
+
+    private fun syncThrottled(
+        generation: Long,
+        lastGeneration: Long,
+        lastStartedAtMs: Long,
+        lastSuccessAtMs: Long
+    ): Boolean {
+        if (generation != lastGeneration) return false
+        val nowMs = SystemClock.elapsedRealtime()
+        return nowMs - lastStartedAtMs < SYNC_MIN_START_INTERVAL_MS ||
+            nowMs - lastSuccessAtMs < SYNC_SUCCESS_THROTTLE_MS
+    }
+
+    /* [force] = explicit user tap (Library sync button): bypasses the
+       throttle so a manual sync is never silently swallowed. The
+       throttle only spaces out automatic syncs (login collector).
+       A sync already running is still joined, not restarted. */
+    fun syncLikedSongs(force: Boolean = false) {
         if (authState.value == null) return
         val accountGeneration = currentAccountGeneration()
-        likedSyncJob?.cancel()
+        /* Coalesce instead of cancel-and-restart: a second tap (or the
+           login collector racing a manual tap) joins the running sync
+           rather than throwing away its paginated fetch and starting
+           over. Account switches cancel the job in
+           clearAccountScopedState, so this never joins a previous
+           account's sync. */
+        if (likedSyncJob?.isActive == true) return
+        if (!force && syncThrottled(
+                accountGeneration, lastLikedSyncGeneration,
+                lastLikedSyncStartedAtMs, lastLikedSyncSuccessAtMs
+            )
+        ) return
+        lastLikedSyncGeneration = accountGeneration
+        lastLikedSyncStartedAtMs = SystemClock.elapsedRealtime()
         likedSyncJob = viewModelScope.launch {
             /* Null = failed/incomplete fetch: keep local favorites. An empty
                list is a verified-empty account and replaces them below. */
             val liked = runCatching { repository.getLikedTracks() }.getOrNull()
                 ?: return@launch
             if (!isCurrentAccountGeneration(accountGeneration)) return@launch
+            lastLikedSyncSuccessAtMs = SystemClock.elapsedRealtime()
             val remoteIds = liked.mapTo(HashSet()) { it.id }
             val currentFavs = _favorites.value
             val existingById = currentFavs.associateBy { it.id }
@@ -2195,15 +2698,28 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun syncUserPlaylists() {
+    fun syncUserPlaylists(force: Boolean = false) {
         if (authState.value == null) return
         val accountGeneration = currentAccountGeneration()
-        playlistSyncJob?.cancel()
+        if (playlistSyncJob?.isActive == true) return
+        if (!force && syncThrottled(
+                accountGeneration, lastPlaylistSyncGeneration,
+                lastPlaylistSyncStartedAtMs, lastPlaylistSyncSuccessAtMs
+            )
+        ) return
+        lastPlaylistSyncGeneration = accountGeneration
+        lastPlaylistSyncStartedAtMs = SystemClock.elapsedRealtime()
         playlistSyncJob = viewModelScope.launch {
             val sync = repository.getUserPlaylists()
             /* Playlists fetched for a previous account must never be written
                into the next account's library. */
             if (!isCurrentAccountGeneration(accountGeneration)) return@launch
+            /* Only a sync that actually returned account data arms the
+               longer success throttle; a failed/empty-incomplete fetch
+               may be retried after the short start interval. */
+            if (sync.complete || sync.playlists.isNotEmpty()) {
+                lastPlaylistSyncSuccessAtMs = SystemClock.elapsedRealtime()
+            }
             if (sync.complete) {
                 /* Verified-complete enumeration: also removes synced
                    playlists deleted/un-saved on the account. */
@@ -2227,6 +2743,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun onAppBackgrounded(currentPage: Int) {
+        appInForeground = false
         val snapshot = UiSnapshot(
             lastPage = currentPage,
             isPlayerExpanded = _isPlayerExpanded.value,
@@ -2240,16 +2757,59 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         progressJob?.cancel()
+        /* Efficiency #5: stop UI-only lyrics/translation/related-radio
+           work and remember what still owes a fetch, so returning to
+           the foreground loads it for the then-current track instead
+           of losing it. A fetch that already completed for this track
+           (lyrics present, related loaded, no job running) owes
+           nothing and is not refetched. */
+        val current = _currentTrack.value
+        val lyricsOwed = current != null && settingsManager.lyricsFetchEnabled.value &&
+            (lyricsJob?.isActive == true || lastLyricsLoadedForId != current.id)
+        val relatedOwed = current != null &&
+            (radioJob?.isActive == true || lastRelatedLoadedForId != current.id)
+        if (current != null && (lyricsOwed || relatedOwed)) {
+            pendingUiFetchTrack = current
+            if (lyricsJob?.isActive == true) {
+                /* Interrupted mid-fetch/translation: force the flush
+                   past the loaded guard. */
+                pendingUiFetchForceLyrics = true
+            }
+        }
         if (lyricsJob?.isActive == true || _currentLyrics.value == null) {
             lastLyricsLoadedForId = null
         }
         lyricsJob?.cancel()
+        radioJob?.cancel()
+        _isLoadingLyrics.value = false
         searchJob?.cancel()
         suggestJob?.cancel()
         genreJob?.cancel()
     }
 
     fun onAppForegrounded() {
+        appInForeground = true
+        /* Flush UI fetches deferred while backgrounded, for the track
+           that is current NOW (it may have changed several times via
+           notification/widget while away). */
+        val pending = pendingUiFetchTrack
+        if (pending != null) {
+            val forceLyrics = pendingUiFetchForceLyrics
+            pendingUiFetchTrack = null
+            pendingUiFetchForceLyrics = false
+            val current = _currentTrack.value
+            val target = when {
+                current != null && current.id == pending.id -> current
+                current != null -> current
+                else -> null
+            }
+            if (target != null) {
+                if (forceLyrics && target.id == pending.id) {
+                    lastLyricsLoadedForId = null
+                }
+                triggerLyricsAndRadioForTrack(target)
+            }
+        }
         val accountGeneration = currentAccountGeneration()
         viewModelScope.launch(Dispatchers.IO) {
             val snapshot = UiStateCache.loadSnapshot(getApplication())
@@ -2293,6 +2853,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         homeEnrichmentJob?.cancel()
         likedSyncJob?.cancel()
         playlistSyncJob?.cancel()
+        favoritesPersistJob?.cancel()
         controllerFuture?.let { MediaController.releaseFuture(it) }
     }
 }

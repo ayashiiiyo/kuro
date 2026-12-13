@@ -3,12 +3,17 @@ package com.ayashii.kuro.data.lyrics
 import android.content.Context
 import android.util.Log
 import android.util.LruCache
+import com.ayashii.kuro.data.remote.executeCancellable
 import com.ayashii.kuro.data.settings.LyricsLanguage
 import com.ayashii.kuro.data.settings.SettingsManager
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -36,10 +41,22 @@ class LyricsRepository(private val context: Context) {
        counting decompressed bytes also bounds gzip amplification. */
     private val MAX_RESPONSE_BYTES = 4L * 1024L * 1024L
     private val MAX_DISK_CACHE_TOTAL_BYTES = 20L * 1024L * 1024L
+    /* Efficiency #5: per-provider budget. The shared HTTP client allows
+       15 s connect/read, so a sequential 3-provider chain could stall
+       lyrics for ~45 s+; each provider now gets 7 s (its internal
+       query variants share the budget) and the two synced providers
+       run in parallel. Timeouts cancel the underlying OkHttp call via
+       executeCancellable, not just the coroutine. */
+    private val PROVIDER_TIMEOUT_MS = 7_000L
+    private val TRANSLATION_TIMEOUT_MS = 8_000L
     private val appContext = context.applicationContext
     /* Single supervised IO scope owned by this repository (job handle kept above).*/
     private val cleanupScope = kotlinx.coroutines.CoroutineScope(Dispatchers.IO + SupervisorJob())
-    private val diskCacheDir = File(appContext.cacheDir, "lyrics_cache_v8").apply {
+    /* v9: v8 language caches may hold English translations stored under
+       the requested target language (the DeepL oneshot endpoint ignored
+       uppercase target codes and answered in English), so they must not
+       be served again. */
+    private val diskCacheDir = File(appContext.cacheDir, "lyrics_cache_v9").apply {
         mkdirs()
     }
 
@@ -102,7 +119,7 @@ class LyricsRepository(private val context: Context) {
         /* cancellable, instead of an anonymous fire-and-forget scope.*/
         cleanupScope.launch {
             try {
-                for (v in 4..7) {
+                for (v in 4..8) {
                     val oldCache = File(appContext.cacheDir, "lyrics_cache_v$v")
                     if (oldCache.exists()) oldCache.deleteRecursively()
                 }
@@ -217,31 +234,61 @@ class LyricsRepository(private val context: Context) {
         val cleanTitle = cleanSearchTerm(title)
         val cleanArtist = cleanSearchTerm(artist)
 
-        val liriqoResult = fetchFromLiriqo(trackId, title, artist, cleanTitle, cleanArtist, durationSeconds)
         var lyrics: LyricsData? = null
         var lastLrclibResult: LyricsFetchResult? = null
         var lastYoutubeResult: YtmLyricsOutcome? = null
 
-        if (liriqoResult is LyricsFetchResult.Success) {
-            val sanitizedLines = LrcParser.sanitizeLines(liriqoResult.data.lines)
-            if (isValidLyricsLines(sanitizedLines)) {
-                lyrics = liriqoResult.data.copy(lines = sanitizedLines)
+        /* Efficiency #5: the two synced providers run in parallel,
+           each capped at PROVIDER_TIMEOUT_MS, but results are still
+           consumed in quality order — Liriqo first, LRCLIB second —
+           so a faster LRCLIB answer never downgrades a Liriqo hit.
+           The loser is cancelled (its OkHttp call included) as soon
+           as the higher-quality provider succeeds. YTM internal
+           stays a sequential last resort: it is unsynced and costs
+           two InnerTube POSTs, so firing it on every track would
+           waste quota for a result that is usually discarded.
+           A timeout maps to Error, never Empty, so it cannot poison
+           the 7-day negative cache. */
+        val liriqoResult = coroutineScope {
+            val liriqoDeferred = async(Dispatchers.IO) {
+                withTimeoutOrNull(PROVIDER_TIMEOUT_MS) {
+                    fetchFromLiriqo(trackId, title, artist, cleanTitle, cleanArtist, durationSeconds)
+                } ?: LyricsFetchResult.Error
             }
-        }
-
-        if (lyrics == null) {
-            val lrclibResult = fetchFromLrclib(trackId, cleanTitle, cleanArtist, title, artist, durationSeconds)
-            lastLrclibResult = lrclibResult
-            if (lrclibResult is LyricsFetchResult.Success) {
-                val sanitizedLines = LrcParser.sanitizeLines(lrclibResult.data.lines)
+            val lrclibDeferred = async(Dispatchers.IO) {
+                withTimeoutOrNull(PROVIDER_TIMEOUT_MS) {
+                    fetchFromLrclib(trackId, cleanTitle, cleanArtist, title, artist, durationSeconds)
+                } ?: LyricsFetchResult.Error
+            }
+            val liriqo = liriqoDeferred.await()
+            val liriqoLyrics = (liriqo as? LyricsFetchResult.Success)?.let { success ->
+                val sanitizedLines = LrcParser.sanitizeLines(success.data.lines)
                 if (isValidLyricsLines(sanitizedLines)) {
-                    lyrics = lrclibResult.data.copy(lines = sanitizedLines)
+                    success.data.copy(lines = sanitizedLines)
+                } else {
+                    null
                 }
             }
+            if (liriqoLyrics != null) {
+                lyrics = liriqoLyrics
+                lrclibDeferred.cancel()
+            } else {
+                val lrclibResult = lrclibDeferred.await()
+                lastLrclibResult = lrclibResult
+                if (lrclibResult is LyricsFetchResult.Success) {
+                    val sanitizedLines = LrcParser.sanitizeLines(lrclibResult.data.lines)
+                    if (isValidLyricsLines(sanitizedLines)) {
+                        lyrics = lrclibResult.data.copy(lines = sanitizedLines)
+                    }
+                }
+            }
+            liriqo
         }
 
         if (lyrics == null) {
-            val ytResult = fetchFromYoutubeInternal(trackId, title, artist)
+            val ytResult = withTimeoutOrNull(PROVIDER_TIMEOUT_MS) {
+                fetchFromYoutubeInternal(trackId, title, artist)
+            } ?: YtmLyricsOutcome.Unavailable
             lastYoutubeResult = ytResult
             if (ytResult is YtmLyricsOutcome.Found) {
                 lyrics = ytResult.data
@@ -378,7 +425,7 @@ class LyricsRepository(private val context: Context) {
         return sb.toString()
     }
 
-    private fun queryLiriqoApi(
+    private suspend fun queryLiriqoApi(
         url: String,
         trackId: String,
         title: String,
@@ -393,7 +440,7 @@ class LyricsRepository(private val context: Context) {
                 .get()
                 .build()
 
-            val (code, body) = httpClient.newCall(request).execute().use { resp ->
+            val (code, body) = httpClient.newCall(request).executeCancellable().use { resp ->
                 resp.code to readBodyCapped(resp.body)
             }
 
@@ -415,6 +462,11 @@ class LyricsRepository(private val context: Context) {
             } else {
                 LyricsFetchResult.Error
             }
+        } catch (e: CancellationException) {
+            /* Provider timeout / track skip: must propagate so the
+               timeout budget actually stops this provider instead of
+               being swallowed as a fetch error and retrying variants. */
+            throw e
         } catch (_: Exception) {
             LyricsFetchResult.Error
         }
@@ -451,7 +503,7 @@ class LyricsRepository(private val context: Context) {
         buildLrclibResult(best, trackId = trackId, title = title, artist = artist)
     }
 
-    private fun queryLrclibGet(trackName: String, artistName: String, durationSeconds: Long): JSONObject? {
+    private suspend fun queryLrclibGet(trackName: String, artistName: String, durationSeconds: Long): JSONObject? {
         val sb = StringBuilder("https://lrclib.net/api/get?track_name=")
             .append(encode(trackName))
             .append("&artist_name=")
@@ -469,7 +521,7 @@ class LyricsRepository(private val context: Context) {
         }
     }
 
-    private fun queryLrclibSearch(trackName: String, artistName: String): List<JSONObject> {
+    private suspend fun queryLrclibSearch(trackName: String, artistName: String): List<JSONObject> {
         val url = "https://lrclib.net/api/search?track_name=" + encode(trackName) +
             "&artist_name=" + encode(artistName) + "&limit=5"
         val body = queryLrclibUrl(url) ?: return emptyList()
@@ -488,7 +540,7 @@ class LyricsRepository(private val context: Context) {
         }
     }
 
-    private fun queryLrclibUrl(url: String): String? {
+    private suspend fun queryLrclibUrl(url: String): String? {
         return try {
             val request = Request.Builder()
                 .url(url)
@@ -496,9 +548,11 @@ class LyricsRepository(private val context: Context) {
                 .header("Accept", "application/json")
                 .get()
                 .build()
-            httpClient.newCall(request).execute().use { resp ->
+            httpClient.newCall(request).executeCancellable().use { resp ->
                 if (resp.code == 200) readBodyCapped(resp.body)?.takeIf { it.isNotBlank() } else null
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Exception) {
             null
         }
@@ -568,6 +622,8 @@ class LyricsRepository(private val context: Context) {
                 title = title,
                 artist = artist
             )
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Exception) {
             YtmLyricsOutcome.Unavailable
         }
@@ -629,18 +685,22 @@ class LyricsRepository(private val context: Context) {
     )
     private val DEEPL_USER_AGENT = "DeepL/26.41.0 (com.deepl.mobiletranslator; build:264100; Android 14)"
 
-    private fun translateLinesToIndonesian(lines: List<LyricLine>): List<LyricLine> {
-        return translateLines(lines, resolveTargetLang())
-    }
-
-    private fun translateLines(lines: List<LyricLine>, targetLang: LyricsLanguage): List<LyricLine> {
+    private suspend fun translateLines(lines: List<LyricLine>, targetLang: LyricsLanguage): List<LyricLine> {
         val cleanInput = LrcParser.sanitizeLines(lines)
         if (cleanInput.isEmpty()) return emptyList()
 
         val rawTexts = cleanInput.map { it.text }
         val payload = com.ayashii.kuro.data.native.KuroNativeCore.buildDeepLRequestPayload(rawTexts, targetLang.deeplCode)
 
-        for (endpoint in DEEPL_ENDPOINTS) {
+        /* DeepL has no Thai target: the endpoint silently answers in
+           English instead of erroring, so go straight to the Google
+           fallback for it rather than caching English as Thai. */
+        val deeplEndpoints = if (targetLang == LyricsLanguage.THAI) emptyList() else DEEPL_ENDPOINTS
+        for (endpoint in deeplEndpoints) {
+            /* 8 s per endpoint, call included; a timeout falls through
+               to the next endpoint instead of stalling on the shared
+               client's 15 s read timeout twice. */
+            val deeplResult = withTimeoutOrNull(TRANSLATION_TIMEOUT_MS) {
             try {
                 val req = Request.Builder()
                     .url(endpoint)
@@ -649,12 +709,12 @@ class LyricsRepository(private val context: Context) {
                     .post(payload.toRequestBody("application/json".toMediaType()))
                     .build()
 
-                httpClient.newCall(req).execute().use { resp ->
+                httpClient.newCall(req).executeCancellable().use { resp ->
                     if (resp.isSuccessful) {
                         val respBody = readBodyCapped(resp.body).orEmpty()
                         val translatedTexts = com.ayashii.kuro.data.native.KuroNativeCore.parseDeepLResponseTranslations(respBody)
                         if (translatedTexts.isNotEmpty()) {
-                            return cleanInput.mapIndexed { idx, line ->
+                            return@withTimeoutOrNull cleanInput.mapIndexed { idx, line ->
                                 val trans = translatedTexts.getOrNull(idx)?.trim()
                                 val validTrans = if (!trans.isNullOrBlank() && !trans.equals(line.text.trim(), ignoreCase = true) && !LrcParser.isJunkOrCreditLine(trans)) trans else null
                                 line.copy(translation = validTrans)
@@ -662,11 +722,18 @@ class LyricsRepository(private val context: Context) {
                         }
                     }
                 }
+                null
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Log.d("LyricsRepository", "DeepL endpoint $endpoint error: ${e.message}")
+                null
             }
+            }
+            if (deeplResult != null) return deeplResult
         }
 
+        val googleResult = withTimeoutOrNull(TRANSLATION_TIMEOUT_MS) {
         try {
             val textToTranslate = cleanInput.mapIndexed { idx, line ->
                 "[[[$idx]]] ${line.text}"
@@ -681,7 +748,7 @@ class LyricsRepository(private val context: Context) {
                 .post(formBody)
                 .build()
 
-            httpClient.newCall(req).execute().use { resp ->
+            httpClient.newCall(req).executeCancellable().use { resp ->
                 if (resp.isSuccessful) {
                     val jsonArr = JSONArray(readBodyCapped(resp.body).orEmpty())
                     val segments = jsonArr.optJSONArray(0)
@@ -707,7 +774,7 @@ class LyricsRepository(private val context: Context) {
                         }
 
                         if (translatedMap.isNotEmpty()) {
-                            return cleanInput.mapIndexed { idx, line ->
+                            return@withTimeoutOrNull cleanInput.mapIndexed { idx, line ->
                                 val trans = translatedMap[idx]
                                 val validTrans = if (!trans.isNullOrBlank() && !trans.equals(line.text.trim(), ignoreCase = true) && !LrcParser.isJunkOrCreditLine(trans)) trans else null
                                 line.copy(translation = validTrans)
@@ -721,7 +788,7 @@ class LyricsRepository(private val context: Context) {
                             fullTranslated.lines().map { it.trim() }.filter { it.isNotEmpty() }
                         }
 
-                        return cleanInput.mapIndexed { idx, line ->
+                        return@withTimeoutOrNull cleanInput.mapIndexed { idx, line ->
                             val trans = translatedBlocks.getOrNull(idx)?.trim()
                             val validTrans = if (!trans.isNullOrBlank() && !trans.equals(line.text.trim(), ignoreCase = true) && !trans.matches(Regex("""^\[\s*\[\s*\[.*\]\s*\]\s*\]$""")) && !LrcParser.isJunkOrCreditLine(trans)) trans else null
                             line.copy(translation = validTrans)
@@ -729,10 +796,15 @@ class LyricsRepository(private val context: Context) {
                     }
                 }
             }
+            null
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.d("LyricsRepository", "Fallback translation error: ${e.message}")
+            null
         }
-        return cleanInput
+        }
+        return googleResult ?: cleanInput
     }
 
     private fun encode(str: String): String = URLEncoder.encode(str, "UTF-8")

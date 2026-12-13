@@ -20,6 +20,11 @@ interface IPlayerQueueManager {
     fun playTrack(track: Track, newQueue: List<Track> = emptyList())
     fun playTrackAtIndex(index: Int)
     fun addToQueue(track: Track)
+    fun addAllToQueue(
+        tracks: List<Track>,
+        maxQueueSize: Int = 200,
+        minHistoryKeep: Int = 50
+    ): Int
     fun removeFromQueue(index: Int): Boolean
     fun moveQueueItem(fromIndex: Int, toIndex: Int): Boolean
     fun clearUpcomingQueue()
@@ -212,6 +217,123 @@ object PlayerQueueManager : IPlayerQueueManager {
                 }
             }
             _queueState.value = queue.toList()
+        }
+    }
+
+    /**
+     * Append [tracks] (radio continuation) as ONE queue emission,
+     * preserving playbackHistory and the existing shuffle deck order —
+     * unlike setQueue, which clears history and regenerates the deck.
+     *
+     * The [maxQueueSize] cap only ever trims played history from the
+     * front (always keeping [minHistoryKeep] previous tracks) and
+     * limits how many of [tracks] are appended; upcoming user tracks
+     * are never dropped. One exception: when nothing is upcoming any
+     * more — current is the last index, or shuffle is on and its deck
+     * is exhausted even though the current index sits near the front
+     * of a large user queue — the cap is counted from the kept
+     * history plus the current track instead of the raw queue size,
+     * so radio can still be appended past the cap rather than
+     * autoplay stalling with room 0. Repeat-all still counts as
+     * having a next track (it loops), so it gets no such allowance.
+     * History/deck indices are remapped by the trim, and each
+     * appended index is inserted at a random deck position when
+     * shuffle is on (same as [addToQueue]). Returns how many tracks
+     * were appended.
+     */
+    override fun addAllToQueue(
+        tracks: List<Track>,
+        maxQueueSize: Int,
+        minHistoryKeep: Int
+    ): Int {
+        if (tracks.isEmpty() || maxQueueSize <= 0) return 0
+        synchronized(lock) {
+            val current = _currentIndex.value
+            if (queue.isEmpty() || current !in queue.indices) {
+                /* No live position to preserve: append up to the cap
+                   and point at the first appended track, mirroring
+                   addToQueue on an empty queue. Existing entries (a
+                   stale queue with no current) are kept, not replaced. */
+                val room = (maxQueueSize - queue.size).coerceAtLeast(0)
+                val additions = tracks.take(room)
+                if (additions.isEmpty()) return 0
+                val firstNewIndex = queue.size
+                queue.addAll(additions)
+                _currentIndex.value = firstNewIndex
+                _currentTrack.value = queue[firstNewIndex]
+                shuffleDeck.clear()
+                if (_isShuffle.value) {
+                    shuffleDeck.addAll(
+                        generateFisherYatesDeck(queue.size, firstNewIndex)
+                    )
+                }
+                _queueState.value = queue.toList()
+                return additions.size
+            }
+
+            val historyKeep = minHistoryKeep.coerceAtLeast(0)
+            val overflow = queue.size + tracks.size - maxQueueSize
+            val droppableHistory = (current - historyKeep).coerceAtLeast(0)
+            val dropCount = if (overflow > 0) minOf(overflow, droppableHistory) else 0
+            val cappedRoom = (maxQueueSize - (queue.size - dropCount)).coerceAtLeast(0)
+            /* No upcoming track (mirrors hasNext/getNextTrack): with
+               shuffle the deck decides, not the index — a large user
+               queue can be fully played with current near the front,
+               leaving droppableHistory 0 and cappedRoom 0 forever.
+               Count the cap from kept history + current then, so the
+               append may pass maxQueueSize (bounded by that count,
+               at least one track so playback can always continue)
+               without dropping any user track. */
+            val hasUpcoming = when {
+                _repeatMode.value == Player.REPEAT_MODE_ALL -> true
+                _isShuffle.value -> shuffleDeck.any {
+                    it in queue.indices && it != current
+                }
+                else -> current + 1 < queue.size
+            }
+            val room = if (hasUpcoming) {
+                cappedRoom
+            } else {
+                maxOf(
+                    cappedRoom,
+                    (maxQueueSize - historyKeep - 1).coerceAtLeast(1)
+                )
+            }
+            val additions = tracks.take(room)
+            if (additions.isEmpty()) return 0
+
+            if (dropCount > 0) {
+                /* Trim played history only; indices at/after the
+                   current track (current + upcoming user tracks)
+                   shift down by dropCount but are all retained. */
+                queue.subList(0, dropCount).clear()
+                _currentIndex.value = current - dropCount
+                val remappedHistory = playbackHistory
+                    .filter { it >= dropCount }
+                    .map { it - dropCount }
+                playbackHistory.clear()
+                playbackHistory.addAll(remappedHistory.compactValidIndices())
+                val remappedDeck = shuffleDeck
+                    .filter { it >= dropCount }
+                    .map { it - dropCount }
+                shuffleDeck.clear()
+                shuffleDeck.addAll(remappedDeck.compactValidIndices())
+            }
+
+            val firstNewIndex = queue.size
+            queue.addAll(additions)
+            if (_isShuffle.value) {
+                for (offset in additions.indices) {
+                    val newIndex = firstNewIndex + offset
+                    if (shuffleDeck.isEmpty()) {
+                        shuffleDeck.add(newIndex)
+                    } else {
+                        shuffleDeck.add(rng.nextInt(shuffleDeck.size + 1), newIndex)
+                    }
+                }
+            }
+            _queueState.value = queue.toList()
+            return additions.size
         }
     }
 

@@ -52,7 +52,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.ayashii.kuro.data.model.Track
+import com.ayashii.kuro.ui.theme.ArtworkBucket
 import com.ayashii.kuro.ui.theme.KuroAppTheme
+import com.ayashii.kuro.ui.theme.artworkUrl
 import com.ayashii.kuro.ui.theme.Typography
 import com.ayashii.kuro.viewmodel.MusicViewModel
 
@@ -95,7 +97,7 @@ fun AddToPlaylistDialog(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 AsyncImage(
-                    model = track.thumbnailUrlForDisplay(192),
+                    model = track.artworkUrl(ArtworkBucket.SMALL),
                     contentDescription = track.title,
                     modifier = Modifier
                         .size(48.dp)

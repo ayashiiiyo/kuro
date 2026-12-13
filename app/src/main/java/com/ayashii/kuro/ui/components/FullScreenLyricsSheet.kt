@@ -65,6 +65,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -82,10 +83,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.draw.drawWithContent
-import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.BlendMode
-import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
@@ -114,8 +111,9 @@ import com.ayashii.kuro.data.lyrics.LyricsData
 import com.ayashii.kuro.data.model.Track
 import com.ayashii.kuro.data.settings.SettingsManager
 import com.ayashii.kuro.ui.motion.rememberKuroHaptics
-import com.ayashii.kuro.ui.theme.KuroAppTheme
 import com.ayashii.kuro.ui.theme.Typography
+import com.ayashii.kuro.ui.theme.ArtworkBucket
+import com.ayashii.kuro.ui.theme.artworkUrl
 import com.ayashii.kuro.ui.theme.rememberDynamicDominantColor
 import com.ayashii.kuro.viewmodel.MusicViewModel
 import kotlinx.coroutines.delay
@@ -158,25 +156,30 @@ fun FullScreenLyricsSheet(
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
     val haptics = rememberKuroHaptics()
-    val colors = KuroAppTheme.colors
-    val dominantColor = rememberDynamicDominantColor(track.thumbnailUrlForDisplay(768))
-    /* Solid, saturated album colour with white text on top (like Spotify's lyrics view).*/
-    /* Light covers are darkened so white lyrics always have enough contrast.*/
-    val targetScreenColor = remember(dominantColor) {
-        if (dominantColor.luminance() > 0.30f) lerp(dominantColor, Color.Black, 0.55f) else dominantColor
-    }
-    val screenColor by animateColorAsState(
-        targetValue = targetScreenColor,
-        animationSpec = tween(700, easing = FastOutSlowInEasing),
-        label = "lyrics_screen_color"
-    )
-    val baseBg = screenColor
-    val lyricsGradient = remember(screenColor) {
-        Brush.verticalGradient(
-            0.0f to screenColor,
-            0.62f to screenColor,
-            1.0f to lerp(screenColor, Color.Black, 0.55f)
-        )
+    /* Solid, saturated album colour with white text on top (like Spotify's lyrics view).
+       Light covers are darkened so white lyrics always have enough contrast.
+       Satu animasi saja: rememberDynamicDominantColor sudah men-tween
+       warna dominan 450ms; warna layar adalah transformasi murni dari
+       state itu lewat derivedStateOf, yang hanya dibaca leaf
+       background dan strip fade tepi, jadi tween tidak me-recompose
+       seluruh sheet per frame (audit efisiensi #2). Animatable 700ms
+       kedua yang mengejar tiap frame tween pertama (tween berlapis,
+       warna terasa lambat/berhenti dua kali) sudah dihilangkan. */
+    val dominantColorState = rememberDynamicDominantColor(track.artworkUrl(ArtworkBucket.SMALL))
+    val screenColorState = remember(dominantColorState) {
+        derivedStateOf {
+            val dominantColor = dominantColorState.value
+            /* Continuous darken factor: smoothstep ramp from 0 at
+               luminance 0.30 to the full 0.55 at 0.60, instead of
+               switching 0 -> 0.55 at the threshold. The old step
+               popped mid-tween whenever the animated dominant
+               colour crossed 0.30; light covers (luminance >= 0.60)
+               keep exactly the previous treatment. */
+            val ramp = ((dominantColor.luminance() - 0.30f) / 0.30f)
+                .coerceIn(0f, 1f)
+            val smoothRamp = ramp * ramp * (3f - 2f * ramp)
+            lerp(dominantColor, Color.Black, 0.55f * smoothRamp)
+        }
     }
     val isLoadingLyrics by viewModel.isLoadingLyrics.collectAsState()
 
@@ -376,14 +379,9 @@ fun FullScreenLyricsSheet(
                 translationY = currentY
                 alpha = 1f - (dismissProgress * 0.16f)
             }
-            .background(baseBg)
             .nestedScroll(lyricsNestedScroll)
     ) {
-        Box(
-            modifier = Modifier
-                .matchParentSize()
-                .background(lyricsGradient)
-        )
+        LyricsSheetBackground(screenColorState)
 
         Column(
             modifier = Modifier
@@ -519,40 +517,15 @@ fun FullScreenLyricsSheet(
                         val topFadeHeight = 36.dp
                         val bottomFadeHeight = 64.dp
 
+                        /* Fade tepi berupa strip overlay berwarna latar
+                           (lihat LyricsEdgeFade), bukan mask Offscreen
+                           seukuran viewport yang dirender ulang tiap frame
+                           auto-scroll (audit efisiensi #11). */
                         LazyColumn(
                             state = listState,
                             modifier = Modifier
                                 .fillMaxSize()
-                                .padding(horizontal = 8.dp)
-                                /* Fade the edges by masking the list itself. Overlay boxes*/
-                                /* painted a visible dark rectangle on the gradient.*/
-                                .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
-                                .drawWithContent {
-                                    drawContent()
-                                    val top = topFadeHeight.toPx()
-                                    val bottom = bottomFadeHeight.toPx()
-                                    drawRect(
-                                        brush = Brush.verticalGradient(
-                                            0f to Color.Transparent,
-                                            1f to Color.Black,
-                                            startY = 0f,
-                                            endY = top
-                                        ),
-                                        size = Size(size.width, top),
-                                        blendMode = BlendMode.DstIn
-                                    )
-                                    drawRect(
-                                        brush = Brush.verticalGradient(
-                                            0f to Color.Black,
-                                            1f to Color.Transparent,
-                                            startY = size.height - bottom,
-                                            endY = size.height
-                                        ),
-                                        topLeft = androidx.compose.ui.geometry.Offset(0f, size.height - bottom),
-                                        size = Size(size.width, bottom),
-                                        blendMode = BlendMode.DstIn
-                                    )
-                                },
+                                .padding(horizontal = 8.dp),
                             contentPadding = PaddingValues(
                                 top = 8.dp,
                                 bottom = viewportMaxHeight * (1f - ACTIVE_LINE_LANDING_FRACTION) + 48.dp
@@ -582,6 +555,23 @@ fun FullScreenLyricsSheet(
                                 Spacer(modifier = Modifier.height(24.dp))
                             }
                         }
+
+                        LyricsEdgeFade(
+                            screenColorState = screenColorState,
+                            isTop = true,
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .fillMaxWidth()
+                                .height(topFadeHeight)
+                        )
+                        LyricsEdgeFade(
+                            screenColorState = screenColorState,
+                            isTop = false,
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .fillMaxWidth()
+                                .height(bottomFadeHeight)
+                        )
                     }
                 }
             }
@@ -638,6 +628,15 @@ fun FullScreenLyricsSheet(
                     onClick = {
                         showTranslation = !showTranslation
                         settingsManager.setAutoTranslate(showTranslation)
+                        /* Lyrics loaded while translation was off (or a
+                           failed attempt) carry no translation lines:
+                           turning the toggle on must fetch them now,
+                           not wait for the next track. */
+                        if (showTranslation &&
+                            sanitizedLyrics?.lines?.none { !it.translation.isNullOrBlank() } == true
+                        ) {
+                            viewModel.retranslateActiveLyrics(sanitizedLyrics, currentLyricsLanguage)
+                        }
                     }
                 )
                 AnimatedVisibility(
@@ -671,6 +670,7 @@ fun FullScreenLyricsSheet(
             currentLyricsLanguage = currentLyricsLanguage,
             onSelectLanguage = { selected ->
                 settingsManager.setLyricsLanguage(selected)
+                settingsManager.setAutoTranslate(true)
                 showTranslation = true
                 viewModel.retranslateActiveLyrics(sanitizedLyrics, selected)
                 showLangPickerDialog = false
@@ -678,6 +678,59 @@ fun FullScreenLyricsSheet(
             onDismiss = { showLangPickerDialog = false }
         )
     }
+}
+
+/**
+ * Leaf background sheet lirik: satu-satunya pembaca [screenColorState]
+ * untuk gradien layar, jadi tween warna hanya me-recompose Box ini.
+ * Brush di-remember per warna, tidak dialokasi per draw.
+ */
+@Composable
+private fun LyricsSheetBackground(screenColorState: State<Color>) {
+    val screenColor by screenColorState
+    val lyricsGradient = remember(screenColor) {
+        Brush.verticalGradient(
+            0.0f to screenColor,
+            0.62f to screenColor,
+            1.0f to lerp(screenColor, Color.Black, 0.55f)
+        )
+    }
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(lyricsGradient)
+    )
+}
+
+/**
+ * Strip fade tepi daftar lirik: gradien dari warna latar di tepi
+ * viewport ke transparan, dicat di atas teks. Menggantikan mask
+ * Offscreen full-screen (audit efisiensi #11).
+ *
+ * Tepi atas viewport masih di wilayah solid gradien layar (0-62%),
+ * jadi warnanya persis [screenColorState]. Tepi bawah viewport berada
+ * di sekitar 78% tinggi layar, tempat gradien layar sudah menggelap
+ * ~26% ke hitam; strip bawah memakai warna itu. Selisih kecil dari
+ * gradien sebenarnya di tengah strip tertutup alpha strip yang juga
+ * kecil di sana, dan kedua ujung strip persis bertemu latar.
+ */
+@Composable
+private fun LyricsEdgeFade(
+    screenColorState: State<Color>,
+    isTop: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val screenColor by screenColorState
+    val brush = remember(screenColor, isTop) {
+        if (isTop) {
+            Brush.verticalGradient(listOf(screenColor, Color.Transparent))
+        } else {
+            Brush.verticalGradient(
+                listOf(Color.Transparent, lerp(screenColor, Color.Black, 0.26f))
+            )
+        }
+    }
+    Box(modifier = modifier.background(brush))
 }
 
 @Composable
@@ -1010,6 +1063,17 @@ private fun IntroDots(visible: Boolean) {
         animationSpec = tween(300),
         label = "intro_dots_alpha"
     )
+    /* Transisi tak hingga hanya hidup selagi titik terlihat (atau sedang
+       fade-out); sebelumnya ia berdenyut terus di balik alpha 0 selama
+       lagu berjalan (audit efisiensi #18). Tinggi tetap direservasi. */
+    if (!visible && dotsAlpha == 0f) {
+        Spacer(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(40.dp)
+        )
+        return
+    }
     val transition = rememberInfiniteTransition(label = "intro_dots")
     Row(
         modifier = Modifier
@@ -1021,7 +1085,7 @@ private fun IntroDots(visible: Boolean) {
         verticalAlignment = Alignment.CenterVertically
     ) {
         repeat(3) { i ->
-            val pulse by transition.animateFloat(
+            val pulseState = transition.animateFloat(
                 initialValue = 0.55f,
                 targetValue = 1f,
                 animationSpec = infiniteRepeatable(
@@ -1034,6 +1098,9 @@ private fun IntroDots(visible: Boolean) {
                 modifier = Modifier
                     .size(10.dp)
                     .graphicsLayer {
+                        /* Baca state di fase layer: denyut tidak
+                           me-recompose baris titik per frame. */
+                        val pulse = pulseState.value
                         scaleX = pulse
                         scaleY = pulse
                         alpha = pulse

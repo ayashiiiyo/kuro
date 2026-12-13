@@ -123,6 +123,9 @@ import com.ayashii.kuro.ui.motion.KuroMotion
 import com.ayashii.kuro.ui.theme.PureBlack
 import com.ayashii.kuro.ui.theme.PureWhite
 import com.ayashii.kuro.ui.theme.Typography
+import com.ayashii.kuro.ui.theme.ArtworkBucket
+import com.ayashii.kuro.ui.theme.artworkUrl
+import com.ayashii.kuro.ui.theme.dominantGradientBackground
 import com.ayashii.kuro.ui.theme.rememberDynamicDominantColor
 import com.ayashii.kuro.viewmodel.MusicViewModel
 
@@ -168,23 +171,26 @@ internal fun SpeedDialGridPage(
                     val tileShape = RoundedCornerShape(KuroRadius.xl)
                     val tileInteraction = remember { MutableInteractionSource() }
                     /* Warna dominan artwork digelapkan ke card: tile terasa
-                       menyatu dengan artwork, bukan kotak ditempel di atas abu. */
-                    val dominant = rememberDynamicDominantColor(
-                        imageUrl = track.thumbnailUrlForDisplay(192),
+                       menyatu dengan artwork, bukan kotak ditempel di atas abu.
+                       State-nya hanya dibaca di leaf background tile (fase
+                       draw) dan ekstraksinya memakai varian SMALL yang sama
+                       dengan gambar tile, ter-dedupe + terbatas konkurensinya
+                       di DynamicThemeHelper (audit efisiensi #2). */
+                    val dominantState = rememberDynamicDominantColor(
+                        imageUrl = track.artworkUrl(ArtworkBucket.SMALL),
                         defaultColor = colors.card
                     )
-                    val blendStart = lerp(dominant, colors.card, 0.55f)
 
                     Box(
                         modifier = Modifier
                             .weight(1f)
                             .height(KuroSpacing.giant)
                             .clip(tileShape)
-                            .background(
+                            .dominantGradientBackground(dominantState) { dominant ->
                                 Brush.horizontalGradient(
-                                    listOf(blendStart, colors.card)
+                                    listOf(lerp(dominant, colors.card, 0.55f), colors.card)
                                 )
-                            )
+                            }
                             .border(
                                 width = 1.dp,
                                 color = colors.border.copy(alpha = 0.35f),
@@ -209,7 +215,7 @@ internal fun SpeedDialGridPage(
                                     .background(colors.surface)
                             ) {
                                 AsyncImage(
-                                    model = ArtworkUrls.sanitizedArtworkUrl(track.thumbnailUrlForDisplay(256)),
+                                    model = ArtworkUrls.sanitizedArtworkUrl(track.artworkUrl(ArtworkBucket.SMALL)),
                                     contentDescription = track.title,
                                     contentScale = ContentScale.Crop,
                                     modifier = Modifier.fillMaxSize()
@@ -218,12 +224,12 @@ internal fun SpeedDialGridPage(
                                 Box(
                                     modifier = Modifier
                                         .fillMaxSize()
-                                        .background(
+                                        .dominantGradientBackground(dominantState) { dominant ->
                                             Brush.horizontalGradient(
                                                 0.55f to Color.Transparent,
-                                                1.0f to blendStart
+                                                1.0f to lerp(dominant, colors.card, 0.55f)
                                             )
-                                        )
+                                        }
                                 )
                                 if (isPlaying) {
                                     Box(
@@ -334,7 +340,7 @@ internal fun WideVideoMusicCard(
                 .border(1.dp, colors.border.copy(alpha = 0.35f), RoundedCornerShape(KuroRadius.xl))
         ) {
             AsyncImage(
-                model = ArtworkUrls.sanitizedArtworkUrl(track.thumbnailUrlForDisplay(512)),
+                model = ArtworkUrls.sanitizedArtworkUrl(track.artworkUrl(ArtworkBucket.LARGE)),
                 contentDescription = track.title,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize()
@@ -469,7 +475,7 @@ fun YtmMusicCard(
                 .border(1.dp, colors.border.copy(alpha = 0.35f), shape)
         ) {
             AsyncImage(
-                model = ArtworkUrls.sanitizedArtworkUrl(track.thumbnailUrlForDisplay(512)),
+                model = ArtworkUrls.sanitizedArtworkUrl(track.artworkUrl(ArtworkBucket.MEDIUM)),
                 contentDescription = track.title,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize()
@@ -620,7 +626,7 @@ internal fun HomeCompactTrackRow(
             contentAlignment = Alignment.Center
         ) {
             AsyncImage(
-                model = ArtworkUrls.sanitizedArtworkUrl(track.thumbnailUrlForDisplay(160)),
+                model = ArtworkUrls.sanitizedArtworkUrl(track.artworkUrl(ArtworkBucket.SMALL)),
                 contentDescription = track.title,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize()

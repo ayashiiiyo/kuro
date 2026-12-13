@@ -66,7 +66,9 @@ import com.ayashii.kuro.R
 import com.ayashii.kuro.data.model.Track
 import com.ayashii.kuro.ui.motion.KuroMotion
 import com.ayashii.kuro.ui.motion.rememberKuroHaptics
+import com.ayashii.kuro.ui.theme.ArtworkBucket
 import com.ayashii.kuro.ui.theme.KuroAppTheme
+import com.ayashii.kuro.ui.theme.artworkUrl
 import com.ayashii.kuro.ui.theme.Typography
 import com.ayashii.kuro.viewmodel.MusicViewModel
 import kotlinx.coroutines.launch
@@ -484,7 +486,7 @@ private fun QueueItemRow(
             verticalAlignment = Alignment.CenterVertically
         ) {
             AsyncImage(
-                model = track.thumbnailUrlForDisplay(120),
+                model = track.artworkUrl(ArtworkBucket.SMALL),
                 contentDescription = track.title,
                 modifier = Modifier
                     .size(46.dp)

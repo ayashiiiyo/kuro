@@ -5,7 +5,9 @@ import android.content.SharedPreferences
 import com.ayashii.kuro.data.model.Track
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -30,6 +32,35 @@ class HistoryStore private constructor(context: Context) {
 
     private var lastRecordedId: String? = null
     private var lastRecordedAt: Long = 0L
+
+    /* History writes are coalesced per collection (efficiency audit #13):
+       rapid track skips / repeated searches serialize only the latest
+       snapshot once per window and persist with apply(). The clears below
+       are flush points and keep commit(): they are the logout/privacy
+       boundary, and they cancel any pending snapshot so it cannot
+       resurrect cleared rows. */
+    private val recentsWriter = CoalescedSnapshotWriter<List<Track>>(
+        scope = scope,
+        serialize = ::serializeTracks,
+        persist = { raw, commit ->
+            if (commit) {
+                prefs.edit().putString(KEY_RECENTS, raw).commit()
+            } else {
+                prefs.edit().putString(KEY_RECENTS, raw).apply()
+            }
+        }
+    )
+    private val searchRecentsWriter = CoalescedSnapshotWriter<List<String>>(
+        scope = scope,
+        serialize = ::serializeQueries,
+        persist = { raw, commit ->
+            if (commit) {
+                prefs.edit().putString(KEY_SEARCH_RECENTS, raw).commit()
+            } else {
+                prefs.edit().putString(KEY_SEARCH_RECENTS, raw).apply()
+            }
+        }
+    )
 
     init {
         /* load() is cheap: prefs are in-memory after first read, and HistoryStore is*/
@@ -81,21 +112,29 @@ class HistoryStore private constructor(context: Context) {
     @Synchronized
     fun clearRecents() {
         _searchRecents.value = emptyList()
+        /* Flush point (privacy): drop any pending coalesced snapshot first,
+           then commit the empty list so cleared queries cannot resurrect
+           from a delayed write or survive process death. */
+        searchRecentsWriter.cancelPending()
         scope.launch {
             runCatching { prefs.edit().putString(KEY_SEARCH_RECENTS, "[]").commit() }
         }
     }
 
     /* Logout / account switch: listening history and search queries are
-       account-scoped and must not carry over to the next user. The clear is
-       queued on the same single-thread scope as every save, so an earlier
-       in-flight save cannot resurrect the lists after the clear. */
+       account-scoped and must not carry over to the next user. */
     @Synchronized
     fun clearAll() {
         _recentlyPlayed.value = emptyList()
         _searchRecents.value = emptyList()
         lastRecordedId = null
         lastRecordedAt = 0L
+        /* Flush point (logout): cancel pending coalesced snapshots so a
+           delayed write cannot resurrect either list after the commit
+           below; the generation guard in the writer also drops a write
+           that is already serializing. */
+        recentsWriter.cancelPending()
+        searchRecentsWriter.cancelPending()
         scope.launch {
             runCatching {
                 prefs.edit()
@@ -107,36 +146,37 @@ class HistoryStore private constructor(context: Context) {
     }
 
     private fun saveListAsync(key: String, tracks: List<Track>) {
-        val snapshot = ArrayList(tracks)
-        scope.launch {
-            runCatching {
-                val arr = JSONArray()
-                for (t in snapshot) {
-                    arr.put(JSONObject().apply {
-                        put("id", t.id)
-                        put("url", t.url)
-                        put("title", t.title)
-                        put("artist", t.artist)
-                        put("thumbnailUrl", t.thumbnailUrl)
-                        put("durationSeconds", t.durationSeconds)
-                    })
-                }
-                prefs.edit().putString(key, arr.toString()).commit()
-            }
-        }
+        /* Only KEY_RECENTS is ever passed; the parameter stays so call sites
+           keep naming the collection they mutate. */
+        check(key == KEY_RECENTS)
+        recentsWriter.schedule(ArrayList(tracks))
     }
 
     private fun saveQueriesAsync(queries: List<String>) {
-        val snapshot = ArrayList(queries)
-        scope.launch {
-            runCatching {
-                val arr = JSONArray()
-                for (q in snapshot) {
-                    arr.put(q)
-                }
-                prefs.edit().putString(KEY_SEARCH_RECENTS, arr.toString()).commit()
-            }
+        searchRecentsWriter.schedule(ArrayList(queries))
+    }
+
+    private fun serializeTracks(snapshot: List<Track>): String {
+        val arr = JSONArray()
+        for (t in snapshot) {
+            arr.put(JSONObject().apply {
+                put("id", t.id)
+                put("url", t.url)
+                put("title", t.title)
+                put("artist", t.artist)
+                put("thumbnailUrl", t.thumbnailUrl)
+                put("durationSeconds", t.durationSeconds)
+            })
         }
+        return arr.toString()
+    }
+
+    private fun serializeQueries(snapshot: List<String>): String {
+        val arr = JSONArray()
+        for (q in snapshot) {
+            arr.put(q)
+        }
+        return arr.toString()
     }
 
     private fun load() {
@@ -207,5 +247,70 @@ class HistoryStore private constructor(context: Context) {
                 INSTANCE ?: HistoryStore(context.applicationContext).also { INSTANCE = it }
             }
         }
+    }
+}
+
+/* Coalescing snapshot writer (efficiency audit #13): bursts of mutations to
+   one collection serialize and persist only the latest snapshot, once per
+   [COALESCE_DELAY_MS] window measured from the first pending mutation, so
+   staleness is bounded by the window instead of growing with the burst.
+   Ordinary writes use apply(); commit is reserved for flush points the
+   caller marks (logout / privacy clears).
+   A generation counter guards ordering: cancelPending bumps it, so a
+   delayed writer holding an older snapshot can never overwrite a newer
+   immediate write (e.g. resurrect rows a logout clear just removed). */
+private class CoalescedSnapshotWriter<T>(
+    private val scope: CoroutineScope,
+    private val serialize: (T) -> String,
+    private val persist: (raw: String, commit: Boolean) -> Unit
+) {
+    private val lock = Any()
+    private var pending: T? = null
+    private var job: Job? = null
+    private var generation = 0L
+
+    fun schedule(snapshot: T) {
+        synchronized(lock) {
+            pending = snapshot
+            if (job?.isActive == true) return
+            val gen = generation
+            job = scope.launch {
+                delay(COALESCE_DELAY_MS)
+                val latest: T
+                synchronized(lock) {
+                    if (gen != generation) return@launch
+                    latest = pending ?: return@launch
+                    pending = null
+                    job = null
+                }
+                writeIfCurrent(latest, gen, commit = false)
+            }
+        }
+    }
+
+    /* Drop any pending snapshot and invalidate a write already in flight;
+       the caller persists the replacement state itself (clear commit). */
+    fun cancelPending() {
+        synchronized(lock) {
+            generation++
+            pending = null
+            job?.cancel()
+            job = null
+        }
+    }
+
+    private fun writeIfCurrent(snapshot: T, gen: Long, commit: Boolean) {
+        val raw = runCatching { serialize(snapshot) }.getOrNull() ?: return
+        synchronized(lock) {
+            if (gen != generation) return
+            /* persist() under the lock keeps check-and-write atomic against
+               a concurrent cancelPending; apply() is a memory update plus a
+               queued disk write. */
+            runCatching { persist(raw, commit) }
+        }
+    }
+
+    companion object {
+        private const val COALESCE_DELAY_MS = 500L
     }
 }

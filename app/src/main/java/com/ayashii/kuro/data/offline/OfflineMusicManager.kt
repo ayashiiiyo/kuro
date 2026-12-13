@@ -9,15 +9,21 @@ import com.ayashii.kuro.data.remote.HttpClientProvider
 import com.ayashii.kuro.data.remote.MusicRepository
 import com.ayashii.kuro.data.settings.AudioSubQuality
 import com.ayashii.kuro.data.settings.SettingsManager
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import okhttp3.Request
 import org.json.JSONArray
@@ -40,6 +46,30 @@ class OfflineMusicManager private constructor(private val context: Context) {
     private val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private val indexMutex = Mutex()
+
+    /* Batch downloads (e.g. a 25-track mix) share this gate so at most two
+       tracks resolve + transfer at once instead of 25 competing with
+       playback for CPU and bandwidth (efficiency audit #6). Single-track
+       downloads bypass the gate entirely, so their behaviour is unchanged.
+       Queued batch tracks keep their progress entry while waiting, which is
+       also what the batch UI watches to know the batch is still running. */
+    private val batchDownloadSemaphore = Semaphore(permits = 2)
+
+    /* Offline-index writes are coalesced: a burst of completions serializes
+       only the latest snapshot (efficiency audit #13). Flush points that
+       must not lose the index (last active download finishing, a delete)
+       write immediately instead; see saveIndex. */
+    private val indexWriter = CoalescedSnapshotWriter<List<OfflineTrack>>(
+        scope = scope,
+        serialize = ::serializeIndex,
+        persist = { raw, commit ->
+            if (commit) {
+                prefs.edit().putString(KEY_INDEX, raw).commit()
+            } else {
+                prefs.edit().putString(KEY_INDEX, raw).apply()
+            }
+        }
+    )
 
     private val _offlineTracks = MutableStateFlow<List<OfflineTrack>>(emptyList())
     val offlineTracks: StateFlow<List<OfflineTrack>> = _offlineTracks.asStateFlow()
@@ -210,6 +240,20 @@ class OfflineMusicManager private constructor(private val context: Context) {
         track: Track,
         subQuality: AudioSubQuality = SettingsManager.getInstance().downloadSubQuality.value
     ) {
+        startDownload(track, subQuality, gate = null)
+    }
+
+    /* Batch entry point: every track is claimed up front (progress entry, so
+       the UI sees the whole batch as pending) but resolve + transfer run
+       under [batchDownloadSemaphore], at most two at a time. */
+    fun downloadTracks(
+        tracks: List<Track>,
+        subQuality: AudioSubQuality = SettingsManager.getInstance().downloadSubQuality.value
+    ) {
+        tracks.forEach { track -> startDownload(track, subQuality, gate = batchDownloadSemaphore) }
+    }
+
+    private fun startDownload(track: Track, subQuality: AudioSubQuality, gate: Semaphore?) {
         var alreadyRunning = false
         _downloadProgress.update { current ->
             if (current.containsKey(track.id)) {
@@ -223,10 +267,22 @@ class OfflineMusicManager private constructor(private val context: Context) {
         _downloadErrors.update { it - track.id }
 
         scope.launch {
+            /* acquire() is cancellable: a job cancelled while queued behind
+               the batch gate never starts resolving or transferring, and its
+               progress entry is dropped by the catch below. The permit is
+               released in the finally that wraps the whole download body, so
+               every return@launch path frees it. */
+            try {
+                gate?.acquire()
+            } catch (e: CancellationException) {
+                clearProgress(track.id)
+                throw e
+            }
+            try {
             var outputTarget: DownloadTarget? = null
             var completed = false
             try {
-                val repo = MusicRepository.getInstance()
+                val repo = MusicRepository.getInstance(context)
                 val streamUrl = repo.getAudioStreamUrl(
                     url = track.url,
                     quality = subQuality.parent,
@@ -309,6 +365,10 @@ class OfflineMusicManager private constructor(private val context: Context) {
                             var lastEmittedProgress = 0.02f
                             var lastEmitTimeMs = android.os.SystemClock.elapsedRealtime()
                             while (input.read(buf).also { read = it } != -1) {
+                                /* Blocking reads cannot be interrupted, but a
+                                   cancelled job stops at the next chunk
+                                   instead of transferring the whole track. */
+                                currentCoroutineContext().ensureActive()
                                 totalBytes += read
                                 if (totalBytes > maxAudioBytes) {
                                     /* Staged .part file is discarded by the
@@ -367,13 +427,25 @@ class OfflineMusicManager private constructor(private val context: Context) {
                         add(0, offlineItem)
                     }
                     _offlineTracks.value = updated
-                    saveIndex(updated)
+                    /* Flush point: when this is the last active download
+                       (queued batch tracks still hold progress entries, so
+                       they count as active), persist the index now rather
+                       than after the coalescing window, so a finished
+                       download is never lost to process death. Mid-batch
+                       completions coalesce into one later write. */
+                    val isLastActiveDownload =
+                        _downloadProgress.value.keys.all { it == track.id }
+                    saveIndex(updated, immediate = isLastActiveDownload)
                 }
                 if (!previousUri.isNullOrBlank() && previousUri != finalUri) {
                     deleteTargetUri(previousUri)
                 }
                 completed = true
                 _downloadErrors.update { it - track.id }
+            } catch (e: CancellationException) {
+                /* Not a failure: the finally below discards the staged file
+                   and clears progress, then cancellation propagates. */
+                throw e
             } catch (e: Exception) {
                 Log.e("OfflineMusicManager", "Download failed for ${track.title}: ${e.message}", e)
                 failDownload(track.id, e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName)
@@ -384,6 +456,16 @@ class OfflineMusicManager private constructor(private val context: Context) {
                     outputTarget?.discard()
                 }
                 clearProgress(track.id)
+                /* Flush point: the last download to settle (success, failure
+                   or cancellation) persists any coalesced index snapshot
+                   now, so mid-batch completions are durable once the batch
+                   is done even if the remaining tracks failed. */
+                if (_downloadProgress.value.isEmpty()) {
+                    indexWriter.flushPendingSync()
+                }
+            }
+            } finally {
+                gate?.release()
             }
         }
     }
@@ -412,7 +494,9 @@ class OfflineMusicManager private constructor(private val context: Context) {
                     }
                     val updated = _offlineTracks.value.filterNot { it.track.id == trackId }
                     _offlineTracks.value = updated
-                    saveIndex(updated)
+                    /* Flush point: the file is already deleted, so the index
+                       must not keep pointing at it across process death. */
+                    saveIndex(updated, immediate = true)
                 }
             }
             _downloadErrors.update { it - trackId }
@@ -706,31 +790,41 @@ class OfflineMusicManager private constructor(private val context: Context) {
         }
     }
 
-    private fun saveIndex(list: List<OfflineTrack>) {
-        runCatching {
-            val arr = JSONArray()
-            for (item in list) {
-                arr.put(JSONObject().apply {
-                    put("track", JSONObject().apply {
-                        put("id", item.track.id)
-                        put("url", item.track.url)
-                        put("title", item.track.title)
-                        put("artist", item.track.artist)
-                        put("thumbnailUrl", item.track.thumbnailUrl)
-                        put("durationSeconds", item.track.durationSeconds)
-                    })
-                    put("localUri", item.localUri)
-                    put("qualityBadge", item.qualityBadge)
-                    put("mimeType", item.mimeType)
-                    put("fileSizeBytes", item.fileSizeBytes)
-                    put("downloadedAtMs", item.downloadedAtMs)
-                    if (!item.localThumbnailUri.isNullOrBlank()) {
-                        put("localThumbnailUri", item.localThumbnailUri)
-                    }
-                })
-            }
-            prefs.edit().putString(KEY_INDEX, arr.toString()).apply()
+    private fun saveIndex(list: List<OfflineTrack>, immediate: Boolean = false) {
+        val snapshot = ArrayList(list)
+        if (immediate) {
+            /* Callers are already on an IO thread under indexMutex, so write
+               synchronously exactly as before; this also supersedes any
+               coalesced snapshot still waiting out its window. */
+            indexWriter.writeNowSync(snapshot, commit = false)
+        } else {
+            indexWriter.schedule(snapshot)
         }
+    }
+
+    private fun serializeIndex(list: List<OfflineTrack>): String {
+        val arr = JSONArray()
+        for (item in list) {
+            arr.put(JSONObject().apply {
+                put("track", JSONObject().apply {
+                    put("id", item.track.id)
+                    put("url", item.track.url)
+                    put("title", item.track.title)
+                    put("artist", item.track.artist)
+                    put("thumbnailUrl", item.track.thumbnailUrl)
+                    put("durationSeconds", item.track.durationSeconds)
+                })
+                put("localUri", item.localUri)
+                put("qualityBadge", item.qualityBadge)
+                put("mimeType", item.mimeType)
+                put("fileSizeBytes", item.fileSizeBytes)
+                put("downloadedAtMs", item.downloadedAtMs)
+                if (!item.localThumbnailUri.isNullOrBlank()) {
+                    put("localThumbnailUri", item.localThumbnailUri)
+                }
+            })
+        }
+        return arr.toString()
     }
 
     companion object {
@@ -749,5 +843,88 @@ class OfflineMusicManager private constructor(private val context: Context) {
                 INSTANCE ?: OfflineMusicManager(context.applicationContext).also { INSTANCE = it }
             }
         }
+    }
+}
+
+/* Coalescing snapshot writer (efficiency audit #13): bursts of mutations to
+   one collection serialize and persist only the latest snapshot, once per
+   [COALESCE_DELAY_MS] window measured from the first pending mutation, so
+   staleness is bounded by the window instead of growing with the burst.
+   Ordinary writes use apply(); commit is reserved for flush points the
+   caller marks (logout / security clears).
+   A generation counter guards ordering: writeNow/cancelPending bump it, so a
+   delayed writer holding an older snapshot can never overwrite a newer
+   immediate write (e.g. resurrect rows a logout clear just removed). */
+private class CoalescedSnapshotWriter<T>(
+    private val scope: CoroutineScope,
+    private val serialize: (T) -> String,
+    private val persist: (raw: String, commit: Boolean) -> Unit
+) {
+    private val lock = Any()
+    private var pending: T? = null
+    private var job: Job? = null
+    private var generation = 0L
+
+    fun schedule(snapshot: T) {
+        synchronized(lock) {
+            pending = snapshot
+            if (job?.isActive == true) return
+            val gen = generation
+            job = scope.launch {
+                delay(COALESCE_DELAY_MS)
+                val latest: T
+                synchronized(lock) {
+                    if (gen != generation) return@launch
+                    latest = pending ?: return@launch
+                    pending = null
+                    job = null
+                }
+                writeIfCurrent(latest, gen, commit = false)
+            }
+        }
+    }
+
+    /* Immediate write on the caller's thread (callers are on IO), superseding
+       any pending coalesced snapshot. */
+    fun writeNowSync(snapshot: T, commit: Boolean) {
+        val gen: Long
+        synchronized(lock) {
+            generation++
+            gen = generation
+            pending = null
+            job?.cancel()
+            job = null
+        }
+        writeIfCurrent(snapshot, gen, commit)
+    }
+
+    /* Persist the pending snapshot now, if any, on the caller's thread. */
+    fun flushPendingSync() {
+        val snapshot: T
+        val gen: Long
+        synchronized(lock) {
+            snapshot = pending ?: return
+            gen = generation
+            pending = null
+            job?.cancel()
+            job = null
+        }
+        writeIfCurrent(snapshot, gen, commit = false)
+    }
+
+    private fun writeIfCurrent(snapshot: T, gen: Long, commit: Boolean) {
+        val raw = runCatching { serialize(snapshot) }.getOrNull() ?: return
+        synchronized(lock) {
+            if (gen != generation) return
+            /* persist() under the lock keeps check-and-write atomic against
+               a concurrent superseding write; apply() is a memory update
+               plus a queued disk write, and commit() only happens on the
+               rare flush paths. */
+            runCatching { persist(raw, commit) }
+        }
+    }
+
+    companion object {
+        private const val COALESCE_DELAY_MS = 500L
     }
 }

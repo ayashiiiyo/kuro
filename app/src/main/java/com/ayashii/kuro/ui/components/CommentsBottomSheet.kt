@@ -67,7 +67,9 @@ import coil.compose.AsyncImage
 import com.ayashii.kuro.R
 import com.ayashii.kuro.data.model.ArtworkUrls
 import com.ayashii.kuro.data.model.Track
+import com.ayashii.kuro.ui.theme.ArtworkBucket
 import com.ayashii.kuro.ui.theme.KuroAppTheme
+import com.ayashii.kuro.ui.theme.artworkUrl
 import com.ayashii.kuro.ui.theme.Typography
 import com.ayashii.kuro.viewmodel.MusicViewModel
 
@@ -281,6 +283,7 @@ fun CommentsBottomSheet(
                                 ) {
                                     val validatedAvatarUrl =
                                         ArtworkUrls.sanitizedRemoteArtworkUrl(comment.authorAvatarUrl)
+                                            .artworkUrl(ArtworkBucket.SMALL)
                                     if (validatedAvatarUrl != null) {
                                         AsyncImage(
                                             model = validatedAvatarUrl,

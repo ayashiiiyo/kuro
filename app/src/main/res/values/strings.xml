@@ -19,6 +19,8 @@
     <string name="widget_next_desc">Next track</string>
     <string name="widget_favorite_desc">Favorite track</string>
     <string name="widget_repeat_desc">Repeat mode</string>
+    <string name="widget_label">Kuro</string>
+    <string name="widget_progress_desc">Playback progress</string>
 
     <!-- Common actions -->
     <string name="action_close">Close</string>

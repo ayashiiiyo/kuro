@@ -26,24 +26,25 @@ struct DeepLResponse {
 /** Builds JSON payload for DeepL Mobile batch translation request across supported languages. */
 pub fn build_payload(texts: &[String], target_lang: &str) -> String {
     let trimmed = target_lang.trim();
-    /* DeepL expects uppercase codes ("ID", "JA"); "in" is the Java locale alias for Indonesian. */
+    /* The free oneshot endpoint is case-sensitive and expects BCP-47-style
+       codes: lowercase primary subtag ("id", "ja"), Titlecase script
+       ("zh-Hans"), uppercase region ("pt-BR"). An uppercase code ("ID")
+       is not rejected; it is silently ignored and the endpoint answers
+       in English, which is how Indonesian lyrics used to come back in
+       English. "in" is the Java locale alias for Indonesian. */
     let normalized_lang: Cow<'_, str> = if trimmed.is_empty() {
         /* No target language: echo request without translating (DeepL default source handling). */
         Cow::Borrowed("")
-    } else if trimmed.eq_ignore_ascii_case("in") {
-        Cow::Borrowed("ID")
+    } else if trimmed.eq_ignore_ascii_case("in") || trimmed.eq_ignore_ascii_case("id") {
+        Cow::Borrowed("id")
+    } else if trimmed.eq_ignore_ascii_case("zh") || trimmed.eq_ignore_ascii_case("zh-hans") {
+        Cow::Borrowed("zh-Hans")
+    } else if trimmed.eq_ignore_ascii_case("pt") || trimmed.eq_ignore_ascii_case("pt-br") {
+        Cow::Borrowed("pt-BR")
+    } else if trimmed.len() <= 5 && trimmed.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        Cow::Owned(trimmed.to_ascii_lowercase())
     } else {
-        /* Uppercase ASCII codes ("ID", "JA", "EN", "PT-BR") without a heap
-           allocation on the borrowed fast path. */
-        if trimmed.len() <= 5 && trimmed.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
-            if trimmed.bytes().all(|b| !b.is_ascii_lowercase()) {
-                Cow::Borrowed(trimmed)
-            } else {
-                Cow::Owned(trimmed.to_ascii_uppercase())
-            }
-        } else {
-            Cow::Borrowed("")
-        }
+        Cow::Borrowed("")
     };
 
     if normalized_lang.is_empty() {
@@ -84,13 +85,24 @@ mod tests {
     #[test]
     fn test_build_payload() {
         let lines = vec!["Hello".to_string(), "World".to_string()];
+        /* The oneshot endpoint ignores uppercase codes and answers in
+           English, so the payload must carry lowercase/BCP-47 codes. */
         let json = build_payload(&lines, "id");
-        assert!(json.contains("\"target_lang\":\"ID\""));
+        assert!(json.contains("\"target_lang\":\"id\""));
         assert!(json.contains("Hello"));
         assert!(json.contains("World"));
 
+        let json_upper = build_payload(&lines, "ID");
+        assert!(json_upper.contains("\"target_lang\":\"id\""));
+
         let json_ja = build_payload(&lines, "JA");
-        assert!(json_ja.contains("\"target_lang\":\"JA\""));
+        assert!(json_ja.contains("\"target_lang\":\"ja\""));
+
+        let json_zh = build_payload(&lines, "zh");
+        assert!(json_zh.contains("\"target_lang\":\"zh-Hans\""));
+
+        let json_pt = build_payload(&lines, "pt");
+        assert!(json_pt.contains("\"target_lang\":\"pt-BR\""));
 
         /* Empty target: no translation requested, texts pass through. */
         let json_empty = build_payload(&lines, "");

@@ -122,6 +122,9 @@ import com.ayashii.kuro.ui.motion.KuroMotion
 import com.ayashii.kuro.ui.theme.PureBlack
 import com.ayashii.kuro.ui.theme.PureWhite
 import com.ayashii.kuro.ui.theme.Typography
+import com.ayashii.kuro.ui.theme.ArtworkBucket
+import com.ayashii.kuro.ui.theme.artworkUrl
+import com.ayashii.kuro.ui.theme.dominantGradientBackground
 import com.ayashii.kuro.ui.theme.rememberDynamicDominantColor
 import com.ayashii.kuro.viewmodel.MusicViewModel
 
@@ -184,6 +187,9 @@ fun HomeScreen(
     val isLoadingTrack by viewModel.isLoadingTrack.collectAsState()
     val isPlayerExpanded by viewModel.isPlayerExpanded.collectAsState()
     val currentTrack by viewModel.currentTrack.collectAsState()
+    /* Keadaan putar sebenarnya (bukan sekadar lagu saat ini): equalizer
+       baris lagu berhenti saat pause (audit efisiensi #18). */
+    val isPlaybackPlaying by viewModel.isPlaying.collectAsState()
     val currentAccount by viewModel.authState.collectAsState()
     val favorites by viewModel.favorites.collectAsState()
     val recentlyPlayed by viewModel.recentlyPlayed.collectAsState()
@@ -230,28 +236,17 @@ fun HomeScreen(
     val colors = KuroAppTheme.colors
 
     val ambientImageUrl = remember(currentTrack?.id, homeSections, trendingTracks, selectedGenre) {
-        currentTrack?.thumbnailUrlForDisplay(192)
-            ?: homeSections.firstOrNull()?.tracks?.firstOrNull()?.thumbnailUrlForDisplay(192)
-            ?: trendingTracks.firstOrNull()?.thumbnailUrlForDisplay(192)
+        currentTrack?.artworkUrl(ArtworkBucket.SMALL)
+            ?: homeSections.firstOrNull()?.tracks?.firstOrNull()?.artworkUrl(ArtworkBucket.SMALL)
+            ?: trendingTracks.firstOrNull()?.artworkUrl(ArtworkBucket.SMALL)
     }
-    val dominantAmbient = rememberDynamicDominantColor(
+    /* State warna dominan: hanya dibaca di leaf background di bawah
+       (fase draw), supaya tween 450ms tidak me-recompose seluruh Home
+       per frame (audit efisiensi #2). */
+    val dominantAmbientState = rememberDynamicDominantColor(
         imageUrl = ambientImageUrl,
         defaultColor = colors.card
     )
-    val topAmbientTint = remember(dominantAmbient, selectedGenre, colors.isDark, colors.card) {
-        val moodBoost = when (selectedGenre) {
-            "Feel good" -> Color(0xFF4C3A1E)
-            "Relax" -> Color(0xFF1D353A)
-            "Sad" -> Color(0xFF1E263B)
-            "Energize" -> Color(0xFF3F1F2B)
-            "Romance" -> Color(0xFF3A1F33)
-            "Focus" -> Color(0xFF202D2A)
-            "Workout" -> Color(0xFF3B241E)
-            else -> dominantAmbient
-        }
-        val blended = if (selectedGenre == "Semua") dominantAmbient else lerp(dominantAmbient, moodBoost, 0.35f)
-        blended.copy(alpha = if (colors.isDark) 0.20f else 0.08f)
-    }
 
     val onSmartItemTap: (Track, List<Track>) -> Unit = { item, sectionTracks ->
         if (item.isCollection || item.isArtistProfile) {
@@ -265,13 +260,30 @@ fun HomeScreen(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .background(
+                .dominantGradientBackground(dominantAmbientState) { dominantAmbient ->
+                    val moodBoost = when (selectedGenre) {
+                        "Feel good" -> Color(0xFF4C3A1E)
+                        "Relax" -> Color(0xFF1D353A)
+                        "Sad" -> Color(0xFF1E263B)
+                        "Energize" -> Color(0xFF3F1F2B)
+                        "Romance" -> Color(0xFF3A1F33)
+                        "Focus" -> Color(0xFF202D2A)
+                        "Workout" -> Color(0xFF3B241E)
+                        else -> dominantAmbient
+                    }
+                    val blended = if (selectedGenre == "Semua") {
+                        dominantAmbient
+                    } else {
+                        lerp(dominantAmbient, moodBoost, 0.35f)
+                    }
+                    val topAmbientTint =
+                        blended.copy(alpha = if (colors.isDark) 0.20f else 0.08f)
                     Brush.verticalGradient(
                         0.0f to topAmbientTint,
                         0.28f to colors.background,
                         1.0f to colors.background
                     )
-                )
+                }
                 .statusBarsPadding()
                 .padding(top = KuroSpacing.sm)
         ) {
@@ -469,7 +481,9 @@ fun HomeScreen(
                             itemsIndexed(genreTrackList, key = { idx, t -> "genre_${idx}_${t.id}" }, contentType = { _, _ -> "track" }) { _, track ->
                                 val isFav = track.id in favoriteIds
                                 TrackItem(
-                                    track = track.copy(isFavorite = isFav),
+                                    track = track,
+                                    isFavorite = isFav,
+                                    animateEqualizer = isPlaybackPlaying && !isPlayerExpanded,
                                     isPlaying = currentTrack?.id == track.id,
                                     isLoading = isLoadingTrack && currentTrack?.id == track.id,
                                     onClick = { onSmartItemTap(track, genreTrackList) },
@@ -596,7 +610,7 @@ fun HomeScreen(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 AsyncImage(
-                                    model = track.thumbnailUrlForDisplay(192),
+                                    model = track.artworkUrl(ArtworkBucket.SMALL),
                                     contentDescription = track.title,
                                     modifier = Modifier
                                         .size(38.dp)
@@ -778,6 +792,7 @@ fun AccountTopButton(
     /* Finding 43: avatar URLs are remote-supplied; only allowlisted
        https image hosts may be fetched. */
     val validatedAvatarUrl = ArtworkUrls.sanitizedRemoteArtworkUrl(account?.avatarUrl)
+        .artworkUrl(ArtworkBucket.SMALL)
     val showPhoto = account != null && validatedAvatarUrl != null && !avatarLoadFailed
     val initial = account?.name
         ?.takeIf { it.isNotBlank() && it != "YouTube User" }

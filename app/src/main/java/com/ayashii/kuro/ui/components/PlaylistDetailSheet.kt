@@ -69,10 +69,14 @@ import com.ayashii.kuro.R
 import com.ayashii.kuro.data.model.PlaylistBrowseDetails
 import com.ayashii.kuro.data.model.ArtworkUrls
 import com.ayashii.kuro.data.model.Track
+import com.ayashii.kuro.data.offline.OfflineMusicManager
 import com.ayashii.kuro.ui.theme.KuroAppTheme
 import com.ayashii.kuro.ui.theme.PureBlack
 import com.ayashii.kuro.ui.theme.PureWhite
 import com.ayashii.kuro.ui.theme.Typography
+import com.ayashii.kuro.ui.theme.ArtworkBucket
+import com.ayashii.kuro.ui.theme.artworkUrl
+import com.ayashii.kuro.ui.theme.dominantGradientBackground
 import com.ayashii.kuro.ui.theme.rememberDynamicDominantColor
 import com.ayashii.kuro.viewmodel.MusicViewModel
 
@@ -134,9 +138,12 @@ fun PlaylistDetailSheet(
         onDismiss()
     }
 
-    /* Playlist hero artwork is remote-supplied like track thumbnails. */
+    /* Playlist hero artwork is remote-supplied like track thumbnails.
+       Bucket LARGE untuk hero 196dp; URL mentah dari server bisa jauh
+       lebih besar dari itu (audit efisiensi #17). */
     val heroThumb = ArtworkUrls.sanitizedArtworkUrl(details.thumbnailUrl)
-        ?: details.tracks.firstOrNull()?.thumbnailUrlForDisplay(512).orEmpty()
+        .artworkUrl(ArtworkBucket.LARGE)
+        ?: details.tracks.firstOrNull()?.artworkUrl(ArtworkBucket.LARGE).orEmpty()
     /* The batch check mark is tied to live progress: it clears as soon as none
        of the queued tracks (nor any rejected one) are still pending, so a stuck
        tick can never outlive the download it represents. */
@@ -152,26 +159,26 @@ fun PlaylistDetailSheet(
             }
         }
     }
-    val dominant = rememberDynamicDominantColor(heroThumb, colors.card)
-    val topGlow = remember(dominant, colors.isDark, colors.background) {
-        androidx.compose.ui.graphics.lerp(
-            colors.background,
-            dominant,
-            if (colors.isDark) 0.34f else 0.16f
-        )
-    }
+    /* State warna dominan hanya dibaca di leaf background (fase draw),
+       bukan di composition sheet (audit efisiensi #2). */
+    val dominantState = rememberDynamicDominantColor(heroThumb, colors.card)
 
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(colors.background)
-            .background(
+            .dominantGradientBackground(dominantState) { dominant ->
+                val topGlow = androidx.compose.ui.graphics.lerp(
+                    colors.background,
+                    dominant,
+                    if (colors.isDark) 0.34f else 0.16f
+                )
                 Brush.verticalGradient(
                     0.0f to topGlow,
                     0.38f to colors.background,
                     1.0f to colors.background
                 )
-            )
+            }
     ) {
         Column(
             modifier = Modifier
@@ -314,9 +321,16 @@ fun PlaylistDetailSheet(
                                     .clickable(enabled = details.tracks.isNotEmpty()) {
                                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                         isBatchDownloading = true
-                                        details.tracks.take(25).forEach { t ->
-                                            viewModel.downloadTrack(t)
-                                        }
+                                        /* Batch entry point, not 25 single
+                                           downloads: OfflineMusicManager gates
+                                           resolve + transfer behind a
+                                           Semaphore(2) so the batch does not
+                                           compete with playback (efficiency
+                                           audit #6). Queued tracks keep their
+                                           progress entry, which the batch
+                                           check above watches. */
+                                        OfflineMusicManager.getInstance(context)
+                                            .downloadTracks(details.tracks.take(25))
                                     },
                                 contentAlignment = Alignment.Center
                             ) {
@@ -478,7 +492,7 @@ fun PlaylistDetailSheet(
                                 contentAlignment = Alignment.Center
                             ) {
                                 AsyncImage(
-                                    model = track.thumbnailUrlForDisplay(160),
+                                    model = track.artworkUrl(ArtworkBucket.SMALL),
                                     contentDescription = track.title,
                                     contentScale = ContentScale.Crop,
                                     modifier = Modifier.fillMaxSize()

@@ -29,7 +29,14 @@ class KuroDownloader private constructor(context: Context? = null) : Downloader(
         runCatching { client.cache?.evictAll() }
     }
 
-    private val client: OkHttpClient = HttpClientProvider.baseClient.newBuilder()
+    /* Volatile + swappable: an instance created cache-less via
+       getInstance() before any context was available (cold-start
+       service/widget race) must still gain its http_cache when
+       init(context) later runs, instead of staying cache-less for
+       the process lifetime. execute() captures the current client
+       in a local, so a swap never disturbs in-flight calls. */
+    @Volatile
+    private var client: OkHttpClient = HttpClientProvider.baseClient.newBuilder()
         .apply {
             context?.let { ctx ->
                 val cacheDir = File(ctx.cacheDir, "http_cache")
@@ -37,6 +44,21 @@ class KuroDownloader private constructor(context: Context? = null) : Downloader(
             }
         }
         .build()
+
+    @Volatile
+    private var hasHttpCache: Boolean = context != null
+
+    fun ensureHttpCache(context: Context) {
+        if (hasHttpCache) return
+        synchronized(this) {
+            if (hasHttpCache) return
+            val cacheDir = File(context.applicationContext.cacheDir, "http_cache")
+            client = client.newBuilder()
+                .cache(Cache(cacheDir, 30L * 1024 * 1024))
+                .build()
+            hasHttpCache = true
+        }
+    }
 
     override fun execute(request: Request): Response {
         /* execute() is a blocking network call; surface misuse on the main thread*/
@@ -107,7 +129,8 @@ class KuroDownloader private constructor(context: Context? = null) : Downloader(
 
         reqBuilder.method(httpMethod, requestBody)
 
-        return client.newCall(reqBuilder.build()).execute().use { response ->
+        val activeClient = client
+        return activeClient.newCall(reqBuilder.build()).execute().use { response ->
             val responseBody = readBodyCapped(response.body)
             val responseHeaders = response.headers.toMultimap()
             Response(
@@ -154,8 +177,16 @@ class KuroDownloader private constructor(context: Context? = null) : Downloader(
         private var instance: KuroDownloader? = null
 
         fun init(context: Context? = null): KuroDownloader {
-            return instance ?: synchronized(this) {
-                instance ?: KuroDownloader(context).also { instance = it }
+            val existing = instance
+            if (existing != null) {
+                /* A cache-less instance created before any context
+                   existed gains its http_cache now. */
+                if (context != null) existing.ensureHttpCache(context)
+                return existing
+            }
+            return synchronized(this) {
+                instance?.also { if (context != null) it.ensureHttpCache(context) }
+                    ?: KuroDownloader(context).also { instance = it }
             }
         }
 

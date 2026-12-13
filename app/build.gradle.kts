@@ -12,8 +12,8 @@ android {
         applicationId = "com.ayashii.kuro"
         minSdk = 26
         targetSdk = 34
-        versionCode = 80
-        versionName = "4.1.0"
+        versionCode = 81
+        versionName = "4.2.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -72,7 +72,14 @@ android {
     }
     packaging {
         jniLibs {
-            useLegacyPackaging = true
+            /* minSdk 26 (> 23, where extractNativeLibs=false became
+               available): store libkuro_core.so uncompressed + page-aligned
+               in the APK and dlopen it in place instead of extracting a
+               second copy to disk at install. Must stay in sync with
+               android:extractNativeLibs="false" in the manifest. Nothing
+               reads nativeLibraryDir, and KuroNativeCore already falls
+               back to Kotlin if loadLibrary ever fails. */
+            useLegacyPackaging = false
         }
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
@@ -108,7 +115,8 @@ dependencies {
     implementation("androidx.compose.material:material-icons-extended")
     /* Drag-to-reorder for LazyColumn (QueueBottomSheet); requires Compose 1.7+ (animateItem)*/
     implementation("sh.calvin.reorderable:reorderable:3.1.0")
-    implementation("androidx.navigation:navigation-compose:2.8.0")
+    /* navigation-compose removed: no NavHost/NavController anywhere in
+       app/src (navigation is the own ui/navigation/Screen enum + pager). */
 
     implementation("androidx.media3:media3-exoplayer:1.3.1")
     implementation("androidx.media3:media3-session:1.3.1")

@@ -5,7 +5,9 @@ import android.content.SharedPreferences
 import com.ayashii.kuro.data.model.Track
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -42,6 +44,34 @@ class PlaylistManager private constructor(context: Context) {
 
     private val _watchLaterTracks = MutableStateFlow<List<Track>>(emptyList())
     val watchLaterTracks: StateFlow<List<Track>> = _watchLaterTracks.asStateFlow()
+
+    /* Collection writes are coalesced per collection (efficiency audit
+       #13): a burst of mutations serializes only the latest snapshot once
+       per window and persists with apply(). commit() is reserved for the
+       logout/account-switch clear and the other-account purge on load,
+       which flush immediately so synced rows cannot resurrect. */
+    private val playlistsWriter = CoalescedSnapshotWriter<List<Playlist>>(
+        scope = ioScope,
+        serialize = ::serializePlaylists,
+        persist = { raw, commit ->
+            if (commit) {
+                prefs.edit().putString(KEY_PLAYLISTS, raw).commit()
+            } else {
+                prefs.edit().putString(KEY_PLAYLISTS, raw).apply()
+            }
+        }
+    )
+    private val watchLaterWriter = CoalescedSnapshotWriter<List<Track>>(
+        scope = ioScope,
+        serialize = ::serializeWatchLater,
+        persist = { raw, commit ->
+            if (commit) {
+                prefs.edit().putString(KEY_WATCH_LATER, raw).commit()
+            } else {
+                prefs.edit().putString(KEY_WATCH_LATER, raw).apply()
+            }
+        }
+    )
 
     init {
         ioScope.launch {
@@ -119,13 +149,20 @@ class PlaylistManager private constructor(context: Context) {
             _playlists.value = mergeInMemoryPlaylists(list)
             if (droppedOtherAccount) {
                 /* Purge the other account's rows from disk too, not just
-                   from memory. */
-                savePlaylists(_playlists.value)
+                   from memory. Flush immediately with commit: this is the
+                   same security boundary as the logout clear. */
+                savePlaylists(_playlists.value, flushCommit = true)
             }
         } catch (_: Exception) {
             quarantineCorruptValue(KEY_PLAYLISTS_BACKUP, raw)
             _playlists.value = mergeInMemoryPlaylists(emptyList())
         } finally {
+            /* A mutation made while this load was in flight scheduled a
+               coalesced write of its pre-load snapshot; point that pending
+               write at the merged list so it cannot persist the stale copy
+               over the playlists just read from disk. No-op when nothing is
+               pending (the common cold start writes nothing). */
+            playlistsWriter.replacePendingIfPresent(ArrayList(_playlists.value))
             _isLoaded.value = true
         }
     }
@@ -153,42 +190,50 @@ class PlaylistManager private constructor(context: Context) {
         com.ayashii.kuro.data.auth.AuthManager.getInstance().currentAccountFingerprint()
     }.getOrNull()
 
-    private fun savePlaylists(list: List<Playlist>) {
+    private fun savePlaylists(list: List<Playlist>, flushCommit: Boolean = false) {
         _playlists.value = list
         val snapshot = ArrayList(list)
-        ioScope.launch {
-            try {
-                val arr = JSONArray()
-                for (p in snapshot) {
-                    val pObj = JSONObject().apply {
-                        put("id", p.id)
-                        put("name", p.name)
-                        put("createdAt", p.createdAt)
-                        if (!p.remoteId.isNullOrBlank()) {
-                            put("remoteId", p.remoteId)
-                        }
-                        if (!p.ownerFingerprint.isNullOrBlank()) {
-                            put("ownerFingerprint", p.ownerFingerprint)
-                        }
-                        val tArr = JSONArray()
-                        for (t in p.tracks) {
-                            val tObj = JSONObject().apply {
-                                put("id", t.id)
-                                put("url", t.url)
-                                put("title", t.title)
-                                put("artist", t.artist)
-                                put("thumbnailUrl", t.thumbnailUrl)
-                                put("durationSeconds", t.durationSeconds)
-                            }
-                            tArr.put(tObj)
-                        }
-                        put("tracks", tArr)
-                    }
-                    arr.put(pObj)
-                }
-                prefs.edit().putString(KEY_PLAYLISTS, arr.toString()).commit()
-            } catch (_: Exception) {}
+        if (flushCommit) {
+            /* Logout / purge flush point: write now with commit, superseding
+               any coalesced snapshot that still contains synced rows. Runs
+               on ioScope like every other write, so callers on the main
+               thread never serialize the library inline. */
+            playlistsWriter.writeNow(snapshot, commit = true)
+        } else {
+            playlistsWriter.schedule(snapshot)
         }
+    }
+
+    private fun serializePlaylists(snapshot: List<Playlist>): String {
+        val arr = JSONArray()
+        for (p in snapshot) {
+            val pObj = JSONObject().apply {
+                put("id", p.id)
+                put("name", p.name)
+                put("createdAt", p.createdAt)
+                if (!p.remoteId.isNullOrBlank()) {
+                    put("remoteId", p.remoteId)
+                }
+                if (!p.ownerFingerprint.isNullOrBlank()) {
+                    put("ownerFingerprint", p.ownerFingerprint)
+                }
+                val tArr = JSONArray()
+                for (t in p.tracks) {
+                    val tObj = JSONObject().apply {
+                        put("id", t.id)
+                        put("url", t.url)
+                        put("title", t.title)
+                        put("artist", t.artist)
+                        put("thumbnailUrl", t.thumbnailUrl)
+                        put("durationSeconds", t.durationSeconds)
+                    }
+                    tArr.put(tObj)
+                }
+                put("tracks", tArr)
+            }
+            arr.put(pObj)
+        }
+        return arr.toString()
     }
 
     @Synchronized
@@ -215,29 +260,30 @@ class PlaylistManager private constructor(context: Context) {
             quarantineCorruptValue(KEY_WATCH_LATER_BACKUP, raw)
             _watchLaterTracks.value = emptyList()
         }
+        /* Same stale-snapshot guard as loadPlaylists. */
+        watchLaterWriter.replacePendingIfPresent(ArrayList(_watchLaterTracks.value))
     }
 
     private fun saveWatchLater(list: List<Track>) {
         _watchLaterTracks.value = list
-        val snapshot = ArrayList(list)
-        ioScope.launch {
-            try {
-                val arr = JSONArray()
-                for (t in snapshot) {
-                    arr.put(
-                        JSONObject().apply {
-                            put("id", t.id)
-                            put("url", t.url)
-                            put("title", t.title)
-                            put("artist", t.artist)
-                            put("thumbnailUrl", t.thumbnailUrl)
-                            put("durationSeconds", t.durationSeconds)
-                        }
-                    )
+        watchLaterWriter.schedule(ArrayList(list))
+    }
+
+    private fun serializeWatchLater(snapshot: List<Track>): String {
+        val arr = JSONArray()
+        for (t in snapshot) {
+            arr.put(
+                JSONObject().apply {
+                    put("id", t.id)
+                    put("url", t.url)
+                    put("title", t.title)
+                    put("artist", t.artist)
+                    put("thumbnailUrl", t.thumbnailUrl)
+                    put("durationSeconds", t.durationSeconds)
                 }
-                prefs.edit().putString(KEY_WATCH_LATER, arr.toString()).commit()
-            } catch (_: Exception) {}
+            )
         }
+        return arr.toString()
     }
 
     @Synchronized
@@ -295,14 +341,15 @@ class PlaylistManager private constructor(context: Context) {
     }
 
     /* Logout / account switch: drop every synced playlist. Local playlists
-       the user created on this device and Watch Later stay. The write is
-       queued on the same single-thread scope as all other saves, so an
-       earlier queued upsert cannot resurrect synced rows after the clear. */
+       the user created on this device and Watch Later stay. This is a flush
+       point: the filtered list is written immediately with commit(),
+       superseding any coalesced snapshot still holding synced rows, so an
+       earlier mutation cannot resurrect them after the clear. */
     @Synchronized
     fun clearSyncedPlaylists() {
         val current = _playlists.value.filter { it.remoteId.isNullOrBlank() }
         if (current.size != _playlists.value.size) {
-            savePlaylists(current)
+            savePlaylists(current, flushCommit = true)
         }
     }
 
@@ -429,5 +476,82 @@ class PlaylistManager private constructor(context: Context) {
                 INSTANCE ?: PlaylistManager(context.applicationContext).also { INSTANCE = it }
             }
         }
+    }
+}
+
+/* Coalescing snapshot writer (efficiency audit #13): bursts of mutations to
+   one collection serialize and persist only the latest snapshot, once per
+   [COALESCE_DELAY_MS] window measured from the first pending mutation, so
+   staleness is bounded by the window instead of growing with the burst.
+   Ordinary writes use apply(); commit is reserved for flush points the
+   caller marks (logout / security clears).
+   A generation counter guards ordering: writeNow bumps it, so a delayed
+   writer holding an older snapshot can never overwrite a newer immediate
+   write (e.g. resurrect rows a logout clear just removed). */
+private class CoalescedSnapshotWriter<T>(
+    private val scope: CoroutineScope,
+    private val serialize: (T) -> String,
+    private val persist: (raw: String, commit: Boolean) -> Unit
+) {
+    private val lock = Any()
+    private var pending: T? = null
+    private var job: Job? = null
+    private var generation = 0L
+
+    fun schedule(snapshot: T) {
+        synchronized(lock) {
+            pending = snapshot
+            if (job?.isActive == true) return
+            val gen = generation
+            job = scope.launch {
+                delay(COALESCE_DELAY_MS)
+                val latest: T
+                synchronized(lock) {
+                    if (gen != generation) return@launch
+                    latest = pending ?: return@launch
+                    pending = null
+                    job = null
+                }
+                writeIfCurrent(latest, gen, commit = false)
+            }
+        }
+    }
+
+    /* Swap the pending snapshot without scheduling a new write; used after
+       the initial disk load merges in-memory mutations. */
+    fun replacePendingIfPresent(snapshot: T) {
+        synchronized(lock) {
+            if (pending != null) pending = snapshot
+        }
+    }
+
+    /* Immediate write on the writer scope, superseding any pending
+       coalesced snapshot. */
+    fun writeNow(snapshot: T, commit: Boolean) {
+        val gen: Long
+        synchronized(lock) {
+            generation++
+            gen = generation
+            pending = null
+            job?.cancel()
+            job = null
+        }
+        scope.launch { writeIfCurrent(snapshot, gen, commit) }
+    }
+
+    private fun writeIfCurrent(snapshot: T, gen: Long, commit: Boolean) {
+        val raw = runCatching { serialize(snapshot) }.getOrNull() ?: return
+        synchronized(lock) {
+            if (gen != generation) return
+            /* persist() under the lock keeps check-and-write atomic against
+               a concurrent superseding write; apply() is a memory update
+               plus a queued disk write, and commit() only happens on the
+               rare flush paths. */
+            runCatching { persist(raw, commit) }
+        }
+    }
+
+    companion object {
+        private const val COALESCE_DELAY_MS = 500L
     }
 }

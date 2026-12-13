@@ -57,7 +57,9 @@ import com.ayashii.kuro.R
 import com.ayashii.kuro.data.auth.AuthManager
 import com.ayashii.kuro.data.auth.UserAccount
 import com.ayashii.kuro.data.model.ArtworkUrls
+import com.ayashii.kuro.ui.theme.ArtworkBucket
 import com.ayashii.kuro.ui.theme.KuroAppTheme
+import com.ayashii.kuro.ui.theme.artworkUrl
 import com.ayashii.kuro.ui.theme.Typography
 import com.ayashii.kuro.viewmodel.MusicViewModel
 
@@ -128,6 +130,7 @@ fun ProfileMenuSheet(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     val validatedAvatarUrl = ArtworkUrls.sanitizedRemoteArtworkUrl(account?.avatarUrl)
+                        .artworkUrl(ArtworkBucket.SMALL)
                     if (account != null && validatedAvatarUrl != null && !avatarError) {
                         AsyncImage(
                             model = validatedAvatarUrl,
@@ -394,7 +397,7 @@ fun ProfileMenuSheet(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 AsyncImage(
-                                    model = track.thumbnailUrlForDisplay(192),
+                                    model = track.artworkUrl(ArtworkBucket.SMALL),
                                     contentDescription = track.title,
                                     modifier = Modifier
                                         .size(38.dp)

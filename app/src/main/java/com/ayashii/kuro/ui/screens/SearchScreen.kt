@@ -24,6 +24,9 @@ import com.ayashii.kuro.ui.theme.Gray600
 import com.ayashii.kuro.ui.theme.KuroRadius
 import com.ayashii.kuro.ui.theme.KuroSpacing
 import com.ayashii.kuro.ui.theme.PureWhite
+import com.ayashii.kuro.ui.theme.ArtworkBucket
+import com.ayashii.kuro.ui.theme.artworkUrl
+import com.ayashii.kuro.ui.theme.dominantGradientBackground
 import com.ayashii.kuro.ui.theme.rememberDynamicDominantColor
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
@@ -220,7 +223,9 @@ fun SearchScreen(
         try {
             delay(360)
             if (lastTypedQuery == searchQuery) {
-                viewModel.searchWithFilter(searchQuery, filter)
+                /* Automatic follow-up, not a user action: the only
+                   search the ViewModel's settle gate may defer. */
+                viewModel.searchWithFilter(searchQuery, filter, userInitiated = false)
             }
         } finally {
             /* Also runs on cancellation when the query changes mid-debounce, so
@@ -543,6 +548,7 @@ fun SearchScreen(
                                         modifier = Modifier
                                             .clickable {
                                                 selectedFilterChip = chip
+                                                lastTypedQuery = null
                                                 focusManager.clearFocus()
                                                 keyboardController?.hide()
                                                 viewModel.searchWithFilter(searchQuery, chip)
@@ -743,7 +749,7 @@ fun SearchScreen(
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
                                         AsyncImage(
-                                            model = track.thumbnailUrlForDisplay(160),
+                                            model = track.artworkUrl(ArtworkBucket.SMALL),
                                             contentDescription = track.title,
                                             modifier = Modifier
                                                 .size(52.dp)
@@ -1298,11 +1304,12 @@ private fun YtmTopResultCard(
     onMoreClick: () -> Unit
 ) {
     val colors = KuroAppTheme.colors
-    val dominant = rememberDynamicDominantColor(track.thumbnailUrlForDisplay(256), colors.card)
-    val cardGradient = remember(dominant, colors.card, colors.isDark) {
-        val tint = lerp(colors.card, dominant, if (colors.isDark) 0.28f else 0.14f)
-        Brush.verticalGradient(listOf(tint, colors.card))
-    }
+    /* State warna dominan hanya dibaca di leaf background kartu (fase
+       draw), bukan di composition kartu (audit efisiensi #2). */
+    val dominantState = rememberDynamicDominantColor(
+        track.artworkUrl(ArtworkBucket.SMALL),
+        colors.card
+    )
     val thumbShape = if (track.isArtistProfile) CircleShape else RoundedCornerShape(12.dp)
 
     Column(
@@ -1310,7 +1317,10 @@ private fun YtmTopResultCard(
             .fillMaxWidth()
             .padding(horizontal = 16.dp, vertical = 8.dp)
             .clip(RoundedCornerShape(12.dp))
-            .background(cardGradient)
+            .dominantGradientBackground(dominantState) { dominant ->
+                val tint = lerp(colors.card, dominant, if (colors.isDark) 0.28f else 0.14f)
+                Brush.verticalGradient(listOf(tint, colors.card))
+            }
             .border(1.dp, colors.border.copy(alpha = 0.55f), RoundedCornerShape(12.dp))
             .clickable(onClick = onPlayClick)
             .padding(KuroSpacing.lg)
@@ -1326,7 +1336,7 @@ private fun YtmTopResultCard(
             verticalAlignment = Alignment.CenterVertically
         ) {
             AsyncImage(
-                model = track.thumbnailUrlForDisplay(256),
+                model = track.artworkUrl(ArtworkBucket.SMALL),
                 contentDescription = track.title,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier

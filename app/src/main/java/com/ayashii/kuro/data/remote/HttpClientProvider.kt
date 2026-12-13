@@ -1,6 +1,10 @@
 package com.ayashii.kuro.data.remote
 
 import com.ayashii.kuro.data.auth.AuthManager
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+import kotlinx.coroutines.suspendCancellableCoroutine
+import okhttp3.Call
 import okhttp3.ConnectionPool
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
@@ -45,6 +49,36 @@ fun ResponseBody?.readStringCapped(maxBytes: Long): String? {
     val charset = contentType()?.charset(Charsets.UTF_8) ?: Charsets.UTF_8
     return String(out.toByteArray(), charset)
 }
+
+/* Blocking execute() bound to coroutine cancellation (efficiency #3):
+   cancelling the calling job cancels the OkHttp Call, so a superseded
+   search/suggestion request stops using the network and its IO thread
+   instead of running to completion and being discarded. The call still
+   blocks the current (IO) thread while in flight. Callers must let
+   CancellationException propagate instead of catching it as a fetch
+   failure. */
+suspend fun Call.executeCancellable(): okhttp3.Response =
+    suspendCancellableCoroutine { continuation ->
+        continuation.invokeOnCancellation { cancel() }
+        try {
+            val response = execute()
+            if (continuation.isActive) {
+                continuation.resume(response)
+            } else {
+                /* Cancelled in the race window after execute() returned:
+                   nobody will read this response, so close it instead of
+                   leaking the connection. */
+                response.close()
+            }
+        } catch (e: Exception) {
+            /* When the job was cancelled, execute() throws IOException
+               ("Canceled") and the continuation is already cancelled;
+               resuming it would be a no-op, so only report real failures. */
+            if (continuation.isActive) {
+                continuation.resumeWithException(e)
+            }
+        }
+    }
 
 object HttpClientProvider {
 

@@ -385,21 +385,23 @@ fun MainAppScreen(viewModel: MusicViewModel, onPageChanged: (Int) -> Unit = {}) 
                             animationSpec = tween(240, easing = KuroFlowEngine.EmphasizedDecelerate),
                             label = "nav_pill_color"
                         )
-                        val livePage = (pagerState.currentPage + pagerState.currentPageOffsetFraction)
-                            .coerceIn(0f, (navItems.size - 1).toFloat())
-                        val animatedPage by animateFloatAsState(
-                            targetValue = livePage,
-                            animationSpec = tween(260, easing = KuroFlowEngine.EmphasizedDecelerate),
-                            label = "nav_pill_page"
-                        )
-
-                        /* ColorOS 17-style Floating Island sliding active pill*/
+                        /* ColorOS 17-style Floating Island sliding active pill.
+                           Offset pager dibaca hanya di fase layer: sebelumnya
+                           livePage dibaca di composition + dikejar
+                           animateFloatAsState, jadi seluruh navbar
+                           me-recompose per frame selama swipe halaman
+                           (audit efisiensi #18). Pill sekarang mengikuti
+                           pager 1:1, termasuk animasi animateScrollToPage
+                           saat tab diketuk. */
                         Box(
                             modifier = Modifier
                                 .width(tabWidthDp)
                                 .fillMaxHeight()
                                 .graphicsLayer {
-                                    translationX = animatedPage * tabWidthPx
+                                    val livePage = (pagerState.currentPage +
+                                        pagerState.currentPageOffsetFraction)
+                                        .coerceIn(0f, (navItems.size - 1).toFloat())
+                                    translationX = livePage * tabWidthPx
                                 }
                                 .padding(horizontal = KuroSpacing.xs, vertical = KuroSpacing.xxs)
                                 .clip(RoundedCornerShape(KuroRadius.xxl))

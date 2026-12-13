@@ -74,7 +74,9 @@ import com.ayashii.kuro.data.model.Track
 import com.ayashii.kuro.ui.motion.KuroFlowEngine
 import com.ayashii.kuro.ui.motion.KuroMotion
 import com.ayashii.kuro.ui.motion.rememberKuroHaptics
+import com.ayashii.kuro.ui.theme.ArtworkBucket
 import com.ayashii.kuro.ui.theme.KuroAppTheme
+import com.ayashii.kuro.ui.theme.artworkUrl
 import com.ayashii.kuro.ui.theme.Typography
 import com.ayashii.kuro.ui.theme.UbuntuMonoFontFamily
 import kotlinx.coroutines.launch
@@ -119,6 +121,15 @@ internal fun rememberReducedMotion(): Boolean {
 fun TrackItem(
     track: Track,
     isPlaying: Boolean,
+    /* Favorit diteruskan terpisah supaya pemanggil tidak perlu
+       track.copy(isFavorite = ...) per item lazy: Track yang sama
+       (stabil/@Immutable) membuat baris bisa di-skip saat recompose
+       (audit efisiensi #18). */
+    isFavorite: Boolean = track.isFavorite,
+    /* Equalizer hanya beranimasi saat lagu benar-benar berbunyi dan
+       baris terlihat; saat pause barnya statis. isPlaying di sini
+       berarti "lagu saat ini", bukan keadaan putar. */
+    animateEqualizer: Boolean = true,
     isLoading: Boolean = false,
     onClick: () -> Unit,
     onFavoriteClick: () -> Unit,
@@ -164,7 +175,7 @@ fun TrackItem(
         ImageRequest.Builder(context)
             /* Finding 42: validated artwork URL + explicit decode bound
                for this small slot. */
-            .data(ArtworkUrls.sanitizedArtworkUrl(track.thumbnailUrlForDisplay(160)))
+            .data(ArtworkUrls.sanitizedArtworkUrl(track.artworkUrl(ArtworkBucket.SMALL)))
             .size(160, 160)
             .crossfade(false)
             .build()
@@ -378,7 +389,7 @@ fun TrackItem(
                             .background(Color.Black.copy(alpha = 0.5f), RoundedCornerShape(8.dp)),
                         contentAlignment = Alignment.Center
                     ) {
-                        EqualizerAnimation()
+                        EqualizerAnimation(active = animateEqualizer)
                     }
                 }
             }
@@ -432,12 +443,12 @@ fun TrackItem(
                 contentAlignment = Alignment.Center
             ) {
                 val favTint by animateColorAsState(
-                    targetValue = if (track.isFavorite) colors.favorite else colors.textMuted,
+                    targetValue = if (isFavorite) colors.favorite else colors.textMuted,
                     animationSpec = tween(durationMillis = 150),
                     label = "track_fav_tint"
                 )
                 AnimatedContent(
-                    targetState = track.isFavorite,
+                    targetState = isFavorite,
                     transitionSpec = {
                         (scaleIn(initialScale = 0.6f, animationSpec = KuroFlowEngine.elasticSpring()) + fadeIn(tween(150)))
                             .togetherWith(scaleOut(targetScale = 0.6f, animationSpec = tween(150)) + fadeOut(tween(150)))
@@ -490,21 +501,28 @@ fun TrackItem(
 }
 
 @Composable
-fun EqualizerAnimation() {
+fun EqualizerAnimation(active: Boolean = true) {
     val colors = KuroAppTheme.colors
 
-    /* Infinite transitions stop automatically when this composable leaves composition*/
-    /* (it is only composed while the row is actually "playing"), so no manual*/
-    /* Activity-lifecycle observer or while(true) coroutine is needed.*/
-    val phase by rememberInfiniteTransition(label = "equalizer_phase").animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 900),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "equalizer_phase_value"
-    )
+    /* Infinite transitions stop automatically when this composable leaves composition
+       (it is only composed while the row is the current track), so no manual
+       Activity-lifecycle observer or while(true) coroutine is needed. Saat
+       pause/tertutup (active=false) transisinya tidak dibuat sama sekali
+       dan bar digambar statis; phase dibaca di fase layer, jadi animasi
+       tidak me-recompose baris per frame (audit efisiensi #18). */
+    val phaseState = if (active) {
+        rememberInfiniteTransition(label = "equalizer_phase").animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 900),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "equalizer_phase_value"
+        )
+    } else {
+        null
+    }
 
     Row(
         horizontalArrangement = Arrangement.spacedBy(2.dp),
@@ -516,6 +534,7 @@ fun EqualizerAnimation() {
                 .width(3.dp)
                 .height(18.dp)
                 .graphicsLayer {
+                    val phase = phaseState?.value ?: 0.35f
                     scaleY = 0.2f + phase * 0.7f
                     transformOrigin = TransformOrigin(0.5f, 1f)
                 }
@@ -526,6 +545,7 @@ fun EqualizerAnimation() {
                 .width(3.dp)
                 .height(18.dp)
                 .graphicsLayer {
+                    val phase = phaseState?.value ?: 0.35f
                     scaleY = 0.9f - phase * 0.6f
                     transformOrigin = TransformOrigin(0.5f, 1f)
                 }
@@ -536,6 +556,7 @@ fun EqualizerAnimation() {
                 .width(3.dp)
                 .height(18.dp)
                 .graphicsLayer {
+                    val phase = phaseState?.value ?: 0.35f
                     scaleY = 0.4f + abs(sin(phase * PI)).toFloat() * 0.6f
                     transformOrigin = TransformOrigin(0.5f, 1f)
                 }

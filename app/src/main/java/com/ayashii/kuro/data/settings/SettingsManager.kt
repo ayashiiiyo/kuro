@@ -376,22 +376,39 @@ class SettingsManager private constructor(private val context: Context) {
         }
     }
 
+    /* Efficiency #10: every cache directory the app creates, in one
+       place so size and clear can never drift apart again. This now
+       includes exo_stream_cache (the largest, up to 128 MB) and the
+       current lyrics_cache_v9 plus all older lyrics versions, which
+       the old lists missed. http_cache/image_cache are owned by
+       OkHttp/Coil: they count toward size, but clearing goes through
+       their own APIs below instead of deleting files under an open
+       cache. */
+    private fun cacheDirs(includeManaged: Boolean): List<File> {
+        val names = mutableListOf(
+            "exo_stream_cache",
+            "lyrics_cache_v9",
+            "lyrics_cache_v8",
+            "lyrics_cache_v7",
+            "lyrics_cache_v6",
+            "lyrics_cache_v5",
+            "lyrics_cache_v4",
+            "lyrics_cache_v3",
+            "lyrics_cache_v2",
+            "lyrics_cache_v1",
+            "lyrics_cache"
+        )
+        if (includeManaged) {
+            names.add("http_cache")
+            names.add("image_cache")
+        }
+        return names.map { File(context.cacheDir, it) }
+    }
+
     fun getCacheSizeBytes(): Long {
         var total = 0L
         try {
-            val cacheDirs = listOf(
-                File(context.cacheDir, "lyrics_cache_v8"),
-                File(context.cacheDir, "lyrics_cache_v7"),
-                File(context.cacheDir, "lyrics_cache_v6"),
-                File(context.cacheDir, "lyrics_cache_v5"),
-                File(context.cacheDir, "lyrics_cache_v4"),
-                File(context.cacheDir, "lyrics_cache_v3"),
-                File(context.cacheDir, "lyrics_cache_v2"),
-                File(context.cacheDir, "lyrics_cache"),
-                File(context.cacheDir, "http_cache"),
-                File(context.cacheDir, "image_cache")
-            )
-            cacheDirs.forEach { dir ->
+            cacheDirs(includeManaged = true).forEach { dir ->
                 if (dir.exists()) {
                     total += calculateDirSize(dir)
                 }
@@ -423,38 +440,7 @@ class SettingsManager private constructor(private val context: Context) {
     }
 
     suspend fun clearCacheAsync(): Boolean = withContext(Dispatchers.IO) {
-        try {
-            val cacheDirs = listOf(
-                File(context.cacheDir, "lyrics_cache_v8"),
-                File(context.cacheDir, "lyrics_cache_v7"),
-                File(context.cacheDir, "lyrics_cache_v6"),
-                File(context.cacheDir, "lyrics_cache_v5"),
-                File(context.cacheDir, "lyrics_cache_v4"),
-                File(context.cacheDir, "lyrics_cache_v3"),
-                File(context.cacheDir, "lyrics_cache_v2"),
-                File(context.cacheDir, "lyrics_cache")
-            )
-            cacheDirs.forEach { dir ->
-                if (dir.exists()) {
-                    dir.listFiles()?.forEach { file ->
-                        if (file.name != "journal" && !file.name.endsWith(".lock")) {
-                            file.deleteRecursively()
-                        }
-                    }
-                }
-            }
-            runCatching {
-                val loader = coil.Coil.imageLoader(context)
-                loader.memoryCache?.clear()
-                loader.diskCache?.clear()
-            }
-            runCatching {
-                com.ayashii.kuro.data.remote.KuroDownloader.getInstance().clearHttpCache()
-            }
-            true
-        } catch (_: Exception) {
-            false
-        }
+        clearCacheInternal()
     }
 
     fun clearCache(): Boolean {
@@ -464,18 +450,17 @@ class SettingsManager private constructor(private val context: Context) {
         if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
             android.util.Log.w("SettingsManager", "clearCache() called on main thread; prefer clearCacheAsync()")
         }
+        return clearCacheInternal()
+    }
+
+    private fun clearCacheInternal(): Boolean {
         return try {
-            val cacheDirs = listOf(
-                File(context.cacheDir, "lyrics_cache_v8"),
-                File(context.cacheDir, "lyrics_cache_v7"),
-                File(context.cacheDir, "lyrics_cache_v6"),
-                File(context.cacheDir, "lyrics_cache_v5"),
-                File(context.cacheDir, "lyrics_cache_v4"),
-                File(context.cacheDir, "lyrics_cache_v3"),
-                File(context.cacheDir, "lyrics_cache_v2"),
-                File(context.cacheDir, "lyrics_cache")
-            )
-            cacheDirs.forEach { dir ->
+            /* Contents only, journal/lock files preserved: exo_stream_cache
+               may still be open in PlaybackService's SimpleCache, and
+               deleting its journal under it would corrupt the index.
+               Span files removed under the open cache surface as cache
+               misses (FLAG_IGNORE_CACHE_ON_ERROR), not playback errors. */
+            cacheDirs(includeManaged = false).forEach { dir ->
                 if (dir.exists()) {
                     dir.listFiles()?.forEach { file ->
                         if (file.name != "journal" && !file.name.endsWith(".lock")) {
@@ -490,7 +475,17 @@ class SettingsManager private constructor(private val context: Context) {
                 loader.diskCache?.clear()
             }
             runCatching {
-                com.ayashii.kuro.data.remote.KuroDownloader.getInstance().clearHttpCache()
+                /* Ensure extractor init first: calling
+                   KuroDownloader.getInstance() before KuroApp's init
+                   thread ran used to create the cache-less instance
+                   and lock http_cache out for the process lifetime.
+                   ensureNewPipeInitialized waits for (or performs)
+                   that init with a context, so the downloader being
+                   cleared always has its cache attached. */
+                com.ayashii.kuro.KuroApp.ensureNewPipeInitialized(context)
+                com.ayashii.kuro.data.remote.KuroDownloader
+                    .init(context)
+                    .clearHttpCache()
             }
             true
         } catch (_: Exception) {

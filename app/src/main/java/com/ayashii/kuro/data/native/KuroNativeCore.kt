@@ -182,24 +182,38 @@ object KuroNativeCore {
         }
     }
 
+    /* The free DeepL oneshot endpoint is case-sensitive: it expects
+       BCP-47-style codes ("id", "ja", "zh-Hans", "pt-BR") and silently
+       answers in English for uppercase codes ("ID"). Normalize here so
+       both the native payload builder and the Kotlin fallback agree. */
+    private fun normalizeDeepLTargetLang(targetLang: String): String {
+        return when (targetLang.trim().lowercase()) {
+            "in", "id" -> "id"
+            "zh", "zh-hans" -> "zh-Hans"
+            "pt", "pt-br" -> "pt-BR"
+            else -> targetLang.trim().lowercase()
+        }
+    }
+
     fun buildDeepLRequestPayload(lines: List<String>, targetLang: String): String {
+        val normalizedLang = normalizeDeepLTargetLang(targetLang)
         if (!isLoaded) {
             val arr = JSONArray()
             lines.forEach { arr.put(it) }
             val obj = JSONObject()
             obj.put("text", arr)
-            obj.put("target_lang", targetLang)
+            obj.put("target_lang", normalizedLang)
             return obj.toString()
         }
         return try {
             val linesJson = JSONArray(lines).toString()
-            buildDeepLPayload(linesJson, targetLang)
+            buildDeepLPayload(linesJson, normalizedLang)
         } catch (e: Throwable) {
             val arr = JSONArray()
             lines.forEach { arr.put(it) }
             val obj = JSONObject()
             obj.put("text", arr)
-            obj.put("target_lang", targetLang)
+            obj.put("target_lang", normalizedLang)
             obj.toString()
         }
     }

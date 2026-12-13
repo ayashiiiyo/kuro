@@ -54,6 +54,10 @@ import com.ayashii.kuro.ui.components.TrackOptionsBottomSheet
 import com.ayashii.kuro.ui.components.rememberReducedMotion
 import com.ayashii.kuro.ui.theme.KuroAppTheme
 import com.ayashii.kuro.ui.theme.Typography
+import com.ayashii.kuro.ui.theme.ArtworkBucket
+import com.ayashii.kuro.ui.theme.artworkUrl
+import com.ayashii.kuro.ui.theme.dominantBorder
+import com.ayashii.kuro.ui.theme.dominantGradientBackground
 import com.ayashii.kuro.ui.theme.rememberDynamicDominantColor
 import com.ayashii.kuro.viewmodel.MusicViewModel
 
@@ -67,6 +71,7 @@ fun VibeScreen(
     val trendingTracks by viewModel.trendingTracks.collectAsState()
     val favorites by viewModel.favorites.collectAsState()
     val currentTrack by viewModel.currentTrack.collectAsState()
+    val isPlaybackPlaying by viewModel.isPlaying.collectAsState()
     val isLoadingTrack by viewModel.isLoadingTrack.collectAsState()
     val isPlayerExpanded by viewModel.isPlayerExpanded.collectAsState()
     val genreTracks by viewModel.genreTracks.collectAsState()
@@ -99,9 +104,11 @@ fun VibeScreen(
         stringResource(R.string.vibe_mood_energy) to "Upbeat Energy Hits"
     )
 
-    val seedArtwork = currentTrack?.thumbnailUrlForDisplay(512)
-        ?: favorites.firstOrNull()?.thumbnailUrlForDisplay(512)
-    val dominantColor = rememberDynamicDominantColor(seedArtwork)
+    val seedArtwork = currentTrack?.artworkUrl(ArtworkBucket.SMALL)
+        ?: favorites.firstOrNull()?.artworkUrl(ArtworkBucket.SMALL)
+    /* State warna dominan hanya dibaca di leaf hero card (fase draw),
+       bukan di composition layar (audit efisiensi #2). */
+    val dominantColorState = rememberDynamicDominantColor(seedArtwork)
 
     val moodUsesGenre = selectedMoodIndex in 2..4
     /* While a genre/mood fetch is in flight the pool stays on the trending
@@ -221,25 +228,26 @@ fun VibeScreen(
         }
 
         item(key = "vibe_hero_card") {
-            val heroGradient = remember(dominantColor, colors.card, colors.isDark) {
-                Brush.linearGradient(
-                    listOf(
-                        androidx.compose.ui.graphics.lerp(colors.card, dominantColor, if (colors.isDark) 0.36f else 0.18f),
-                        colors.card
-                    )
-                )
-            }
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp)
                     .clip(RoundedCornerShape(16.dp))
-                    .background(heroGradient)
-                    .border(
-                        1.dp,
-                        androidx.compose.ui.graphics.lerp(colors.border, dominantColor, 0.4f),
-                        RoundedCornerShape(16.dp)
-                    )
+                    .dominantGradientBackground(dominantColorState) { dominantColor ->
+                        Brush.linearGradient(
+                            listOf(
+                                androidx.compose.ui.graphics.lerp(
+                                    colors.card,
+                                    dominantColor,
+                                    if (colors.isDark) 0.36f else 0.18f
+                                ),
+                                colors.card
+                            )
+                        )
+                    }
+                    .dominantBorder(dominantColorState, 1.dp, 16.dp) { dominantColor ->
+                        androidx.compose.ui.graphics.lerp(colors.border, dominantColor, 0.4f)
+                    }
                     .clickable {
                         if (candidatePool.isNotEmpty()) {
                             viewModel.playTrack(candidatePool.first(), candidatePool)
@@ -363,7 +371,9 @@ fun VibeScreen(
             itemsIndexed(candidatePool.take(15), key = { idx, t -> "vibe_track_${idx}_${t.id}" }, contentType = { _, _ -> "track" }) { _, track ->
                 val isFav = track.id in favoriteIds
                 TrackItem(
-                    track = track.copy(isFavorite = isFav),
+                    track = track,
+                    isFavorite = isFav,
+                    animateEqualizer = isPlaybackPlaying && !isPlayerExpanded,
                     isPlaying = currentTrack?.id == track.id,
                     isLoading = isLoadingTrack && currentTrack?.id == track.id,
                     onClick = { viewModel.playTrack(track, candidatePool) },
