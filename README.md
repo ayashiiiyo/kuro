@@ -99,14 +99,15 @@ Vibe. Datanya tidak dikirim ke server mana pun.
 Dua widget home screen, keduanya mengikuti lagu yang sedang diputar dengan
 progress yang bergerak tiap detik:
 
-- **Compact (4×2)** — artwork lagu jadi background penuh dengan scrim gelap,
-  judul dan artis di atasnya, progress bar bergelombang dengan waktu
-  berjalan/total, serta tombol favorite, prev, play/pause, next, dan repeat.
-- **Square (2×2)** — kartu ringkas dengan artwork, progress, dan kontrol
-  dasar.
+- **Compact (4×2)** — artwork kecil persegi membulat, judul dan artis di
+  sampingnya, progress tipis dengan waktu berjalan dan sisa waktu, serta
+  tombol favorite, prev, play/pause, next, dan repeat.
+- **Large (4×3)** — artwork besar di kiri, judul dan artis, progress,
+  kontrol besar, repeat, dan tombol volume turun/naik yang berfungsi.
 
-> Widget compact yang sudah terpasang di ukuran lama mungkin perlu di-resize
-> ke 4×2 atau dipasang ulang agar proporsinya pas.
+> Widget yang sudah terpasang di ukuran lama mungkin perlu di-resize atau
+> dipasang ulang agar proporsinya pas; widget large lama yang masih 2×2
+> sementara tampil dalam layout compact sampai di-resize.
 
 ---
 
