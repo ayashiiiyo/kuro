@@ -1,4 +1,12 @@
 import java.util.Base64
+import org.gradle.api.DefaultTask
+import org.gradle.api.file.DirectoryProperty
+import org.gradle.api.tasks.CacheableTask
+import org.gradle.api.tasks.InputDirectory
+import org.gradle.api.tasks.OutputDirectory
+import org.gradle.api.tasks.PathSensitive
+import org.gradle.api.tasks.PathSensitivity
+import org.gradle.api.tasks.TaskAction
 
 plugins {
     id("com.android.application")
@@ -14,15 +22,22 @@ plugins {
    pushes) and are decoded into a generated drawable-nodpi resource
    directory at build time. */
 val widgetPreviewSourceDir = layout.projectDirectory.dir("src/main/widget-previews")
-val widgetPreviewResDir = layout.buildDirectory.dir("generated/widgetPreviews/res")
-val generateWidgetPreviews by tasks.registering {
-    inputs.dir(widgetPreviewSourceDir)
-    outputs.dir(widgetPreviewResDir)
-    doLast {
-        val outDir = widgetPreviewResDir.get().asFile.resolve("drawable-nodpi")
+
+@CacheableTask
+abstract class GenerateWidgetPreviewsTask : DefaultTask() {
+    @get:InputDirectory
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val inputDirectory: DirectoryProperty
+
+    @get:OutputDirectory
+    abstract val outputDirectory: DirectoryProperty
+
+    @TaskAction
+    fun generate() {
+        val outDir = outputDirectory.get().asFile.resolve("drawable-nodpi")
         outDir.deleteRecursively()
         outDir.mkdirs()
-        widgetPreviewSourceDir.asFile.listFiles { f -> f.name.endsWith(".png.b64") }
+        inputDirectory.get().asFile.listFiles { f -> f.name.endsWith(".png.b64") }
             ?.forEach { encoded ->
                 val pngName = encoded.name.removeSuffix(".b64")
                 val bytes = Base64.getMimeDecoder()
@@ -31,11 +46,27 @@ val generateWidgetPreviews by tasks.registering {
             }
     }
 }
-tasks.configureEach {
-    if (name.contains("Resources") || name.startsWith("package") ||
-        name.startsWith("lint")
-    ) {
-        dependsOn(generateWidgetPreviews)
+
+/* Register the generated res directory through the variant API so AGP
+   wires the task dependency into every consumer (map*SourceSetPaths,
+   merge*Resources, process*Resources, lint, ...). Adding the directory
+   via sourceSets res.srcDir instead leaves those tasks without an
+   explicit or implicit dependency and Gradle fails the build. */
+androidComponents {
+    onVariants { variant ->
+        val generateWidgetPreviews = tasks.register(
+            "generate${variant.name.replaceFirstChar { it.uppercase() }}WidgetPreviews",
+            GenerateWidgetPreviewsTask::class.java
+        ) {
+            inputDirectory.set(widgetPreviewSourceDir)
+            outputDirectory.set(
+                layout.buildDirectory.dir("generated/widgetPreviews/${variant.name}/res")
+            )
+        }
+        variant.sources.res?.addGeneratedSourceDirectory(
+            generateWidgetPreviews,
+            GenerateWidgetPreviewsTask::outputDirectory
+        )
     }
 }
 
@@ -100,11 +131,6 @@ android {
     buildFeatures {
         compose = true
         buildConfig = true
-    }
-    sourceSets {
-        getByName("main") {
-            res.srcDir(widgetPreviewResDir.get().asFile)
-        }
     }
     lint {
         checkReleaseBuilds = false
