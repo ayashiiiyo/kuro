@@ -8,10 +8,10 @@
     <path android:fillColor="#A1A1AA" android:pathData="M16,112h30v6H16z"/>
     <path android:fillColor="#FFFFFF" android:pathData="M16,124h128v10H16z"/>
     <path android:fillColor="#A1A1AA" android:pathData="M16,139h56v7H16z"/>
-    <path android:fillColor="#40FFFFFF" android:pathData="M16,156h168v2H16z"/>
-    <path android:fillColor="#FFFFFF" android:pathData="M16,156h112v2H16z"/>
-    <path android:fillColor="#FFFFFF" android:pathData="M78,164a16,16 0,1 0,0.01 0z"/>
-    <path android:fillColor="#09090B" android:pathData="M72,157h4v15h-4zM79,157h4v15h-4z"/>
+    <path android:fillColor="#40FFFFFF" android:pathData="M16,150h168v2H16z"/>
+    <path android:fillColor="#FFFFFF" android:pathData="M16,150h112v2H16z"/>
+    <path android:fillColor="#FFFFFF" android:pathData="M78,170a14,14 0,1 0,0.01 0z"/>
+    <path android:fillColor="#09090B" android:pathData="M72,163h4v14h-4zM79,163h4v14h-4z"/>
     <path android:fillColor="#FFFFFF" android:pathData="M34,156l13,8l-13,8zM30,156h3v16h-3zM122,156l-13,8l13,8zM123,156h3v16h-3z"/>
     <path android:fillColor="#FFFFFF" android:pathData="M164,158c-5,-6 -16,0 -11,8l11,10l11,-10c5,-8 -6,-14 -11,-8z"/>
 </vector>
