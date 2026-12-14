@@ -487,7 +487,7 @@ fun LibraryScreen(
                                                 }
                                             }
 
-                                            items(sortedPlaylists, key = { "all_pl_${it.id}" }) { playlist ->
+                                            items<Playlist>(sortedPlaylists, key = { "all_pl_${it.id}" }) { playlist ->
                                                 LibraryPlaylistCard(
                                                     playlist = playlist,
                                                     onClick = { selectedPlaylistId = playlist.id },
@@ -529,7 +529,7 @@ fun LibraryScreen(
                                             }
                                         } else {
                                             LazyColumn(modifier = Modifier.fillMaxSize()) {
-                                                items(favorites, key = { it.id }, contentType = { "track" }) { track ->
+                                                items<Track>(favorites, key = { it.id }, contentType = { "track" }) { track ->
                                                     TrackItem(
                                                         track = track,
                                                         isFavorite = true,
@@ -575,7 +575,7 @@ fun LibraryScreen(
                                             }
                                         } else {
                                             LazyColumn(modifier = Modifier.fillMaxSize()) {
-                                                items(sortedPlaylists, key = { it.id }) { playlist ->
+                                                items<Playlist>(sortedPlaylists, key = { it.id }) { playlist ->
                                                     LibraryPlaylistCard(
                                                         playlist = playlist,
                                                         onClick = { selectedPlaylistId = playlist.id },
@@ -602,7 +602,7 @@ fun LibraryScreen(
                                             }
                                         } else {
                                             LazyColumn(modifier = Modifier.fillMaxSize()) {
-                                                items(watchLaterTracks, key = { "wl_${it.id}" }, contentType = { "track" }) { track ->
+                                                items<Track>(watchLaterTracks, key = { "wl_${it.id}" }, contentType = { "track" }) { track ->
                                                     val isFav = track.id in favoriteIds
                                                     TrackItem(
                                                         track = track,
@@ -1135,7 +1135,7 @@ fun PlaylistDetailView(
                     }
                 }
             } else {
-                items(playlist.tracks, key = { it.id }, contentType = { "track" }) { track ->
+                items<Track>(playlist.tracks, key = { it.id }, contentType = { "track" }) { track ->
                     val isFav = track.id in favoriteIds
                     TrackItem(
                         track = track,
