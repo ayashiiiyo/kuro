@@ -409,7 +409,7 @@ class UpdateManager private constructor(private val context: Context) {
         val dir = File(context.filesDir, PRIVATE_UPDATE_DIR)
         val staged = File(dir, updateInfo.apkFileName + ".part")
         val target = File(dir, updateInfo.apkFileName)
-        return try {
+        try {
             if (!dir.exists() && !dir.mkdirs()) return null
             dir.listFiles()?.forEach { runCatching { it.delete() } }
             val client = httpClient.newBuilder()
@@ -486,8 +486,8 @@ class UpdateManager private constructor(private val context: Context) {
         } catch (e: Exception) {
             Log.e(TAG, "Update download failed: ${e.message}")
             runCatching { staged.delete() }
-            null
         }
+        return null
     }
 
     /* GitHub release downloads redirect github.com -> a signed asset
