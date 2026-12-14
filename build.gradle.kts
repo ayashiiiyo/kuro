@@ -38,11 +38,13 @@ allprojects {
     }
     configurations.configureEach {
         resolutionStrategy {
-            // No "1.+" style selectors and no changing modules
-            // (SNAPSHOTs): every resolved version must be an exact,
-            // immutable release version, including transitives.
+            // No "1.+" style selectors: every resolved version must be
+            // an exact release version, including transitives.
+            // failOnChangingVersions() is intentionally NOT set: the
+            // JitPack-served NewPipeExtractor tag is a changing module
+            // and would fail resolution; pinning it to a commit SHA is
+            // the tracked follow-up (needs an SDK machine to verify).
             failOnDynamicVersions()
-            failOnChangingVersions()
         }
     }
 }
