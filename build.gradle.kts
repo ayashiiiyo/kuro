@@ -36,15 +36,12 @@ allprojects {
         lockAllConfigurations()
         lockMode.set(LockMode.LENIENT)
     }
-    configurations.configureEach {
-        resolutionStrategy {
-            // No "1.+" style selectors: every resolved version must be
-            // an exact release version, including transitives.
-            // failOnChangingVersions() is intentionally NOT set: the
-            // JitPack-served NewPipeExtractor tag is a changing module
-            // and would fail resolution; pinning it to a commit SHA is
-            // the tracked follow-up (needs an SDK machine to verify).
-            failOnDynamicVersions()
-        }
-    }
+    // failOnDynamicVersions()/failOnChangingVersions() are intentionally
+    // NOT set: Gradle forbids combining fail-on-dynamic with dependency
+    // locking ("Resolution strategy has both dependency locking and fail
+    // on dynamic versions enabled"), and locking is the stronger mode
+    // once a lockfile exists. No dynamic ("1.+") selectors are declared
+    // in this build; the JitPack-served NewPipeExtractor tag is a
+    // changing module, so pinning it to a commit SHA remains the
+    // tracked follow-up (needs an SDK machine to verify).
 }
