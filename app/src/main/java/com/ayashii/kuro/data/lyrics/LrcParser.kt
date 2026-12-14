@@ -1,6 +1,6 @@
 package com.ayashii.kuro.data.lyrics
 
-import org.json.JSONObject
+import com.ayashii.kuro.data.JsonGuard
 
 object LrcParser {
 
@@ -12,14 +12,33 @@ object LrcParser {
     const val MAX_TIMESTAMPS_PER_LINE = 16
     const val MAX_LYRIC_TEXT_LENGTH = 2_000
 
+    /* Pre-parse bound for a JSON-shaped (NetEase) lyric line, matching the
+       Rust LRC path's 16 KiB line cap. JSONObject materializes the whole
+       DOM before the token/text caps below can run, so without this a
+       single line of ~1.3M empty c tokens (within the 4 MB body cap)
+       becomes >1M JSONObject/HashMap instances and OOMs (X-3da4eafc82).
+       16K chars is 8x the MAX_LYRIC_TEXT_LENGTH output cap and still
+       allows ~1,400 minimal single-character tokens ({"tx":"x"}), far
+       beyond any real sung line, while bounding the worst-case DOM to
+       ~5.5K empty objects. */
+    const val MAX_NETEASE_JSON_LINE_LENGTH = 16 * 1024
+
     private val TIME_TAG_REGEX = Regex("""\[\s*(\d{1,2}):(\d{2})(?:[.:](\d{1,3}))?\s*\]""")
     private val OFFSET_TAG_REGEX = Regex("""\[offset:\s*([+-]?\d+)\s*\]""", RegexOption.IGNORE_CASE)
 
     fun unwrapNetEaseJsonText(raw: String): Pair<Long?, String>? {
         val trimmed = raw.trim()
         if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return null
+        /* Reject over-long lines before JSONObject materializes them
+           (X-3da4eafc82); same empty result as a parse failure, so the
+           crafted line is dropped instead of OOMing on every replay. */
+        if (trimmed.length > MAX_NETEASE_JSON_LINE_LENGTH) return null to ""
+        /* JsonGuard rejects over-nested lines before org.json's recursive
+           parser can overflow the stack (F-b79dfab150) and turns a parse
+           failure into the same empty result as the catch below, so the
+           crafted line is dropped instead of crashing on every replay. */
+        val obj = JsonGuard.parseObjectOrNull(trimmed) ?: return null to ""
         return try {
-            val obj = JSONObject(trimmed)
             val timeMs = if (obj.has("t")) obj.optLong("t", -1L).takeIf { it >= 0L } else null
             val cArr = obj.optJSONArray("c")
             if (cArr != null) {

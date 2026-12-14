@@ -23,6 +23,7 @@ import com.ayashii.kuro.data.model.HomeSection
 import com.ayashii.kuro.data.model.PlaylistBrowseDetails
 import com.ayashii.kuro.data.model.Track
 import com.ayashii.kuro.data.model.YtmComment
+import com.ayashii.kuro.data.FavoritesStoreLock
 import com.ayashii.kuro.data.cache.HistoryStore
 import com.ayashii.kuro.data.cache.UiSnapshot
 import com.ayashii.kuro.data.cache.UiStateCache
@@ -35,6 +36,8 @@ import com.ayashii.kuro.widget.WIDGET_FAVORITES_CHANGED
 import com.ayashii.kuro.widget.WIDGET_SOURCE_URL_KEY
 import com.ayashii.kuro.widget.clearKuroWidgetState
 import com.ayashii.kuro.widget.updateKuroWidgets
+import com.ayashii.kuro.widget.parsePersistedTrackArray
+import com.ayashii.kuro.widget.sanitizedPersistedTrackUrl
 import com.google.common.util.concurrent.ListenableFuture
 import com.google.common.util.concurrent.MoreExecutors
 import java.util.Collections
@@ -175,7 +178,12 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         val basePrefsRaw: String?
     )
 
-    private val favoritesPersistLock = Any()
+    /* Shared with the widget/notification favorite toggles (see
+       FavoritesStoreLock): every fav_list writer and the logout clear
+       below serialize on this one lock, so a toggle's
+       generation/fingerprint recheck + apply() is atomic against the
+       clear instead of landing the old account's list after it. */
+    private val favoritesPersistLock = FavoritesStoreLock.lock
     private var pendingFavoritesSave: PendingFavoritesSave? = null
     private var favoritesPersistJob: Job? = null
     private var lastFavoritesWriteStartedAtMs = -FAVORITES_COALESCE_WINDOW_MS
@@ -208,38 +216,57 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
            reach disk. Untagged rows are anonymous/local favorites. */
         val storedFp = favPrefs.getString("fav_account_fp", null)?.takeIf { it.isNotBlank() }
         if (storedFp != null && storedFp != currentAccountFingerprint()) {
-            favPrefs.edit().remove("fav_list").remove("fav_account_fp").commit()
-            return emptyList()
+            /* Under the shared persist lock so this removal is atomic
+               against a favorites writer's check-and-commit (finding
+               59), re-reading the tag inside the lock: a list written
+               by the next account after the check above must not be
+               removed as if it were the stale one. */
+            val dropped = synchronized(favoritesPersistLock) {
+                val tagNow = favPrefs.getString("fav_account_fp", null)
+                    ?.takeIf { it.isNotBlank() }
+                if (tagNow != null && tagNow != currentAccountFingerprint()) {
+                    favPrefs.edit().remove("fav_list").remove("fav_account_fp").commit()
+                    true
+                } else {
+                    false
+                }
+            }
+            if (dropped) return emptyList()
         }
         val jsonStr = favPrefs.getString("fav_list", null) ?: return emptyList()
         return parseStoredFavorites(jsonStr)
     }
 
-    private fun parseStoredFavorites(jsonStr: String?): List<Track> {
-        if (jsonStr.isNullOrBlank()) return emptyList()
-        return try {
-            val arr = JSONArray(jsonStr)
-            val list = mutableListOf<Track>()
-            for (i in 0 until arr.length()) {
-                val obj = arr.optJSONObject(i) ?: continue
-                val id = obj.optString("id")
-                if (id.isBlank()) continue
-                list.add(
-                    Track(
-                        id = id,
-                        url = obj.optString("url"),
-                        title = obj.optString("title"),
-                        artist = obj.optString("artist"),
-                        thumbnailUrl = obj.optString("thumbnailUrl"),
-                        durationSeconds = obj.optLong("durationSeconds", 0L),
-                        isFavorite = true
-                    )
+    private fun parseStoredFavorites(jsonStr: String?): List<Track> =
+        parseStoredFavoritesOrNull(jsonStr) ?: emptyList()
+
+    /* Reviewer B2 L7: fav_list is parsed raw at startup and on every
+       external-toggle merge. The guarded parse bounds depth/node
+       count before org.json recurses (StackOverflowError is an Error
+       catch (Exception) would miss) and fails closed: null here,
+       empty list for plain loads. L2: a legacy entry's signed
+       googlevideo URL is replaced by the watch URL on load, so the
+       next save cannot re-persist it. */
+    private fun parseStoredFavoritesOrNull(jsonStr: String?): List<Track>? {
+        val arr = parsePersistedTrackArray(jsonStr) ?: return null
+        val list = mutableListOf<Track>()
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val id = obj.optString("id")
+            if (id.isBlank()) continue
+            list.add(
+                Track(
+                    id = id,
+                    url = sanitizedPersistedTrackUrl(obj.optString("url"), id),
+                    title = obj.optString("title"),
+                    artist = obj.optString("artist"),
+                    thumbnailUrl = obj.optString("thumbnailUrl"),
+                    durationSeconds = obj.optLong("durationSeconds", 0L),
+                    isFavorite = true
                 )
-            }
-            list
-        } catch (e: Exception) {
-            emptyList()
+            )
         }
+        return list
     }
 
     /**
@@ -279,11 +306,20 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 lastWrittenFavoritesRaw ?: basePrefsRaw
             }
             val diffBase = parseStoredFavorites(diffBaseRaw)
-            val external = parseStoredFavorites(currentRaw)
+            /* L7: a corrupt/over-budget external raw is not a
+               deliberate empty list; diffing it as empty would merge
+               as "everything removed" and wipe the snapshot. Skip
+               the diff (carry-over below still applies) and let the
+               pending write replace the corrupt value. */
+            val external = parseStoredFavoritesOrNull(currentRaw)
             val diffBaseIds = diffBase.mapTo(HashSet()) { it.id }
-            val externalIds = external.mapTo(HashSet()) { it.id }
-            val added = external.filter { it.id !in diffBaseIds }
-            val removedIds = diffBaseIds - externalIds
+            val externalIds = external?.mapTo(HashSet()) { it.id }.orEmpty()
+            val added = external?.filter { it.id !in diffBaseIds }.orEmpty()
+            val removedIds = if (external == null) {
+                emptySet()
+            } else {
+                diffBaseIds - externalIds
+            }
             if (added.isNotEmpty() || removedIds.isNotEmpty()) {
                 externalFavoritesAdded =
                     (added + externalFavoritesAdded).distinctBy { it.id }
@@ -386,37 +422,57 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                account's favorites back after they were cleared. */
             if (!isCurrentAccountGeneration(snapshot.generation)) return@launch
             try {
-                /* Re-read prefs and merge any external widget/
-                   notification toggle that landed during the
-                   coalescing window instead of overwriting it. */
-                val mergedList = synchronized(favoritesPersistLock) {
-                    mergeExternalFavoritesLocked(snapshot.list, snapshot.basePrefsRaw).first
-                }
-                val arr = JSONArray()
-                mergedList.forEach { t ->
-                    val obj = JSONObject().apply {
-                        put("id", t.id)
-                        put("url", t.url)
-                        put("title", t.title)
-                        put("artist", t.artist)
-                        put("thumbnailUrl", t.thumbnailUrl)
-                        put("durationSeconds", t.durationSeconds)
+                /* Reviewer B2 L1: merge, serialization and commit all
+                   run under one favoritesPersistLock hold. Previously
+                   the merge ran under the lock but serialization
+                   happened after releasing it, and the commit then
+                   landed without re-merging -- a widget/notification
+                   toggle in that gap was silently overwritten by the
+                   stale merged snapshot. Holding the lock across
+                   serialization (bounded by the favorites list size,
+                   on the single-threaded persist dispatcher) makes
+                   the whole read-modify-write atomic against those
+                   toggles and against the logout clear, which takes
+                   the same lock: a toggle either lands before this
+                   merge (and is merged in) or after the commit (and
+                   builds on it). Finding 59's generation recheck
+                   stays inside the same hold, immediately before
+                   commit(). commit() stays: coalescing already cut
+                   the write count, and favorites are worth the
+                   synchronous durability. */
+                val (mergedList, committed) = synchronized(favoritesPersistLock) {
+                    if (!isCurrentAccountGeneration(snapshot.generation)) {
+                        snapshot.list to false
+                    } else {
+                        val merged = mergeExternalFavoritesLocked(
+                            snapshot.list, snapshot.basePrefsRaw
+                        ).first
+                        val arr = JSONArray()
+                        merged.forEach { t ->
+                            val obj = JSONObject().apply {
+                                put("id", t.id)
+                                /* L2: never re-persist a signed
+                                   googlevideo URL carried in memory. */
+                                put("url", sanitizedPersistedTrackUrl(t.url, t.id))
+                                put("title", t.title)
+                                put("artist", t.artist)
+                                put("thumbnailUrl", t.thumbnailUrl)
+                                put("durationSeconds", t.durationSeconds)
+                            }
+                            arr.put(obj)
+                        }
+                        val rawToWrite = arr.toString()
+                        favPrefs.edit()
+                            .putString("fav_list", rawToWrite)
+                            .putString("fav_account_fp", snapshot.fingerprint.orEmpty())
+                            .commit()
+                        lastWrittenFavoritesRaw = rawToWrite
+                        /* Our write supersedes any consumed external raw. */
+                        consumedExternalPrefsRaw = null
+                        merged to true
                     }
-                    arr.put(obj)
                 }
-                if (!isCurrentAccountGeneration(snapshot.generation)) return@launch
-                /* commit() stays: coalescing already cut the write count,
-                   and favorites are worth the synchronous durability. */
-                val rawToWrite = arr.toString()
-                favPrefs.edit()
-                    .putString("fav_list", rawToWrite)
-                    .putString("fav_account_fp", snapshot.fingerprint.orEmpty())
-                    .commit()
-                synchronized(favoritesPersistLock) {
-                    lastWrittenFavoritesRaw = rawToWrite
-                    /* Our write supersedes any consumed external raw. */
-                    consumedExternalPrefsRaw = null
-                }
+                if (!committed) return@launch
                 if (isCurrentAccountGeneration(snapshot.generation)) {
                     withContext(Dispatchers.Main.immediate) {
                         /* Reflect a merged external change in the UI
@@ -660,6 +716,17 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     private var commentsJob: Job? = null
     private var likedSyncJob: Job? = null
     private var playlistSyncJob: Job? = null
+    private var playHomeItemJob: Job? = null
+    private var playHomeItemGeneration = 0L
+    /* Controller-sync guard (finding 60): set by clearAccountScopedState
+       to the post-switch generation. While it matches the current
+       generation and no new queue/track has been established, the media
+       controller may still hold the previous account's item (the service
+       clears it on its own async auth collector), so syncing from it --
+       or persisting it to widget state -- would resurrect that track
+       under the new account. Playing anything new populates the queue
+       and lifts the guard. */
+    private var controllerSyncBlockedForGeneration: Long? = null
     private var lastCommentsVideoId: String? = null
     private var hasPendingServicePlay = false
     private var lastLyricsLoadedForId: String? = null
@@ -771,6 +838,14 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     private fun syncWidgetState() {
         val controller = mediaController ?: return
         if (!hasActiveWidgets()) return
+        /* Finding 60: do not persist the previous account's controller
+           item into widget state (tagged with the new generation) while
+           the post-switch guard is up and nothing new is queued. */
+        if (controllerSyncBlockedForGeneration == currentAccountGeneration() &&
+            _currentTrack.value == null &&
+            queueManager.queueState.value.isEmpty() &&
+            controller.currentMediaItem != null
+        ) return
         /* Snapshot player state on the main thread (media3 objects are main-only),*/
         /* then serialize + write prefs off the main thread. Throttled so overlapping*/
         /* player callbacks don't queue duplicate JSON parse/persist work.*/
@@ -780,8 +855,14 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         val track = if (item != null && metadata != null) {
             Track(
                 id = item.mediaId,
-                url = metadata.extras?.getString(WIDGET_SOURCE_URL_KEY)
-                    ?: item.localConfiguration?.uri?.toString().orEmpty(),
+                /* Never localConfiguration.uri (signed stream URL):
+                   it would persist into the widget snapshot. Watch
+                   URL from the mediaId when the extra is absent. */
+                url = sanitizedPersistedTrackUrl(
+                    metadata.extras?.getString(WIDGET_SOURCE_URL_KEY)
+                        ?.takeIf { it.isNotBlank() },
+                    item.mediaId
+                ),
                 title = metadata.title?.toString().orEmpty(),
                 artist = metadata.artist?.toString().orEmpty(),
                 thumbnailUrl = metadata.artworkUri?.toString().orEmpty(),
@@ -805,7 +886,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 if (track != null) {
                     val obj = JSONObject().apply {
                         put("id", track.id)
-                        put("url", track.url)
+                        put("url", sanitizedPersistedTrackUrl(track.url, track.id))
                         put("title", track.title)
                         put("artist", track.artist)
                         put("thumbnailUrl", track.thumbnailUrl)
@@ -1005,6 +1086,23 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 lastAccountFingerprint = newFingerprint
                 if (previousFingerprint != null && previousFingerprint != newFingerprint) {
                     clearAccountScopedState()
+                } else if (newFingerprint != null) {
+                    /* Login from anonymous / same-account re-auth keeps
+                       local data, but history and the home snapshot are
+                       durably re-tagged to this account (finding 28) so
+                       a later switch -- even interrupted by process
+                       death -- drops them instead of carrying them to
+                       the next user. */
+                    /* Off-main (file/prefs commits); generation-checked
+                       so a bind queued for this login cannot re-tag
+                       anything after a further switch -- the load-time
+                       re-tag covers process death before this runs. */
+                    viewModelScope.launch(Dispatchers.IO) {
+                        if (isCurrentAccountGeneration(generation)) {
+                            historyStore.bindToCurrentAccount()
+                            UiStateCache.bindSnapshotToCurrentAccount(getApplication())
+                        }
+                    }
                 }
                 repository.invalidateHomeCache()
                 /* Force: a still-running home load from the previous session
@@ -1086,6 +1184,11 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         trendingJob?.cancel()
         homeRefreshJob?.cancel()
         homeEnrichmentJob?.cancel()
+        /* A playlist fetch started under the previous account must not
+           start playback after this clear; bumping the generation also
+           drops its result if the fetch ignores cancellation. */
+        playHomeItemJob?.cancel()
+        playHomeItemGeneration += 1
         sleepTimerJob?.cancel()
         /* Drop any coalesced favorites snapshot so its trailing write
            cannot land after the prefs clear below (the generation check
@@ -1098,7 +1201,14 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             externalFavoritesRemovedIds = emptySet()
             externalFavoritesIncorporated = false
             consumedExternalPrefsRaw = null
+            /* Finding 59: removal under the same lock the writer holds
+               across its final generation check + commit, so no
+               previous-account snapshot can land after this clear. */
+            runCatching {
+                favPrefs.edit().remove("fav_list").remove("fav_account_fp").commit()
+            }
         }
+        controllerSyncBlockedForGeneration = currentAccountGeneration()
         _sleepTimerMinutes.value = null
         queueManager.sleepTimerEndOfTrack = false
 
@@ -1129,9 +1239,6 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         _favorites.value = emptyList()
         pendingLikedIds.clear()
         confirmedLikedIds.clear()
-        runCatching {
-            favPrefs.edit().remove("fav_list").remove("fav_account_fp").commit()
-        }
 
         historyStore.clearAll()
         UiStateCache.clearSnapshot(getApplication())
@@ -1323,6 +1430,17 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     private fun syncCurrentTrackFromController() {
         val controller = mediaController ?: return
         val item = controller.currentMediaItem ?: return
+        /* Finding 60: after a logout/account switch the controller can
+           still hold the previous account's item until the service's
+           own auth collector clears the player. Until a new queue is
+           established in this session, that item must not become the
+           current track, join the queue, or trigger lyrics/radio.
+           Login from anonymous and same-account re-auth never set the
+           guard, so their queue keeps syncing as before. */
+        if (controllerSyncBlockedForGeneration == currentAccountGeneration() &&
+            _currentTrack.value == null &&
+            queueManager.queueState.value.isEmpty()
+        ) return
         val metadata = item.mediaMetadata
         val favorite = _favorites.value.any { it.id == item.mediaId }
         val existing = _currentTrack.value
@@ -1339,8 +1457,14 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
         val resolved = Track(
             id = item.mediaId,
-            url = metadata.extras?.getString(WIDGET_SOURCE_URL_KEY)
-                ?: item.localConfiguration?.uri?.toString().orEmpty(),
+            /* Never localConfiguration.uri (signed stream URL): this
+               track can be persisted into fav_list on favorite. Watch
+               URL from the mediaId when the extra is absent. */
+            url = sanitizedPersistedTrackUrl(
+                metadata.extras?.getString(WIDGET_SOURCE_URL_KEY)
+                    ?.takeIf { it.isNotBlank() },
+                item.mediaId
+            ),
             title = metadata.title?.toString().orEmpty(),
             artist = metadata.artist?.toString().orEmpty(),
             thumbnailUrl = metadata.artworkUri?.toString().orEmpty(),
@@ -2344,11 +2468,26 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             playTrack(item, playableQueue.ifEmpty { listOf(item) })
             return
         }
-        viewModelScope.launch {
+        playHomeItemJob?.cancel()
+        playHomeItemGeneration += 1
+        val requestGeneration = playHomeItemGeneration
+        val accountGeneration = currentAccountGeneration()
+        playHomeItemJob = viewModelScope.launch {
             _isLoadingTrack.value = true
             armLoadingTrackWatchdog()
             val tracks = repository.getPlaylistOrBrowseTracks(item.browseId, item.playlistId)
                 .filter { !it.isCollection && !it.isArtistProfile }
+            /* Superseded by a newer tap or dropped by
+               clearAccountScopedState: never play this result. */
+            if (requestGeneration != playHomeItemGeneration) return@launch
+            if (!isCurrentAccountGeneration(accountGeneration)) {
+                /* Account changed without a clear (e.g. login from an
+                   anonymous session): drop the previous session's
+                   tracks instead of playing them, and don't leave the
+                   loading spinner to the watchdog. */
+                releaseLoadingTrack()
+                return@launch
+            }
             if (tracks.isNotEmpty()) {
                 playTrack(tracks.first(), tracks)
             } else {
@@ -2748,7 +2887,8 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             lastPage = currentPage,
             isPlayerExpanded = _isPlayerExpanded.value,
             homeSections = _homeSections.value,
-            trendingTracks = _trendingTracks.value
+            trendingTracks = _trendingTracks.value,
+            accountFingerprint = currentAccountFingerprint()
         )
         val accountGeneration = currentAccountGeneration()
         viewModelScope.launch(Dispatchers.IO) {
@@ -2853,6 +2993,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         homeEnrichmentJob?.cancel()
         likedSyncJob?.cancel()
         playlistSyncJob?.cancel()
+        playHomeItemJob?.cancel()
         favoritesPersistJob?.cancel()
         controllerFuture?.let { MediaController.releaseFuture(it) }
     }

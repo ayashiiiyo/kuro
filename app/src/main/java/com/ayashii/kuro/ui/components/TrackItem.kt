@@ -2,8 +2,12 @@ package com.ayashii.kuro.ui.components
 
 import android.provider.Settings
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.AnimationSpec
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
@@ -147,10 +151,12 @@ fun TrackItem(
 
     val rowInteractionSource = remember { MutableInteractionSource() }
     val isPressed by rowInteractionSource.collectIsPressedAsState()
-    /* Press-scale 0.97 (reduced motion: tanpa bounce, transisi pendek saja).*/
+    /* Press-scale 0.97; reduced motion: skala tetap 1 dan spec snap. */
+    val pressScaleSpec: AnimationSpec<Float> =
+        if (reducedMotion) snap() else KuroMotion.fastSpring()
     val pressScale by animateFloatAsState(
         targetValue = if (isPressed && !reducedMotion) 0.97f else 1f,
-        animationSpec = if (reducedMotion) tween(150) else KuroMotion.fastSpring(),
+        animationSpec = pressScaleSpec,
         label = "track_press_scale"
     )
 
@@ -389,7 +395,10 @@ fun TrackItem(
                             .background(Color.Black.copy(alpha = 0.5f), RoundedCornerShape(8.dp)),
                         contentAlignment = Alignment.Center
                     ) {
-                        EqualizerAnimation(active = animateEqualizer)
+                        EqualizerAnimation(
+                            active = animateEqualizer,
+                            reducedMotion = reducedMotion
+                        )
                     }
                 }
             }
@@ -442,16 +451,22 @@ fun TrackItem(
                     ),
                 contentAlignment = Alignment.Center
             ) {
+                val favTintSpec: AnimationSpec<Color> =
+                    if (reducedMotion) snap() else tween(durationMillis = 150)
                 val favTint by animateColorAsState(
                     targetValue = if (isFavorite) colors.favorite else colors.textMuted,
-                    animationSpec = tween(durationMillis = 150),
+                    animationSpec = favTintSpec,
                     label = "track_fav_tint"
                 )
                 AnimatedContent(
                     targetState = isFavorite,
                     transitionSpec = {
-                        (scaleIn(initialScale = 0.6f, animationSpec = KuroFlowEngine.elasticSpring()) + fadeIn(tween(150)))
-                            .togetherWith(scaleOut(targetScale = 0.6f, animationSpec = tween(150)) + fadeOut(tween(150)))
+                        if (reducedMotion) {
+                            EnterTransition.None togetherWith ExitTransition.None
+                        } else {
+                            (scaleIn(initialScale = 0.6f, animationSpec = KuroFlowEngine.elasticSpring()) + fadeIn(tween(150)))
+                                .togetherWith(scaleOut(targetScale = 0.6f, animationSpec = tween(150)) + fadeOut(tween(150)))
+                        }
                     },
                     label = "track_fav_icon"
                 ) { isFav ->
@@ -501,7 +516,7 @@ fun TrackItem(
 }
 
 @Composable
-fun EqualizerAnimation(active: Boolean = true) {
+fun EqualizerAnimation(active: Boolean = true, reducedMotion: Boolean = false) {
     val colors = KuroAppTheme.colors
 
     /* Infinite transitions stop automatically when this composable leaves composition
@@ -510,7 +525,9 @@ fun EqualizerAnimation(active: Boolean = true) {
        pause/tertutup (active=false) transisinya tidak dibuat sama sekali
        dan bar digambar statis; phase dibaca di fase layer, jadi animasi
        tidak me-recompose baris per frame (audit efisiensi #18). */
-    val phaseState = if (active) {
+    /* Reduced motion: bar statis (phase tetap di bawah), transisi tak
+       hingga tidak dibuat sama sekali. */
+    val phaseState = if (active && !reducedMotion) {
         rememberInfiniteTransition(label = "equalizer_phase").animateFloat(
             initialValue = 0f,
             targetValue = 1f,

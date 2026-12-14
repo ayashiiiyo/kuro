@@ -42,7 +42,20 @@ data class LyricsData(
     val title: String,
     val artist: String,
     val lines: List<LyricLine>,
-    val isSynced: Boolean = true
+    val isSynced: Boolean = true,
+    /* Musixmatch commontrack_id when the lyrics came from (or were
+       matched by) Musixmatch, so translation can fetch crowd
+       translations directly instead of searching again. Null for
+       lyrics from the legacy providers. */
+    val musixmatchId: Long? = null,
+    /* Track duration known at fetch time (0 = unknown), persisted so
+       translation candidate matching keeps the duration signal on the
+       base-cache and translateLyrics() paths, not just fresh fetches. */
+    val durationSeconds: Long = 0L,
+    /* Musixmatch has_translations flag for [musixmatchId]; false means
+       crowd translation is known-absent and must not be requested.
+       Null when unknown (legacy providers / older cache entries). */
+    val musixmatchHasTranslations: Boolean? = null
 ) {
     fun getCurrentLineIndex(positionMs: Long): Int {
         if (!isSynced || lines.isEmpty()) return -1

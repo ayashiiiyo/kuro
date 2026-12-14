@@ -5,6 +5,7 @@ import android.os.SystemClock
 import android.util.Log
 import android.util.LruCache
 import com.ayashii.kuro.KuroApp
+import com.ayashii.kuro.data.JsonGuard
 import com.ayashii.kuro.data.model.CommentsResult
 import com.ayashii.kuro.data.model.HomeSection
 import com.ayashii.kuro.data.model.HomeSectionType
@@ -103,6 +104,71 @@ class MusicRepository {
            low-RAM devices. */
         private const val MAX_INNERTUBE_BYTES = 8L * 1024L * 1024L
 
+        /* Pre-parse DOM budget (run-2 #48): the byte cap alone admits
+           millions of empty objects / flat entries, which org.json
+           materializes as millions of HashMap/list nodes before any
+           collection cap can apply. JsonGuard's node count bounds
+           the DOM directly; half the old structural-token budget
+           (nodes run at roughly half the { } [ ] , : token count)
+           while staying well above real InnerTube payloads (a few
+           MB at most, with far lower node density than a crafted
+           minified body). Over-budget bodies are a fetch failure,
+           exactly like an over-size body. */
+        private const val MAX_JSON_NODES = 375_000
+
+        /* Per-response collection caps (run-2 #17/#62). Real shelves,
+           search pages and queues are far smaller; these bounds keep
+           parsing and the shelf variant dedup (quadratic in kept
+           tracks) cheap on low-end devices even for a crafted body
+           that passes the DOM budget above. */
+        private const val MAX_HOME_SECTIONS_PER_RESPONSE = 24
+        private const val MAX_HOME_SECTIONS_EXAMINED = 64
+        private const val MAX_HOME_SECTIONS_TOTAL = 64
+        private const val MAX_HOME_ITEMS_PER_SHELF = 96
+        private const val MAX_HOME_TRACKS_PER_SHELF = 48
+        private const val MAX_SEARCH_TRACKS = 256
+        private const val MAX_SEARCH_ITEMS_EXAMINED = 512
+        private const val MAX_WATCH_QUEUE_TRACKS = 1_000
+        private const val MAX_WATCH_QUEUE_ITEMS_EXAMINED = 2_000
+        private const val MAX_BROWSE_TRACKS = 2_000
+        private const val MAX_BROWSE_ITEMS_PER_PAGE = 1_000
+        private const val MAX_SYNC_ITEMS_PER_PAGE = 6_000
+        private const val MAX_SUGGESTIONS = 20
+        private const val MAX_SUGGESTION_CHARS = 200
+        private const val MAX_MOOD_CHIPS = 64
+
+        /* Per-field caps for server-supplied track strings (#62):
+           title matches the Rust parser's 512-char clean_title cap;
+           artist/thumbnail/id caps are generous over real values.
+           Over-long thumbnail/id values are dropped, not truncated,
+           because a truncated URL/id is simply broken. */
+        private const val MAX_TRACK_TITLE_CHARS = 512
+        private const val MAX_TRACK_ARTIST_CHARS = 256
+        private const val MAX_TRACK_ID_CHARS = 256
+        private const val MAX_THUMBNAIL_URL_CHARS = 2_048
+        private const val MAX_RUNS_TEXT_CHARS = 8_192
+        private const val MAX_RUNS_EXAMINED = 128
+        private const val MAX_CONTINUATION_TOKEN_CHARS = 8_192
+
+        /* visitorData is replayed as a header and in payloads (#19);
+           real values are a few hundred header-safe characters. */
+        private const val MAX_VISITOR_DATA_CHARS = 1_024
+
+        /* Comments (#18/#20): the caller tries at most 3 continuation
+           tokens and the sheet renders the whole list, so both the
+           token walk and the published comments are bounded. */
+        private const val MAX_COMMENT_TOKENS = 3
+        private const val MAX_COMMENT_TOKEN_NODES = 20_000
+        private const val MAX_COMMENTS = 200
+        private const val MAX_COMMENT_TEXT_CHARS = 5_000
+        private const val MAX_COMMENT_AUTHOR_CHARS = 200
+        private const val MAX_COMMENT_META_CHARS = 100
+        private const val MAX_COMMENT_ID_CHARS = 256
+        /* Outgoing draft cap (audit run-2 #26), matching the platform
+           comment limit and the sheet's field cap; enforced again here
+           so no caller can send an oversized request body. */
+        private const val MAX_COMMENT_DRAFT_CHARS = 10_000
+
         /* After a failed visitorData fetch, concurrent/nearby callers
            return null immediately instead of serially retrying the same
            failing request (single-flight lock below). */
@@ -165,7 +231,7 @@ class MusicRepository {
         private val repositoryScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         private val radioInFlight = HashMap<String, Deferred<List<Track>>>()
 
-        private val VISITOR_DATA_REGEX = Regex("\"VISITOR_DATA\"\\s*:\\s*\"([^\"]+)\"")
+        private val VISITOR_DATA_REGEX = Regex("\"VISITOR_DATA\"\\s*:\\s*\"([^\"]{16,$MAX_VISITOR_DATA_CHARS})\"")
 
         @Volatile
         private var cachedVisitorData: String? = null
@@ -212,6 +278,77 @@ class MusicRepository {
 
     private fun isGenerationCurrent(generation: Long?): Boolean =
         generation == null || accountGenerationOrNull() == generation
+
+    /* Single entry point for parsing an untrusted InnerTube body
+       (run-2 #21/#22/#48). JsonGuard rejects nesting deep enough to
+       overflow org.json's recursive parser (StackOverflowError is an
+       Error, so catch (Exception) at call sites never stopped it);
+       JsonGuard's node scan then bounds DOM amplification from
+       millions of tiny nodes inside the byte cap; the parse itself
+       still catches StackOverflowError as defense in depth. Returns
+       null on any rejection, which every call site already treats
+       as a fetch failure. */
+    private fun parseInnerTubeJson(text: String): org.json.JSONObject? {
+        if (text.isBlank() || JsonGuard.depthExceeds(text)) return null
+        if (JsonGuard.nodeCountExceeds(text, MAX_JSON_NODES)) return null
+        return try {
+            org.json.JSONObject(text)
+        } catch (_: Exception) {
+            null
+        } catch (_: StackOverflowError) {
+            null
+        }
+    }
+
+    /* Bounds server-supplied track fields at the repository boundary
+       (#62). Applied to native-parser results too: the Rust side
+       caps title but not artist/thumbnail, and its track list is
+       already materialized by the time it reaches here, so this
+       bounds what is retained/cached/rendered, not that unpack. */
+    private fun sanitizeTrack(track: Track): Track? {
+        if (track.id.isBlank() || track.id.length > MAX_TRACK_ID_CHARS) return null
+        val thumb = track.thumbnailUrl.takeIf { it.length <= MAX_THUMBNAIL_URL_CHARS }.orEmpty()
+        val url = track.url.takeIf { it.length <= MAX_THUMBNAIL_URL_CHARS }
+            ?: "https://www.youtube.com/watch?v=${track.id}"
+        return track.copy(
+            url = url,
+            title = track.title.take(MAX_TRACK_TITLE_CHARS),
+            artist = track.artist.take(MAX_TRACK_ARTIST_CHARS),
+            thumbnailUrl = thumb,
+            browseId = track.browseId?.takeIf { it.length <= MAX_TRACK_ID_CHARS },
+            playlistId = track.playlistId?.takeIf { it.length <= MAX_TRACK_ID_CHARS }
+        )
+    }
+
+    private fun sanitizeTracks(tracks: List<Track>, maxTracks: Int): List<Track> =
+        tracks.asSequence().take(maxTracks).mapNotNull { sanitizeTrack(it) }.toList()
+
+    /* Header-safe visitorData (#19): bounded length and a charset
+       that can never break out of the X-Goog-Visitor-Id header or
+       the JSON payload. Anything else is treated as a failed fetch
+       and never cached. */
+    private fun validatedVisitorData(raw: String?): String? {
+        val value = raw?.trim().orEmpty()
+        if (value.length < 16 || value.length > MAX_VISITOR_DATA_CHARS) return null
+        val safe = value.all { c ->
+            c in 'A'..'Z' || c in 'a'..'z' || c in '0'..'9' ||
+                c == '-' || c == '_' || c == '.' || c == '%' || c == '+' ||
+                c == '=' || c == '/'
+        }
+        return if (safe) value else null
+    }
+
+    /* A 400 from an InnerTube endpoint that carried our visitorData
+       may mean the cached value went stale/invalid; drop it so the
+       next request refetches instead of replaying it all session.
+       Only clears the exact value that was sent, never a fresher
+       one another caller already fetched. */
+    private fun invalidateVisitorDataIfCurrent(used: String?) {
+        if (used.isNullOrBlank()) return
+        synchronized(visitorDataLock) {
+            if (cachedVisitorData == used) cachedVisitorData = null
+        }
+    }
 
     /* Must run before any `service`/StreamInfo/CommentsInfo access:
        waits for (or performs) the one-time NewPipe.init() that KuroApp
@@ -279,9 +416,12 @@ class MusicRepository {
                         null
                     } else {
                         val raw = resp.body.readStringCapped(MAX_INNERTUBE_BYTES).orEmpty()
-                        VISITOR_DATA_REGEX.find(raw)?.groupValues?.getOrNull(1)
-                            ?: Regex("\"visitorData\"\\s*:\\s*\"([^\"]+)\"")
+                        validatedVisitorData(
+                            VISITOR_DATA_REGEX.find(raw)?.groupValues?.getOrNull(1)
+                        ) ?: validatedVisitorData(
+                            Regex("\"visitorData\"\\s*:\\s*\"([^\"]{16,$MAX_VISITOR_DATA_CHARS})\"")
                                 .find(raw)?.groupValues?.getOrNull(1)
+                        )
                     }
                 }
             } catch (_: Exception) {
@@ -330,11 +470,17 @@ class MusicRepository {
     }
 
     private fun cleanTrackTitle(raw: String): String {
-        return com.ayashii.kuro.data.native.KuroNativeCore.sanitizeTitle(raw)
+        /* Cap before the native clean so a megabyte title is never
+           copied through JNI just to be truncated afterwards. */
+        return com.ayashii.kuro.data.native.KuroNativeCore
+            .sanitizeTitle(raw.take(MAX_TRACK_TITLE_CHARS))
     }
 
     fun upgradeThumbnailUrl(rawUrl: String): String {
         if (rawUrl.isBlank()) return rawUrl
+        /* Over-long artwork URLs are dropped, not regex-rewritten:
+           the rewrites below scan/copy the whole string. */
+        if (rawUrl.length > MAX_THUMBNAIL_URL_CHARS) return ""
         var u = rawUrl.trim()
         if (u.startsWith("//")) {
             u = "https:$u"
@@ -447,12 +593,12 @@ class MusicRepository {
         var durationSec = 0L
 
         if (fixedCols != null) {
-            for (f in 0 until fixedCols.length()) {
+            for (f in 0 until minOf(fixedCols.length(), 8)) {
                 val fRuns = fixedCols.optJSONObject(f)
                     ?.optJSONObject("musicResponsiveListItemFixedColumnRenderer")
                     ?.optJSONObject("text")
                     ?.optJSONArray("runs") ?: continue
-                for (rIdx in 0 until fRuns.length()) {
+                for (rIdx in 0 until minOf(fRuns.length(), MAX_RUNS_EXAMINED)) {
                     val txt = fRuns.optJSONObject(rIdx)?.optString("text", "")?.trim().orEmpty()
                     val parsed = parseDurationToSeconds(txt)
                     if (parsed > 0L) {
@@ -464,14 +610,14 @@ class MusicRepository {
         }
 
         if (cols != null && cols.length() > 1) {
-            for (cIdx in 1 until cols.length()) {
+            for (cIdx in 1 until minOf(cols.length(), 8)) {
                 val runs = cols.optJSONObject(cIdx)
                     ?.optJSONObject("musicResponsiveListItemFlexColumnRenderer")
                     ?.optJSONObject("text")
                     ?.optJSONArray("runs") ?: continue
-                for (rIdx in 0 until runs.length()) {
+                for (rIdx in 0 until minOf(runs.length(), MAX_RUNS_EXAMINED)) {
                     val runObj = runs.optJSONObject(rIdx) ?: continue
-                    val txt = runObj.optString("text", "").trim()
+                    val txt = runObj.optString("text", "").trim().take(MAX_TRACK_ARTIST_CHARS)
                     if (txt.isEmpty()) continue
 
                     val parsedDur = parseDurationToSeconds(txt)
@@ -500,26 +646,27 @@ class MusicRepository {
         val finalArtist = artist.ifBlank { fallbackArtist }.ifBlank { "Unknown Artist" }
             .replace(" - Topic", "")
             .trim()
+            .take(MAX_TRACK_ARTIST_CHARS)
         return Pair(finalArtist, durationSec)
     }
 
     private fun extractVideoIdFromResponsiveItem(r: org.json.JSONObject, cols: org.json.JSONArray?): String {
         val fromPlaylistData = r.optJSONObject("playlistItemData")?.optString("videoId", "").orEmpty()
-        if (fromPlaylistData.isNotBlank()) return fromPlaylistData
+        if (fromPlaylistData.isNotBlank() && fromPlaylistData.length <= MAX_TRACK_ID_CHARS) return fromPlaylistData
 
         if (cols != null) {
-            for (c in 0 until cols.length()) {
+            for (c in 0 until minOf(cols.length(), 8)) {
                 val runs = cols.optJSONObject(c)
                     ?.optJSONObject("musicResponsiveListItemFlexColumnRenderer")
                     ?.optJSONObject("text")
                     ?.optJSONArray("runs") ?: continue
-                for (k in 0 until runs.length()) {
+                for (k in 0 until minOf(runs.length(), MAX_RUNS_EXAMINED)) {
                     val vid = runs.optJSONObject(k)
                         ?.optJSONObject("navigationEndpoint")
                         ?.optJSONObject("watchEndpoint")
                         ?.optString("videoId", "")
                         .orEmpty()
-                    if (vid.isNotBlank()) return vid
+                    if (vid.isNotBlank() && vid.length <= MAX_TRACK_ID_CHARS) return vid
                 }
             }
         }
@@ -532,24 +679,24 @@ class MusicRepository {
             ?.optJSONObject("watchEndpoint")
             ?.optString("videoId", "")
             .orEmpty()
-        if (fromOverlay.isNotBlank()) return fromOverlay
+        if (fromOverlay.isNotBlank() && fromOverlay.length <= MAX_TRACK_ID_CHARS) return fromOverlay
 
         val fromDirectNav = r.optJSONObject("navigationEndpoint")
             ?.optJSONObject("watchEndpoint")
             ?.optString("videoId", "")
             .orEmpty()
-        if (fromDirectNav.isNotBlank()) return fromDirectNav
+        if (fromDirectNav.isNotBlank() && fromDirectNav.length <= MAX_TRACK_ID_CHARS) return fromDirectNav
 
         val menuItems = r.optJSONObject("menu")?.optJSONObject("menuRenderer")?.optJSONArray("items")
         if (menuItems != null) {
-            for (m in 0 until menuItems.length()) {
+            for (m in 0 until minOf(menuItems.length(), 32)) {
                 val navVid = menuItems.optJSONObject(m)
                     ?.optJSONObject("menuNavigationItemRenderer")
                     ?.optJSONObject("navigationEndpoint")
                     ?.optJSONObject("watchEndpoint")
                     ?.optString("videoId", "")
                     .orEmpty()
-                if (navVid.isNotBlank()) return navVid
+                if (navVid.isNotBlank() && navVid.length <= MAX_TRACK_ID_CHARS) return navVid
             }
         }
 
@@ -579,6 +726,8 @@ class MusicRepository {
             val videosList = videosDeferred.await()
 
             val merged = LinkedHashMap<String, Track>()
+            /* Each source list is already capped; the merge is too, so
+               three capped lists cannot triple the retained result. */
             /* Prioritize official YouTube Music Songs (Official Audio) at #1-#5 */
             for (t in songsList.take(8)) {
                 if (t.id.isNotBlank() && !merged.containsKey(t.id)) {
@@ -586,6 +735,7 @@ class MusicRepository {
                 }
             }
             for (t in generalList) {
+                if (merged.size >= MAX_SEARCH_TRACKS) break
                 if (t.id.isNotBlank()) {
                     val existing = merged[t.id]
                     if (existing == null) {
@@ -596,6 +746,7 @@ class MusicRepository {
                 }
             }
             for (t in songsList.drop(8)) {
+                if (merged.size >= MAX_SEARCH_TRACKS) break
                 val existing = merged[t.id]
                 if (existing == null) {
                     merged[t.id] = t
@@ -604,6 +755,7 @@ class MusicRepository {
                 }
             }
             for (t in videosList) {
+                if (merged.size >= MAX_SEARCH_TRACKS) break
                 val existing = merged[t.id]
                 if (existing == null) {
                     merged[t.id] = t
@@ -625,9 +777,11 @@ class MusicRepository {
 
         val combinedMap = LinkedHashMap<String, Track>()
         for (t in ytmTracks) {
+            if (combinedMap.size >= MAX_SEARCH_TRACKS) break
             if (t.id.isNotBlank()) combinedMap[t.id] = t
         }
         for (t in fallbackTracks) {
+            if (combinedMap.size >= MAX_SEARCH_TRACKS) break
             if (t.id.isNotBlank() && !combinedMap.containsKey(t.id)) {
                 combinedMap[t.id] = t
             }
@@ -652,8 +806,9 @@ class MusicRepository {
             )
             searchExtractor.fetchPage()
             val page = searchExtractor.initialPage
-            page.items
+            page.items.asSequence()
                 .filterIsInstance<StreamInfoItem>()
+                .take(MAX_SEARCH_TRACKS)
                 .mapNotNull { item ->
                     val vid = item.url.substringAfter("v=").substringBefore("&").trim()
                     if (vid.isBlank()) return@mapNotNull null
@@ -661,15 +816,17 @@ class MusicRepository {
                         ?: item.thumbnails.lastOrNull()?.url
                         ?: item.thumbnails.firstOrNull()?.url
                         ?: ""
-                    Track(
-                        id = vid,
-                        url = "https://www.youtube.com/watch?v=$vid",
-                        title = cleanTrackTitle(item.name ?: "Unknown Title"),
-                        artist = item.uploaderName?.replace(" - Topic", "")?.trim() ?: "Unknown Artist",
-                        thumbnailUrl = upgradeThumbnailUrl(rawThumb),
-                        durationSeconds = item.duration.coerceAtLeast(0L)
+                    sanitizeTrack(
+                        Track(
+                            id = vid,
+                            url = "https://www.youtube.com/watch?v=$vid",
+                            title = cleanTrackTitle(item.name ?: "Unknown Title"),
+                            artist = item.uploaderName?.replace(" - Topic", "")?.trim() ?: "Unknown Artist",
+                            thumbnailUrl = upgradeThumbnailUrl(rawThumb),
+                            durationSeconds = item.duration.coerceAtLeast(0L)
+                        )
                     )
-                }
+                }.toList()
         } catch (e: Exception) {
             Log.e("MusicRepository", "NewPipe search failed: ${e.message}")
             emptyList()
@@ -729,12 +886,17 @@ class MusicRepository {
                was cancelled; do not start the POST in that case. */
             coroutineContext.ensureActive()
             val response = client.newCall(reqBuilder.build()).executeCancellable()
-            val jsonStr = response.use { it.body.readStringCapped(MAX_INNERTUBE_BYTES) } ?: return emptyList()
+            val jsonStr = response.use { resp ->
+                if (resp.code == 400) invalidateVisitorDataIfCurrent(visitorData)
+                resp.body.readStringCapped(MAX_INNERTUBE_BYTES)
+            } ?: return emptyList()
             val canUseNativeSongParser = params == null || params == YTM_PARAMS_SONGS || params == YTM_PARAMS_VIDEOS
             val nativeParsed = if (canUseNativeSongParser) {
                 com.ayashii.kuro.data.native.KuroNativeCore.parseYtmSearch(jsonStr)
+                    ?.let { sanitizeTracks(it, MAX_SEARCH_TRACKS) }
             } else null
-            nativeParsed ?: parseYtmSearchTracks(org.json.JSONObject(jsonStr))
+            nativeParsed ?: parseInnerTubeJson(jsonStr)?.let { parseYtmSearchTracks(it) }
+                ?: emptyList()
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -773,7 +935,7 @@ class MusicRepository {
             if (videoId.isBlank()) {
                 val buttons = cardShelf.optJSONArray("buttons")
                 if (buttons != null) {
-                    for (b in 0 until buttons.length()) {
+                    for (b in 0 until minOf(buttons.length(), 32)) {
                         val bVid = buttons.optJSONObject(b)
                             ?.optJSONObject("buttonRenderer")
                             ?.optJSONObject("command")
@@ -792,7 +954,7 @@ class MusicRepository {
                     ?.optJSONObject("menuRenderer")
                     ?.optJSONArray("items")
                 if (menuItems != null) {
-                    for (m in 0 until menuItems.length()) {
+                    for (m in 0 until minOf(menuItems.length(), 32)) {
                         val mVid = menuItems.optJSONObject(m)
                             ?.optJSONObject("menuNavigationItemRenderer")
                             ?.optJSONObject("navigationEndpoint")
@@ -807,13 +969,14 @@ class MusicRepository {
                 }
             }
 
-            if (videoId.isNotBlank() && title.isNotBlank()) {
+            if (videoId.isNotBlank() && videoId.length <= MAX_TRACK_ID_CHARS && title.isNotBlank()) {
                 val subRuns = cardShelf.optJSONObject("subtitle")?.optJSONArray("runs")
                 var artist = "Unknown Artist"
                 var durationSec = 0L
                 if (subRuns != null) {
-                    for (k in 0 until subRuns.length()) {
+                    for (k in 0 until minOf(subRuns.length(), MAX_RUNS_EXAMINED)) {
                         val txt = subRuns.optJSONObject(k)?.optString("text", "")?.trim().orEmpty()
+                            .take(MAX_TRACK_ARTIST_CHARS)
                         if (txt.isEmpty()) continue
                         val d = parseDurationToSeconds(txt)
                         if (d > 0L && durationSec <= 0L) {
@@ -834,7 +997,7 @@ class MusicRepository {
                     thumbs.optJSONObject(thumbs.length() - 1)?.optString("url", "").orEmpty()
                 } else ""
 
-                results.add(
+                sanitizeTrack(
                     Track(
                         id = videoId,
                         url = "https://www.youtube.com/watch?v=$videoId",
@@ -843,12 +1006,13 @@ class MusicRepository {
                         thumbnailUrl = upgradeThumbnailUrl(thumbUrl),
                         durationSeconds = durationSec
                     )
-                )
+                )?.let { results.add(it) }
             }
 
             val subContents = cardShelf.optJSONArray("contents")
             if (subContents != null) {
-                for (i in 0 until subContents.length()) {
+                for (i in 0 until minOf(subContents.length(), 64)) {
+                    if (results.size >= 32) break
                     val itemObj = subContents.optJSONObject(i) ?: continue
                     parseSingleTrackItem(itemObj)?.let { results.add(it) }
                 }
@@ -860,23 +1024,27 @@ class MusicRepository {
     private fun parseYtmSearchTracks(root: org.json.JSONObject): List<Track> {
         val list = mutableListOf<Track>()
         val seenIds = HashSet<String>()
+        var examined = 0
         try {
             val tabs = root.optJSONObject("contents")
                 ?.optJSONObject("tabbedSearchResultsRenderer")
                 ?.optJSONArray("tabs") ?: return emptyList()
 
-            for (tIdx in 0 until tabs.length()) {
+            for (tIdx in 0 until minOf(tabs.length(), 8)) {
                 val sections = tabs.optJSONObject(tIdx)
                     ?.optJSONObject("tabRenderer")
                     ?.optJSONObject("content")
                     ?.optJSONObject("sectionListRenderer")
                     ?.optJSONArray("contents") ?: continue
 
-                for (s in 0 until sections.length()) {
+                for (s in 0 until minOf(sections.length(), 64)) {
+                    if (list.size >= MAX_SEARCH_TRACKS || examined >= MAX_SEARCH_ITEMS_EXAMINED) break
                     val secObj = sections.optJSONObject(s) ?: continue
 
                     secObj.optJSONObject("musicCardShelfRenderer")?.let { cardShelf ->
+                        examined++
                         for (trk in parseCardShelfTrack(cardShelf)) {
+                            if (list.size >= MAX_SEARCH_TRACKS) break
                             if (trk.id.isNotBlank() && seenIds.add(trk.id)) {
                                 list.add(trk)
                             }
@@ -886,6 +1054,8 @@ class MusicRepository {
                     val shelf = secObj.optJSONObject("musicShelfRenderer") ?: continue
                     val items = shelf.optJSONArray("contents") ?: continue
                     for (i in 0 until items.length()) {
+                        if (list.size >= MAX_SEARCH_TRACKS || examined >= MAX_SEARCH_ITEMS_EXAMINED) break
+                        examined++
                         val itemObj = items.optJSONObject(i) ?: continue
                         val parsed = parseSingleTrackItem(itemObj)
                         if (parsed != null && parsed.id.isNotBlank() && seenIds.add(parsed.id)) {
@@ -941,16 +1111,17 @@ class MusicRepository {
                     if (resp.isSuccessful) resp.body.readStringCapped(MAX_INNERTUBE_BYTES) else null
                 }
             if (!jsonStr.isNullOrBlank()) {
-                val root = org.json.JSONObject(jsonStr)
-                val sections = root.optJSONArray("contents")
+                val root = parseInnerTubeJson(jsonStr)
+                val sections = root?.optJSONArray("contents")
                 if (sections != null) {
                     val out = ArrayList<String>(10)
                     val seen = HashSet<String>()
-                    for (s in 0 until sections.length()) {
+                    for (s in 0 until minOf(sections.length(), 8)) {
                         val items = sections.optJSONObject(s)
                             ?.optJSONObject("searchSuggestionsSectionRenderer")
                             ?.optJSONArray("contents") ?: continue
-                        for (i in 0 until items.length()) {
+                        for (i in 0 until minOf(items.length(), 32)) {
+                            if (out.size >= MAX_SUGGESTIONS) break
                             val itemObj = items.optJSONObject(i) ?: continue
                             val renderer = itemObj.optJSONObject("searchSuggestionRenderer")
                                 ?: itemObj.optJSONObject("historySuggestionRenderer")
@@ -964,13 +1135,20 @@ class MusicRepository {
                                 val runs = renderer.optJSONObject("suggestion")?.optJSONArray("runs")
                                 if (runs != null) {
                                     val sb = StringBuilder()
-                                    for (r in 0 until runs.length()) {
-                                        sb.append(runs.optJSONObject(r)?.optString("text", "").orEmpty())
+                                    for (r in 0 until minOf(runs.length(), 16)) {
+                                        if (sb.length >= MAX_SUGGESTION_CHARS) break
+                                        sb.append(
+                                            runs.optJSONObject(r)?.optString("text", "").orEmpty()
+                                                .take(MAX_SUGGESTION_CHARS - sb.length)
+                                        )
                                     }
                                     suggestionText = sb.toString().trim()
                                 }
                             }
-                            if (suggestionText.isNotEmpty() && seen.add(suggestionText.lowercase())) {
+                            if (suggestionText.isNotEmpty() &&
+                                suggestionText.length <= MAX_SUGGESTION_CHARS &&
+                                seen.add(suggestionText.lowercase())
+                            ) {
                                 out.add(suggestionText)
                             }
                         }
@@ -1090,10 +1268,17 @@ class MusicRepository {
         fallbackSubtitle: String = "",
         fallbackThumb: String = ""
     ): PlaylistBrowseDetails = withContext(Dispatchers.IO) {
-        var resolvedTitle = fallbackTitle
-        var resolvedSubtitle = fallbackSubtitle
+        /* Bind the whole fetch to the account current at entry
+           (run-2 #46): every page below carries this generation and
+           a stale result is discarded instead of returning the
+           previous account's private playlist to the next session.
+           A switch that already happened before entry cannot be
+           detected here; that still needs the caller to check. */
+        val generation = accountGenerationOrNull()
+        var resolvedTitle = fallbackTitle.take(MAX_TRACK_TITLE_CHARS)
+        var resolvedSubtitle = fallbackSubtitle.take(MAX_TRACK_ARTIST_CHARS)
         var resolvedDesc = ""
-        var resolvedThumb = fallbackThumb
+        var resolvedThumb = fallbackThumb.takeIf { it.length <= MAX_THUMBNAIL_URL_CHARS }.orEmpty()
         val tracks = mutableListOf<Track>()
         val seenIds = HashSet<String>()
 
@@ -1107,8 +1292,9 @@ class MusicRepository {
                 rawPlaylist.startsWith("RDQM")
 
             if (isDirectMixQueue && rawBrowse.isBlank()) {
-                val mixTracks = getWatchPlaylistTracks(rawPlaylist)
+                val mixTracks = getWatchPlaylistTracks(rawPlaylist, expectedGeneration = generation)
                 for (t in mixTracks) {
+                    if (tracks.size >= MAX_BROWSE_TRACKS) break
                     if (t.id.isNotBlank() && seenIds.add(t.id)) {
                         tracks.add(t)
                     }
@@ -1130,8 +1316,8 @@ class MusicRepository {
                     else -> ""
                 }
 
-                if (targetBrowse.isNotBlank()) {
-                    val json = postYtmBrowse(targetBrowse, allowAnonymous = true)
+                if (targetBrowse.isNotBlank() && targetBrowse.length <= MAX_TRACK_ID_CHARS) {
+                    val json = postYtmBrowse(targetBrowse, allowAnonymous = true, generation = generation)
                     if (json != null) {
                         val headerNode = json.optJSONObject("header")
                             ?.let { h ->
@@ -1160,7 +1346,7 @@ class MusicRepository {
 
                         if (headerNode != null) {
                             val hTitle = extractRunsText(headerNode.optJSONObject("title"))
-                            if (hTitle.isNotBlank()) resolvedTitle = hTitle
+                            if (hTitle.isNotBlank()) resolvedTitle = hTitle.take(MAX_TRACK_TITLE_CHARS)
                             val hSub = extractRunsText(headerNode.optJSONObject("subtitle"))
                                 .ifBlank { extractRunsText(headerNode.optJSONObject("straplineTextOne")) }
                             if (hSub.isNotBlank()) resolvedSubtitle = hSub
@@ -1168,6 +1354,7 @@ class MusicRepository {
                             if (hSecondSub.isNotBlank()) {
                                 resolvedSubtitle = if (resolvedSubtitle.isNotBlank()) "$resolvedSubtitle • $hSecondSub" else hSecondSub
                             }
+                            resolvedSubtitle = resolvedSubtitle.take(MAX_TRACK_ARTIST_CHARS)
                             val hDesc = extractRunsText(headerNode.optJSONObject("description"))
                                 .ifBlank {
                                     extractRunsText(
@@ -1176,7 +1363,7 @@ class MusicRepository {
                                             ?.optJSONObject("description")
                                     )
                                 }
-                            if (hDesc.isNotBlank()) resolvedDesc = hDesc
+                            if (hDesc.isNotBlank()) resolvedDesc = hDesc.take(MAX_RUNS_TEXT_CHARS)
 
                             val hThumbs = headerNode.optJSONObject("thumbnail")
                                 ?.let { tObj ->
@@ -1193,8 +1380,11 @@ class MusicRepository {
                             }
                         }
 
-                        val paginated = parseBrowseTracksFromRoot(json, targetBrowse, maxPages = 6)
+                        val paginated = parseBrowseTracksFromRoot(
+                            json, targetBrowse, maxPages = 6, generation = generation
+                        )
                         for (t in paginated) {
+                            if (tracks.size >= MAX_BROWSE_TRACKS) break
                             if (t.id.isNotBlank() && seenIds.add(t.id)) {
                                 val enriched = if (t.thumbnailUrl.isBlank() && resolvedThumb.isNotBlank()) {
                                     t.copy(thumbnailUrl = resolvedThumb)
@@ -1206,19 +1396,27 @@ class MusicRepository {
                 }
             }
 
-            if (tracks.isEmpty() && rawPlaylist.isNotBlank()) {
-                val nextTracks = getWatchPlaylistTracks(rawPlaylist.removePrefix("VL"))
+            if (tracks.isEmpty() && rawPlaylist.isNotBlank() &&
+                rawPlaylist.length <= MAX_TRACK_ID_CHARS
+            ) {
+                val nextTracks = getWatchPlaylistTracks(
+                    rawPlaylist.removePrefix("VL"), expectedGeneration = generation
+                )
                 for (t in nextTracks) {
+                    if (tracks.size >= MAX_BROWSE_TRACKS) break
                     if (t.id.isNotBlank() && seenIds.add(t.id)) {
                         tracks.add(t)
                     }
                 }
             }
 
-            if (tracks.isEmpty() && rawBrowse.startsWith("VL")) {
+            if (tracks.isEmpty() && rawBrowse.startsWith("VL") &&
+                rawBrowse.length <= MAX_TRACK_ID_CHARS
+            ) {
                 val stripped = rawBrowse.removePrefix("VL")
-                val nextTracks = getWatchPlaylistTracks(stripped)
+                val nextTracks = getWatchPlaylistTracks(stripped, expectedGeneration = generation)
                 for (t in nextTracks) {
+                    if (tracks.size >= MAX_BROWSE_TRACKS) break
                     if (t.id.isNotBlank() && seenIds.add(t.id)) {
                         tracks.add(t)
                     }
@@ -1228,6 +1426,17 @@ class MusicRepository {
             Log.e("MusicRepository", "getPlaylistBrowseDetails error: ${e.message}")
         }
 
+        if (!isGenerationCurrent(generation)) {
+            /* Account switched mid-fetch: return nothing fetched
+               under the previous account, not even its header. */
+            return@withContext PlaylistBrowseDetails(
+                title = "Mix",
+                subtitle = "",
+                tracks = emptyList(),
+                browseId = browseId,
+                playlistId = playlistId
+            )
+        }
         if (resolvedThumb.isBlank()) {
             resolvedThumb = tracks.firstOrNull()?.thumbnailUrl.orEmpty()
         }
@@ -1243,10 +1452,15 @@ class MusicRepository {
         )
     }
 
-    suspend fun getWatchPlaylistTracks(playlistId: String, videoId: String? = null): List<Track> = withContext(Dispatchers.IO) {
+    suspend fun getWatchPlaylistTracks(
+        playlistId: String,
+        videoId: String? = null,
+        expectedGeneration: Long? = accountGenerationOrNull()
+    ): List<Track> = withContext(Dispatchers.IO) {
         if (playlistId.isBlank() && videoId.isNullOrBlank()) return@withContext emptyList()
         val cleanPid = playlistId.trim()
-        val generation = accountGenerationOrNull()
+        if (cleanPid.length > MAX_TRACK_ID_CHARS) return@withContext emptyList()
+        val generation = expectedGeneration
         try {
             val auth = com.ayashii.kuro.data.auth.AuthManager.getInstance()
             val origin = "https://music.youtube.com"
@@ -1294,13 +1508,18 @@ class MusicRepository {
             reqBuilder.post(payload.toString().toRequestBody("application/json".toMediaType()))
 
             val jsonStr = HttpClientProvider.client.newCall(reqBuilder.build()).execute().use { resp ->
+                if (resp.code == 400) invalidateVisitorDataIfCurrent(visitorData)
                 if (!resp.isSuccessful) return@withContext emptyList()
                 resp.body.readStringCapped(MAX_INNERTUBE_BYTES).orEmpty()
             }
             if (jsonStr.isBlank()) return@withContext emptyList()
 
-            val parsed = parseWatchNextQueueItems(org.json.JSONObject(jsonStr), excludeVideoId = null)
-            if (parsed.isNotEmpty()) return@withContext parsed
+            val parsed = parseInnerTubeJson(jsonStr)
+                ?.let { parseWatchNextQueueItems(it, excludeVideoId = null) }
+                .orEmpty()
+            if (parsed.isNotEmpty() && isGenerationCurrent(generation)) {
+                return@withContext parsed
+            }
         } catch (e: Exception) {
             Log.e("MusicRepository", "getWatchPlaylistTracks error: ${e.message}")
         }
@@ -1397,45 +1616,47 @@ class MusicRepository {
             if (jsonStr.isBlank()) return@withContext emptyList()
 
             val nativeParsed = com.ayashii.kuro.data.native.KuroNativeCore.parseAutomix(jsonStr, videoId)
-                ?.take(50)
+                ?.let { sanitizeTracks(it, 50) }
             if (nativeParsed != null && nativeParsed.isNotEmpty()) {
                 if (isGenerationCurrent(generation)) synchronized(radioCache) { radioCache.put(cacheKey, Pair(nativeParsed, now)) }
                 return@withContext nativeParsed
             }
 
-            val json = org.json.JSONObject(jsonStr)
-            val tabs = json.optJSONObject("contents")
+            val json = parseInnerTubeJson(jsonStr)
+            val tabs = json?.optJSONObject("contents")
                 ?.optJSONObject("singleColumnMusicWatchNextResultsRenderer")
                 ?.optJSONObject("tabbedRenderer")
                 ?.optJSONObject("watchNextTabbedResultsRenderer")
-                ?.optJSONArray("tabs") ?: return@withContext emptyList()
+                ?.optJSONArray("tabs")
 
             var queueTab: org.json.JSONObject? = null
-            for (ti in 0 until tabs.length()) {
-                val q = tabs.optJSONObject(ti)?.optJSONObject("tabRenderer")
-                    ?.optJSONObject("content")?.optJSONObject("musicQueueRenderer")
-                if (q != null) {
-                    queueTab = q
-                    break
+            if (tabs != null) {
+                for (ti in 0 until minOf(tabs.length(), 8)) {
+                    val q = tabs.optJSONObject(ti)?.optJSONObject("tabRenderer")
+                        ?.optJSONObject("content")?.optJSONObject("musicQueueRenderer")
+                    if (q != null) {
+                        queueTab = q
+                        break
+                    }
                 }
-            }
-            if (queueTab == null) {
-                queueTab = tabs.optJSONObject(0)?.optJSONObject("tabRenderer")
-                    ?.optJSONObject("content")?.optJSONObject("musicQueueRenderer")
+                if (queueTab == null) {
+                    queueTab = tabs.optJSONObject(0)?.optJSONObject("tabRenderer")
+                        ?.optJSONObject("content")?.optJSONObject("musicQueueRenderer")
+                }
             }
 
             val items = queueTab?.optJSONObject("content")
                 ?.optJSONObject("playlistPanelRenderer")?.optJSONArray("contents") ?: org.json.JSONArray()
 
             val radioList = mutableListOf<Track>()
-            for (i in 0 until items.length()) {
+            for (i in 0 until minOf(items.length(), MAX_WATCH_QUEUE_ITEMS_EXAMINED)) {
                 if (radioList.size >= 50) break
                 val rawItem = items.optJSONObject(i) ?: continue
                 val unwrapped = rawItem.optJSONObject("playlistPanelVideoWrapperRenderer")
                     ?.optJSONObject("primaryRenderer") ?: rawItem
                 val r = unwrapped.optJSONObject("playlistPanelVideoRenderer") ?: continue
                 val vid = r.optString("videoId", "")
-                if (vid.isBlank() || vid == videoId) continue
+                if (vid.isBlank() || vid.length > MAX_TRACK_ID_CHARS || vid == videoId) continue
 
                 val t = r.optJSONObject("title")?.optJSONArray("runs")?.optJSONObject(0)?.optString("text", "") ?: ""
                 val a = r.optJSONObject("longBylineText")?.optJSONArray("runs")?.optJSONObject(0)?.optString("text", "Unknown Artist") ?: "Unknown Artist"
@@ -1447,16 +1668,16 @@ class MusicRepository {
                     thumbs.optJSONObject(thumbs.length() - 1)?.optString("url", "") ?: ""
                 } else ""
 
-                radioList.add(
+                sanitizeTrack(
                     Track(
                         id = vid,
                         url = "https://www.youtube.com/watch?v=$vid",
                         title = cleanTrackTitle(t),
-                        artist = a.replace(" - Topic", ""),
+                        artist = a.replace(" - Topic", "").trim().take(MAX_TRACK_ARTIST_CHARS),
                         thumbnailUrl = upgradeThumbnailUrl(thumbUrl),
                         durationSeconds = durSec
                     )
-                )
+                )?.let { radioList.add(it) }
             }
             if (radioList.isNotEmpty()) {
                 if (isGenerationCurrent(generation)) synchronized(radioCache) { radioCache.put(cacheKey, Pair(radioList, now)) }
@@ -1476,8 +1697,9 @@ class MusicRepository {
         return try {
             ensureExtractorReady()
             val streamInfo = StreamInfo.getInfo(service, "https://www.youtube.com/watch?v=$videoId")
-            streamInfo.relatedItems
+            streamInfo.relatedItems.asSequence()
                 .filterIsInstance<StreamInfoItem>()
+                .take(50)
                 .mapNotNull { item ->
                     val vid = item.url.substringAfter("v=").substringBefore("&").trim()
                     if (vid.isBlank() || vid == videoId) return@mapNotNull null
@@ -1485,15 +1707,17 @@ class MusicRepository {
                         ?: item.thumbnails.lastOrNull()?.url
                         ?: item.thumbnails.firstOrNull()?.url
                         ?: ""
-                    Track(
-                        id = vid,
-                        url = "https://www.youtube.com/watch?v=$vid",
-                        title = cleanTrackTitle(item.name ?: "Unknown Title"),
-                        artist = item.uploaderName?.replace(" - Topic", "")?.trim() ?: "Unknown Artist",
-                        thumbnailUrl = upgradeThumbnailUrl(rawThumb),
-                        durationSeconds = item.duration.coerceAtLeast(0L)
+                    sanitizeTrack(
+                        Track(
+                            id = vid,
+                            url = "https://www.youtube.com/watch?v=$vid",
+                            title = cleanTrackTitle(item.name ?: "Unknown Title"),
+                            artist = item.uploaderName?.replace(" - Topic", "")?.trim() ?: "Unknown Artist",
+                            thumbnailUrl = upgradeThumbnailUrl(rawThumb),
+                            durationSeconds = item.duration.coerceAtLeast(0L)
+                        )
                     )
-                }
+                }.toList()
         } catch (e: Exception) {
             Log.d("MusicRepository", "NewPipe related tracks fallback failed: ${e.message}")
             emptyList()
@@ -1508,7 +1732,7 @@ class MusicRepository {
             ?.optJSONArray("tabs") ?: return emptyList()
 
         var queueTab: org.json.JSONObject? = null
-        for (ti in 0 until tabs.length()) {
+        for (ti in 0 until minOf(tabs.length(), 8)) {
             val q = tabs.optJSONObject(ti)?.optJSONObject("tabRenderer")
                 ?.optJSONObject("content")?.optJSONObject("musicQueueRenderer")
             if (q != null) {
@@ -1526,13 +1750,16 @@ class MusicRepository {
 
         val out = mutableListOf<Track>()
         val seen = HashSet<String>()
-        for (i in 0 until items.length()) {
+        for (i in 0 until minOf(items.length(), MAX_WATCH_QUEUE_ITEMS_EXAMINED)) {
+            if (out.size >= MAX_WATCH_QUEUE_TRACKS) break
             val rawItem = items.optJSONObject(i) ?: continue
             val unwrapped = rawItem.optJSONObject("playlistPanelVideoWrapperRenderer")
                 ?.optJSONObject("primaryRenderer") ?: rawItem
             val r = unwrapped.optJSONObject("playlistPanelVideoRenderer") ?: continue
             val vid = r.optString("videoId", "")
-            if (vid.isBlank() || (excludeVideoId != null && vid == excludeVideoId)) continue
+            if (vid.isBlank() || vid.length > MAX_TRACK_ID_CHARS ||
+                (excludeVideoId != null && vid == excludeVideoId)
+            ) continue
             if (!seen.add(vid)) continue
 
             val t = extractRunsText(r.optJSONObject("title"))
@@ -1545,16 +1772,16 @@ class MusicRepository {
                 thumbs.optJSONObject(thumbs.length() - 1)?.optString("url", "") ?: ""
             } else ""
 
-            out.add(
+            sanitizeTrack(
                 Track(
                     id = vid,
                     url = "https://www.youtube.com/watch?v=$vid",
                     title = cleanTrackTitle(t.ifBlank { "Unknown Title" }),
-                    artist = a.replace(" - Topic", "").trim(),
+                    artist = a.replace(" - Topic", "").trim().take(MAX_TRACK_ARTIST_CHARS),
                     thumbnailUrl = upgradeThumbnailUrl(thumbUrl),
                     durationSeconds = durSec
                 )
-            )
+            )?.let { out.add(it) }
         }
         return out
     }
@@ -1572,14 +1799,16 @@ class MusicRepository {
                 ?.optJSONObject("chipCloudRenderer")
                 ?.optJSONArray("chips") ?: return
             val map = LinkedHashMap<String, String>()
-            for (i in 0 until chips.length()) {
+            for (i in 0 until minOf(chips.length(), MAX_MOOD_CHIPS)) {
                 val chip = chips.optJSONObject(i)?.optJSONObject("chipCloudChipRenderer") ?: continue
-                val text = extractRunsText(chip.optJSONObject("text"))
+                val text = extractRunsText(chip.optJSONObject("text")).take(MAX_SUGGESTION_CHARS)
                 val params = chip.optJSONObject("navigationEndpoint")
                     ?.optJSONObject("browseEndpoint")
                     ?.optString("params", "")
                     .orEmpty()
-                if (text.isNotBlank() && params.isNotBlank()) {
+                if (text.isNotBlank() && params.isNotBlank() &&
+                    params.length <= MAX_CONTINUATION_TOKEN_CHARS
+                ) {
                     map[text] = params
                 }
             }
@@ -1590,8 +1819,13 @@ class MusicRepository {
     }
 
     suspend fun getExploreShelves(browseId: String): List<HomeSection> = withContext(Dispatchers.IO) {
+        /* Same generation binding as playlist browse (#46). */
+        val generation = accountGenerationOrNull()
         try {
-            val json = postYtmBrowse(browseId, allowAnonymous = true) ?: return@withContext emptyList()
+            if (browseId.length > MAX_TRACK_ID_CHARS) return@withContext emptyList()
+            val json = postYtmBrowse(browseId, allowAnonymous = true, generation = generation)
+                ?: return@withContext emptyList()
+            if (!isGenerationCurrent(generation)) return@withContext emptyList()
             parseYtmSections(json, "Explore")
         } catch (e: Exception) {
             Log.e("MusicRepository", "getExploreShelves($browseId) error: ${e.message}")
@@ -1649,9 +1883,10 @@ class MusicRepository {
                 reqBuilder.post(payload.toString().toRequestBody("application/json".toMediaType()))
 
                 client.newCall(reqBuilder.build()).execute().use { resp ->
+                    if (resp.code == 400) invalidateVisitorDataIfCurrent(visitorData)
                     if (resp.isSuccessful) {
                         val body = resp.body.readStringCapped(MAX_INNERTUBE_BYTES) ?: return null
-                        return org.json.JSONObject(body)
+                        return parseInnerTubeJson(body)
                     }
                 }
                 return null
@@ -1674,7 +1909,10 @@ class MusicRepository {
                     if (filterParams.isNullOrBlank() && isGenerationCurrent(generation)) {
                         extractHomeMoodChips(homeJson)
                     }
-                    result.addAll(parseYtmSections(homeJson, defaultHomeTitle))
+                    result.addAll(
+                        parseYtmSections(homeJson, defaultHomeTitle)
+                            .take(MAX_HOME_SECTIONS_TOTAL)
+                    )
                     var homeCont = homeJson.optJSONObject("contents")
                         ?.optJSONObject("singleColumnBrowseResultsRenderer")
                         ?.optJSONArray("tabs")
@@ -1686,7 +1924,7 @@ class MusicRepository {
                         ?.optJSONObject(0)
                         ?.optJSONObject("nextContinuationData")
                         ?.optString("continuation")
-                        ?.takeIf { it.isNotBlank() }
+                        ?.takeIf { it.isNotBlank() && it.length <= MAX_CONTINUATION_TOKEN_CHARS }
                     val maxContPages = if (skipExplore) {
                         MAX_CONT_PAGES_REFRESH
                     } else if (filterParams.isNullOrBlank()) {
@@ -1695,25 +1933,30 @@ class MusicRepository {
                         3
                     }
                     var contPages = 0
-                    while (homeCont != null && contPages < maxContPages) {
+                    while (homeCont != null && contPages < maxContPages &&
+                        result.size < MAX_HOME_SECTIONS_TOTAL
+                    ) {
                         val nextHomeJson = fetchBrowse("FEmusic_home", homeCont) ?: break
                         val contSecList = nextHomeJson.optJSONObject("continuationContents")
                             ?.optJSONObject("sectionListContinuation")
                         val contSections = contSecList?.optJSONArray("contents")
                         if (contSections != null) {
-                            result.addAll(parseYtmSectionsArray(contSections, defaultHomeTitle))
+                            result.addAll(
+                                parseYtmSectionsArray(contSections, defaultHomeTitle)
+                                    .take(MAX_HOME_SECTIONS_TOTAL - result.size)
+                            )
                         }
                         homeCont = contSecList?.optJSONArray("continuations")
                             ?.optJSONObject(0)
                             ?.optJSONObject("nextContinuationData")
                             ?.optString("continuation")
-                            ?.takeIf { it.isNotBlank() }
+                            ?.takeIf { it.isNotBlank() && it.length <= MAX_CONTINUATION_TOKEN_CHARS }
                         contPages++
                     }
                 }
-                if (exploreJson != null) {
+                if (exploreJson != null && result.size < MAX_HOME_SECTIONS_TOTAL) {
                     val exploreShelves = parseYtmSections(exploreJson, getLocString(com.ayashii.kuro.R.string.home_trending_shelf_title, "Trending Songs"))
-                    result.addAll(exploreShelves)
+                    result.addAll(exploreShelves.take(MAX_HOME_SECTIONS_TOTAL - result.size))
                 }
             }
         } catch (e: Exception) {
@@ -1725,8 +1968,15 @@ class MusicRepository {
     private fun extractRunsText(obj: org.json.JSONObject?): String {
         val runs = obj?.optJSONArray("runs") ?: return ""
         val sb = StringBuilder()
-        for (i in 0 until runs.length()) {
-            sb.append(runs.optJSONObject(i)?.optString("text", "").orEmpty())
+        /* Bounded runs and total length: a crafted runs array must
+           not concatenate megabytes into a title/comment string.
+           Callers cap further to their field's limit. */
+        for (i in 0 until minOf(runs.length(), MAX_RUNS_EXAMINED)) {
+            if (sb.length >= MAX_RUNS_TEXT_CHARS) break
+            sb.append(
+                runs.optJSONObject(i)?.optString("text", "").orEmpty()
+                    .take(MAX_RUNS_TEXT_CHARS - sb.length)
+            )
         }
         return sb.toString().trim()
     }
@@ -1746,7 +1996,8 @@ class MusicRepository {
     private fun parseYtmSectionsArray(sections: org.json.JSONArray, defaultTitle: String): List<HomeSection> {
         val list = mutableListOf<HomeSection>()
         try {
-            for (s in 0 until sections.length()) {
+            for (s in 0 until minOf(sections.length(), MAX_HOME_SECTIONS_EXAMINED)) {
+                if (list.size >= MAX_HOME_SECTIONS_PER_RESPONSE) break
                 val secNode = sections.optJSONObject(s) ?: continue
                 val gridObj = secNode.optJSONObject("gridRenderer")
                 val shelfObj = secNode.optJSONObject("musicCarouselShelfRenderer")
@@ -1762,8 +2013,12 @@ class MusicRepository {
                 var shelfTitle = ""
                 if (hRuns != null) {
                     val sb = StringBuilder()
-                    for (k in 0 until hRuns.length()) {
-                        sb.append(hRuns.optJSONObject(k)?.optString("text", ""))
+                    for (k in 0 until minOf(hRuns.length(), MAX_RUNS_EXAMINED)) {
+                        if (sb.length >= MAX_TRACK_TITLE_CHARS) break
+                        sb.append(
+                            hRuns.optJSONObject(k)?.optString("text", "").orEmpty()
+                                .take(MAX_TRACK_TITLE_CHARS - sb.length)
+                        )
                     }
                     shelfTitle = sb.toString().trim()
                 }
@@ -1773,8 +2028,12 @@ class MusicRepository {
                 var strapline = ""
                 if (sRuns != null) {
                     val sb = StringBuilder()
-                    for (k in 0 until sRuns.length()) {
-                        sb.append(sRuns.optJSONObject(k)?.optString("text", ""))
+                    for (k in 0 until minOf(sRuns.length(), MAX_RUNS_EXAMINED)) {
+                        if (sb.length >= MAX_TRACK_ARTIST_CHARS) break
+                        sb.append(
+                            sRuns.optJSONObject(k)?.optString("text", "").orEmpty()
+                                .take(MAX_TRACK_ARTIST_CHARS - sb.length)
+                        )
                     }
                     strapline = sb.toString().trim()
                 }
@@ -1798,7 +2057,12 @@ class MusicRepository {
                 val trackTitleKeys = ArrayList<String>()
                 val trackArtistKeys = ArrayList<String>()
                 var hasResponsiveRows = false
-                for (i in 0 until items.length()) {
+                /* Cap examined items and kept tracks before the
+                   quadratic variant dedup below (#17): at most
+                   MAX_HOME_TRACKS_PER_SHELF^2/2 comparisons per
+                   shelf, on already length-capped title/artist. */
+                for (i in 0 until minOf(items.length(), MAX_HOME_ITEMS_PER_SHELF)) {
+                    if (tracks.size >= MAX_HOME_TRACKS_PER_SHELF) break
                     val it = items.optJSONObject(i) ?: continue
                     if (it.has("musicResponsiveListItemRenderer")) hasResponsiveRows = true
                     val track = parseSingleTrackItem(it) ?: continue
@@ -1905,6 +2169,10 @@ class MusicRepository {
                     thumbUrl = thumbs.optJSONObject(thumbs.length() - 1)?.optString("url", "") ?: ""
                 }
 
+                if (videoId.length > MAX_TRACK_ID_CHARS ||
+                    playlistId.length > MAX_TRACK_ID_CHARS ||
+                    browseId.length > MAX_TRACK_ID_CHARS
+                ) return null
                 val effectiveId = videoId.ifBlank { playlistId.ifBlank { browseId } }
                 val effectiveUrl = if (videoId.isNotBlank()) {
                     "https://www.youtube.com/watch?v=$videoId"
@@ -1912,15 +2180,17 @@ class MusicRepository {
                     "https://music.youtube.com/playlist?list=${playlistId.ifBlank { browseId }}"
                 }
 
-                return Track(
-                    id = effectiveId,
-                    url = effectiveUrl,
-                    title = cleanTrackTitle(title),
-                    artist = artist,
-                    thumbnailUrl = upgradeThumbnailUrl(thumbUrl),
-                    durationSeconds = durationSec,
-                    browseId = browseId.takeIf { it.isNotBlank() },
-                    playlistId = playlistId.takeIf { it.isNotBlank() }
+                return sanitizeTrack(
+                    Track(
+                        id = effectiveId,
+                        url = effectiveUrl,
+                        title = cleanTrackTitle(title),
+                        artist = artist,
+                        thumbnailUrl = upgradeThumbnailUrl(thumbUrl),
+                        durationSeconds = durationSec,
+                        browseId = browseId.takeIf { it.isNotBlank() },
+                        playlistId = playlistId.takeIf { it.isNotBlank() }
+                    )
                 )
             } else if (it.has("musicTwoRowItemRenderer")) {
                 val r = it.getJSONObject("musicTwoRowItemRenderer")
@@ -1944,7 +2214,7 @@ class MusicRepository {
                 if (videoId.isBlank()) {
                     val menuItems = r.optJSONObject("menu")?.optJSONObject("menuRenderer")?.optJSONArray("items")
                     if (menuItems != null) {
-                        for (m in 0 until menuItems.length()) {
+                        for (m in 0 until minOf(menuItems.length(), 32)) {
                             val mVid = menuItems.optJSONObject(m)
                                 ?.optJSONObject("menuNavigationItemRenderer")
                                 ?.optJSONObject("navigationEndpoint")
@@ -1982,14 +2252,16 @@ class MusicRepository {
                 var artist = "Unknown Artist"
                 if (subtitleRuns != null) {
                     val parts = mutableListOf<String>()
-                    for (k in 0 until subtitleRuns.length()) {
+                    for (k in 0 until minOf(subtitleRuns.length(), MAX_RUNS_EXAMINED)) {
+                        if (parts.size >= 2) break
                         val txt = subtitleRuns.optJSONObject(k)?.optString("text", "")?.trim().orEmpty()
+                            .take(MAX_TRACK_ARTIST_CHARS)
                         if (txt.isNotBlank() && txt != "•" && txt != "·") {
                             parts.add(txt.replace(" - Topic", "").trim())
                         }
                     }
                     if (parts.isNotEmpty()) {
-                        artist = parts.take(2).joinToString(" • ")
+                        artist = parts.take(2).joinToString(" • ").take(MAX_TRACK_ARTIST_CHARS)
                     }
                 }
 
@@ -2001,6 +2273,10 @@ class MusicRepository {
                     thumbUrl = thumbs.optJSONObject(thumbs.length() - 1)?.optString("url", "") ?: ""
                 }
 
+                if (videoId.length > MAX_TRACK_ID_CHARS ||
+                    playlistId.length > MAX_TRACK_ID_CHARS ||
+                    browseId.length > MAX_TRACK_ID_CHARS
+                ) return null
                 val effectiveId = videoId.ifBlank { playlistId.ifBlank { browseId } }
                 val effectiveUrl = if (videoId.isNotBlank()) {
                     "https://www.youtube.com/watch?v=$videoId"
@@ -2008,15 +2284,17 @@ class MusicRepository {
                     "https://music.youtube.com/playlist?list=${playlistId.ifBlank { browseId }}"
                 }
 
-                return Track(
-                    id = effectiveId,
-                    url = effectiveUrl,
-                    title = cleanTrackTitle(title),
-                    artist = artist,
-                    thumbnailUrl = upgradeThumbnailUrl(thumbUrl),
-                    durationSeconds = 0L,
-                    browseId = browseId.takeIf { it.isNotBlank() },
-                    playlistId = playlistId.takeIf { it.isNotBlank() }
+                return sanitizeTrack(
+                    Track(
+                        id = effectiveId,
+                        url = effectiveUrl,
+                        title = cleanTrackTitle(title),
+                        artist = artist,
+                        thumbnailUrl = upgradeThumbnailUrl(thumbUrl),
+                        durationSeconds = 0L,
+                        browseId = browseId.takeIf { it.isNotBlank() },
+                        playlistId = playlistId.takeIf { it.isNotBlank() }
+                    )
                 )
             }
         } catch (_: Exception) {}
@@ -2253,7 +2531,7 @@ class MusicRepository {
             }
             if (playerJsonStr.isBlank()) return@withContext false
 
-            val playerJson = org.json.JSONObject(playerJsonStr)
+            val playerJson = parseInnerTubeJson(playerJsonStr) ?: return@withContext false
             val trackingUrl = playerJson.optJSONObject("playbackTracking")
                 ?.optJSONObject("videostatsPlaybackUrl")
                 ?.optString("baseUrl", "")
@@ -2268,17 +2546,46 @@ class MusicRepository {
                requests: if the account changed since playback started, they
                must not be sent with the new account's cookie. Their URLs
                come from the player response body, so each one is pinged
-               only when it parses as https on a youtube.com host;
-               applyAuthToRequest re-checks the same allowlist before
-               attaching credentials. An untrusted tracking URL is skipped
-               (not fetched unauthenticated either: it could point inside
-               the user's LAN) without blocking the watchtime ping. */
+               only when it is strict https (port 443, no userinfo) on a
+               youtube.com host; applyAuthToRequest re-checks the host
+               allowlist before attaching credentials. An untrusted
+               tracking URL is skipped (not fetched unauthenticated either:
+               it could point inside the user's LAN) without blocking the
+               watchtime ping.
+               Run-2 finding 47: validating only the initial URL is not
+               enough, because OkHttp follows redirects by default and an
+               anonymous ping carries no credentials, so the base client's
+               credential interceptor would not abort a 3xx to an arbitrary
+               or private/loopback host (a signed-in ping was already
+               aborted off the auth allowlist, but not off a non-443 or
+               userinfo hop on a youtube.com host). The derived client
+               below re-validates every hop with the same strict shape +
+               tracking allowlist, so youtube.com -> youtube.com redirects
+               keep working for signed-in and anonymous pings alike while
+               any other hop is aborted before it is fetched. */
             if (!isGenerationCurrent(expectedGeneration)) return@withContext false
 
+            val pingClient = HttpClientProvider.client.newBuilder()
+                .addNetworkInterceptor { chain ->
+                    val hopUrl = chain.request().url
+                    if (!hopUrl.hasStrictHttpsShape() ||
+                        !TrustedHosts.isTrackingUrl(hopUrl.toString())
+                    ) {
+                        /* Host only: the full URL may carry tokens. */
+                        throw java.io.IOException(
+                            "Blocked tracking ping to non-allowlisted host: ${hopUrl.host}"
+                        )
+                    }
+                    chain.proceed(chain.request())
+                }
+                .build()
+
             fun ping(rawUrl: String, extraParams: List<Pair<String, String>>): Boolean {
-                if (!TrustedHosts.isTrackingUrl(rawUrl)) return false
-                if (!isGenerationCurrent(expectedGeneration)) return false
                 val parsed = rawUrl.toHttpUrlOrNull() ?: return false
+                if (!parsed.hasStrictHttpsShape() ||
+                    !TrustedHosts.isTrackingUrl(rawUrl)
+                ) return false
+                if (!isGenerationCurrent(expectedGeneration)) return false
                 val urlBuilder = parsed.newBuilder()
                 for ((name, value) in extraParams) {
                     urlBuilder.addQueryParameter(name, value)
@@ -2293,8 +2600,14 @@ class MusicRepository {
                 if (!auth.applyAuthToRequest(pingBuilder, null, origin, expectedGeneration, finalUrl)) {
                     return false
                 }
-                HttpClientProvider.client.newCall(pingBuilder.build()).execute().close()
-                return true
+                /* A blocked redirect hop (or any IO failure) fails only
+                   this ping, never the other one. */
+                return try {
+                    pingClient.newCall(pingBuilder.build()).execute().close()
+                    true
+                } catch (e: java.io.IOException) {
+                    false
+                }
             }
 
             val trackingSent = ping(
@@ -2376,6 +2689,8 @@ class MusicRepository {
         allowAnonymous: Boolean = false,
         generation: Long? = accountGenerationOrNull()
     ): org.json.JSONObject? {
+        if (browseId.length > MAX_TRACK_ID_CHARS) return null
+        if (continuation != null && continuation.length > MAX_CONTINUATION_TOKEN_CHARS) return null
         val auth = com.ayashii.kuro.data.auth.AuthManager.getInstance()
         val cookie = auth.getCookie()
         if (!allowAnonymous && cookie.isNullOrBlank()) return null
@@ -2425,9 +2740,10 @@ class MusicRepository {
         reqBuilder.post(reqBody)
 
         client.newCall(reqBuilder.build()).execute().use { resp ->
+            if (resp.code == 400) invalidateVisitorDataIfCurrent(visitorData)
             if (!resp.isSuccessful) return null
             val body = resp.body.readStringCapped(MAX_INNERTUBE_BYTES) ?: return null
-            return org.json.JSONObject(body)
+            return parseInnerTubeJson(body)
         }
     }
 
@@ -2458,7 +2774,7 @@ class MusicRepository {
 
         var shelf: org.json.JSONObject? = null
         if (contents != null) {
-            for (i in 0 until contents.length()) {
+            for (i in 0 until minOf(contents.length(), 64)) {
                 val obj = contents.optJSONObject(i) ?: continue
                 shelf = obj.optJSONObject("musicShelfRenderer")
                     ?: obj.optJSONObject("musicPlaylistShelfRenderer")
@@ -2469,7 +2785,8 @@ class MusicRepository {
 
         val initialItems = shelf?.optJSONArray("contents")
         if (initialItems != null) {
-            for (i in 0 until initialItems.length()) {
+            for (i in 0 until minOf(initialItems.length(), MAX_BROWSE_ITEMS_PER_PAGE)) {
+                if (trackList.size >= MAX_BROWSE_TRACKS) break
                 val itemObj = initialItems.optJSONObject(i) ?: continue
                 val parsed = parseSingleTrackItem(itemObj)
                 if (parsed != null && parsed.id.isNotBlank() && seenIds.add(parsed.id)) {
@@ -2480,7 +2797,9 @@ class MusicRepository {
 
         var continuation = extractContinuationToken(shelf)
         var pageCount = 1
-        while (continuation != null && pageCount < maxPages) {
+        while (continuation != null && pageCount < maxPages &&
+            trackList.size < MAX_BROWSE_TRACKS
+        ) {
             val nextJson = postYtmBrowse(browseId, continuation, allowAnonymous = true, generation = generation) ?: break
             val contShelf = nextJson.optJSONObject("continuationContents")
                 ?.optJSONObject("musicPlaylistShelfContinuation")
@@ -2493,7 +2812,8 @@ class MusicRepository {
                     ?.optJSONArray("continuationItems")
 
             if (contItems != null) {
-                for (i in 0 until contItems.length()) {
+                for (i in 0 until minOf(contItems.length(), MAX_BROWSE_ITEMS_PER_PAGE)) {
+                    if (trackList.size >= MAX_BROWSE_TRACKS) break
                     val itemObj = contItems.optJSONObject(i) ?: continue
                     val parsed = parseSingleTrackItem(itemObj)
                     if (parsed != null && parsed.id.isNotBlank() && seenIds.add(parsed.id)) {
@@ -2504,13 +2824,13 @@ class MusicRepository {
 
             var nextToken = extractContinuationToken(contShelf)
             if (nextToken == null && contItems != null) {
-                for (i in contItems.length() - 1 downTo 0) {
+                for (i in contItems.length() - 1 downTo maxOf(0, contItems.length() - 8)) {
                     nextToken = contItems.optJSONObject(i)
                         ?.optJSONObject("continuationItemRenderer")
                         ?.optJSONObject("continuationEndpoint")
                         ?.optJSONObject("continuationCommand")
                         ?.optString("token")
-                        ?.takeIf { it.isNotBlank() }
+                        ?.takeIf { it.isNotBlank() && it.length <= MAX_CONTINUATION_TOKEN_CHARS }
                     if (nextToken != null) break
                 }
             }
@@ -2528,17 +2848,19 @@ class MusicRepository {
             ?.optJSONObject(0)
             ?.optJSONObject("nextContinuationData")
             ?.optString("continuation")
-            ?.takeIf { it.isNotBlank() }
+            ?.takeIf { it.isNotBlank() && it.length <= MAX_CONTINUATION_TOKEN_CHARS }
         if (directToken != null) return directToken
 
         val items = shelf.optJSONArray("contents") ?: return null
-        for (i in items.length() - 1 downTo 0) {
+        /* Continuation item sits at the tail; scanning a crafted
+           million-item shelf backwards for it is wasted work. */
+        for (i in items.length() - 1 downTo maxOf(0, items.length() - 8)) {
             val cont = items.optJSONObject(i)
                 ?.optJSONObject("continuationItemRenderer")
                 ?.optJSONObject("continuationEndpoint")
                 ?.optJSONObject("continuationCommand")
                 ?.optString("token")
-                ?.takeIf { it.isNotBlank() }
+                ?.takeIf { it.isNotBlank() && it.length <= MAX_CONTINUATION_TOKEN_CHARS }
             if (cont != null) return cont
         }
         return null
@@ -2577,7 +2899,7 @@ class MusicRepository {
 
         var shelf: org.json.JSONObject? = null
         if (contents != null) {
-            for (i in 0 until contents.length()) {
+            for (i in 0 until minOf(contents.length(), 64)) {
                 val obj = contents.optJSONObject(i) ?: continue
                 shelf = obj.optJSONObject("musicShelfRenderer")
                     ?: obj.optJSONObject("musicPlaylistShelfRenderer")
@@ -2590,11 +2912,16 @@ class MusicRepository {
 
         val initialItems = shelf?.optJSONArray("contents")
         if (initialItems != null) {
+            /* Over-cap page: report incomplete (null) instead of
+               parsing unbounded items or returning a partial list
+               that sync would mistake for server truth. */
+            if (initialItems.length() > MAX_SYNC_ITEMS_PER_PAGE) return null
             for (i in 0 until initialItems.length()) {
                 val itemObj = initialItems.optJSONObject(i) ?: continue
                 val parsed = parseSingleTrackItem(itemObj)
                 if (parsed != null && parsed.id.isNotBlank() && seenIds.add(parsed.id)) {
                     trackList.add(if (markFavorite) parsed.copy(isFavorite = true) else parsed)
+                    if (trackList.size > maxTracks) return null
                 }
             }
         }
@@ -2617,24 +2944,26 @@ class MusicRepository {
                 ?: return null
 
             if (contItems != null) {
+                if (contItems.length() > MAX_SYNC_ITEMS_PER_PAGE) return null
                 for (i in 0 until contItems.length()) {
                     val itemObj = contItems.optJSONObject(i) ?: continue
                     val parsed = parseSingleTrackItem(itemObj)
                     if (parsed != null && parsed.id.isNotBlank() && seenIds.add(parsed.id)) {
                         trackList.add(if (markFavorite) parsed.copy(isFavorite = true) else parsed)
+                        if (trackList.size > maxTracks) return null
                     }
                 }
             }
 
             var nextToken = extractContinuationToken(contShelf)
             if (nextToken == null && contItems != null) {
-                for (i in contItems.length() - 1 downTo 0) {
+                for (i in contItems.length() - 1 downTo maxOf(0, contItems.length() - 8)) {
                     nextToken = contItems.optJSONObject(i)
                         ?.optJSONObject("continuationItemRenderer")
                         ?.optJSONObject("continuationEndpoint")
                         ?.optJSONObject("continuationCommand")
                         ?.optString("token")
-                        ?.takeIf { it.isNotBlank() }
+                        ?.takeIf { it.isNotBlank() && it.length <= MAX_CONTINUATION_TOKEN_CHARS }
                     if (nextToken != null) break
                 }
             }
@@ -2691,14 +3020,16 @@ class MusicRepository {
             var page = playlistExtractor.initialPage
             var fallbackPages = 0
             while (true) {
-                for (item in page.items.filterIsInstance<StreamInfoItem>()) {
+                for (item in page.items.asSequence().filterIsInstance<StreamInfoItem>()) {
                     val vidId = item.url.substringAfter("v=").substringBefore("&")
-                    if (vidId.isNotBlank() && seenIds.add(vidId)) {
+                    if (vidId.isNotBlank() && vidId.length <= MAX_TRACK_ID_CHARS &&
+                        seenIds.add(vidId)
+                    ) {
                         val rawThumb = item.thumbnails.maxByOrNull { it.width * it.height }?.url
                             ?: item.thumbnails.lastOrNull()?.url
                             ?: item.thumbnails.firstOrNull()?.url
                             ?: ""
-                        allTracks.add(
+                        sanitizeTrack(
                             Track(
                                 id = vidId,
                                 url = item.url,
@@ -2708,7 +3039,8 @@ class MusicRepository {
                                 durationSeconds = item.duration,
                                 isFavorite = true
                             )
-                        )
+                        )?.let { allTracks.add(it) }
+                        if (allTracks.size > MAX_LIKED_TRACKS) return@withContext null
                     }
                 }
                 if (allTracks.size > MAX_LIKED_TRACKS) return@withContext null
@@ -2756,19 +3088,30 @@ class MusicRepository {
 
             val candidates = mutableListOf<Pair<String, String>>()
             val seenBrowseIds = HashSet<String>()
+            /* Stop collecting one past the sync cap: enough to mark
+               the run partial below, without retaining or scanning
+               an unbounded candidate list first. */
+            var examinedCandidates = 0
 
-            for (s in 0 until sections.length()) {
+            candidateLoop@ for (s in 0 until minOf(sections.length(), 64)) {
                 val sec = sections.optJSONObject(s) ?: continue
                 val gridItems = sec.optJSONObject("gridRenderer")?.optJSONArray("items")
                 if (gridItems != null) {
                     for (i in 0 until gridItems.length()) {
+                        if (candidates.size > MAX_SYNCED_PLAYLISTS ||
+                            ++examinedCandidates > MAX_SYNC_ITEMS_PER_PAGE
+                        ) break@candidateLoop
                         val twoRow = gridItems.optJSONObject(i)?.optJSONObject("musicTwoRowItemRenderer") ?: continue
                         val browseId = twoRow.optJSONObject("navigationEndpoint")
                             ?.optJSONObject("browseEndpoint")
                             ?.optString("browseId")
-                            ?.takeIf { it.startsWith("VL") || it.startsWith("PL") } ?: continue
+                            ?.takeIf {
+                                (it.startsWith("VL") || it.startsWith("PL")) &&
+                                    it.length <= MAX_TRACK_ID_CHARS
+                            } ?: continue
                         if (browseId == "VLLM" || browseId == "LM") continue
-                        val title = extractRunsText(twoRow.optJSONObject("title")).ifBlank { "Playlist" }
+                        val title = extractRunsText(twoRow.optJSONObject("title"))
+                            .take(MAX_TRACK_TITLE_CHARS).ifBlank { "Playlist" }
                         if (seenBrowseIds.add(browseId)) {
                             candidates.add(browseId to title)
                         }
@@ -2777,18 +3120,24 @@ class MusicRepository {
                 val shelfItems = sec.optJSONObject("musicShelfRenderer")?.optJSONArray("contents")
                 if (shelfItems != null) {
                     for (i in 0 until shelfItems.length()) {
+                        if (candidates.size > MAX_SYNCED_PLAYLISTS ||
+                            ++examinedCandidates > MAX_SYNC_ITEMS_PER_PAGE
+                        ) break@candidateLoop
                         val row = shelfItems.optJSONObject(i)?.optJSONObject("musicResponsiveListItemRenderer") ?: continue
                         val browseId = row.optJSONObject("navigationEndpoint")
                             ?.optJSONObject("browseEndpoint")
                             ?.optString("browseId")
-                            ?.takeIf { it.startsWith("VL") || it.startsWith("PL") } ?: continue
+                            ?.takeIf {
+                                (it.startsWith("VL") || it.startsWith("PL")) &&
+                                    it.length <= MAX_TRACK_ID_CHARS
+                            } ?: continue
                         if (browseId == "VLLM" || browseId == "LM") continue
                         val title = extractRunsText(
                             row.optJSONArray("flexColumns")
                                 ?.optJSONObject(0)
                                 ?.optJSONObject("musicResponsiveListItemFlexColumnRenderer")
                                 ?.optJSONObject("text")
-                        ).ifBlank { "Playlist" }
+                        ).take(MAX_TRACK_TITLE_CHARS).ifBlank { "Playlist" }
                         if (seenBrowseIds.add(browseId)) {
                             candidates.add(browseId to title)
                         }
@@ -2804,11 +3153,13 @@ class MusicRepository {
             /* An empty candidate list only counts as verified-empty when the
                response still has a recognizable playlist section; otherwise
                a layout change would be mistaken for "all playlists deleted". */
-            val hasRecognizableSection = (0 until sections.length()).any { idx ->
+            val hasRecognizableSection = (0 until minOf(sections.length(), 64)).any { idx ->
                 val sec = sections.optJSONObject(idx)
                 sec != null && (sec.has("gridRenderer") || sec.has("musicShelfRenderer"))
             }
             var complete = candidates.size <= MAX_SYNCED_PLAYLISTS &&
+                sections.length() <= 64 &&
+                examinedCandidates <= MAX_SYNC_ITEMS_PER_PAGE &&
                 (candidates.isNotEmpty() || hasRecognizableSection)
             val playlistResults = mutableListOf<Triple<String, String, List<Track>>>()
             var totalTracks = 0
@@ -2880,7 +3231,8 @@ class MusicRepository {
         }
     }
 
-    private val CREATE_COMMENT_PARAMS_REGEX = Regex("\"createCommentParams\"\\s*:\\s*\"([^\"]+)\"")
+    private val CREATE_COMMENT_PARAMS_REGEX =
+        Regex("\"createCommentParams\"\\s*:\\s*\"([^\"]{1,$MAX_CONTINUATION_TOKEN_CHARS})\"")
 
     private fun extractCreateCommentParamsDeep(jsonStr: String): String? {
         if (jsonStr.isBlank()) return null
@@ -2888,40 +3240,119 @@ class MusicRepository {
         return m?.takeIf { it.isNotBlank() }
     }
 
-    private fun extractCommentTokensRecursive(node: Any?, outTokens: MutableList<String>, depth: Int = 0) {
-        /* Depth cap: hostile/deeply nested payloads must not blow the stack.*/
-        if (depth > 16) return
-        when (node) {
-            is org.json.JSONObject -> {
-                val panelId = node.optString("panelIdentifier", "")
-                val secId = node.optString("sectionIdentifier", "")
-                val targetId = node.optString("targetId", "")
-                val isCommentSection = panelId.contains("comment", ignoreCase = true) ||
-                    secId.contains("comment", ignoreCase = true) ||
-                    targetId.contains("comment", ignoreCase = true)
+    /* Single bounded tree walk for comment continuation tokens
+       (run-2 #18). The old version re-serialized every
+       comment-identified subtree with toString() and regex-scanned
+       it, including nested ones, and collected tokens unbounded
+       although the caller tries at most 3. This walk collects
+       "token"/"continuation" string values only inside a
+       comment-identified subtree, in document order, and stops at
+       the token cap, a node budget, or a depth bound. Depth 64
+       (not the old 16) because the old regex scan of an ancestor
+       subtree could see tokens nested deeper than the walk cap. */
+    private fun extractCommentTokensRecursive(node: Any?, outTokens: MutableList<String>) {
+        val seen = HashSet(outTokens)
+        var visited = 0
 
-                if (isCommentSection) {
-                    val subStr = node.toString()
-                    val tokenMatches = Regex("\"(?:token|continuation)\"\\s*:\\s*\"([^\"]+)\"").findAll(subStr)
-                    for (tm in tokenMatches) {
-                        val tok = tm.groupValues.getOrNull(1).orEmpty()
-                        if (tok.length >= 16 && tok !in outTokens) {
-                            outTokens.add(tok)
+        fun walk(current: Any?, inCommentSection: Boolean, depth: Int) {
+            if (outTokens.size >= MAX_COMMENT_TOKENS || depth > 64) return
+            if (++visited > MAX_COMMENT_TOKEN_NODES) return
+            when (current) {
+                is org.json.JSONObject -> {
+                    fun isCommentId(value: String): Boolean =
+                        value.length <= MAX_COMMENT_ID_CHARS &&
+                            value.contains("comment", ignoreCase = true)
+                    val inSection = inCommentSection ||
+                        isCommentId(current.optString("panelIdentifier", "")) ||
+                        isCommentId(current.optString("sectionIdentifier", "")) ||
+                        isCommentId(current.optString("targetId", ""))
+                    val keys = current.keys()
+                    while (keys.hasNext()) {
+                        if (outTokens.size >= MAX_COMMENT_TOKENS ||
+                            visited > MAX_COMMENT_TOKEN_NODES
+                        ) return
+                        val key = keys.next()
+                        val value = current.opt(key)
+                        if (inSection && (key == "token" || key == "continuation") &&
+                            value is String
+                        ) {
+                            if (value.length in 16..MAX_CONTINUATION_TOKEN_CHARS &&
+                                seen.add(value)
+                            ) {
+                                outTokens.add(value)
+                            }
+                        } else {
+                            walk(value, inSection, depth + 1)
                         }
                     }
                 }
-                val keys = node.keys()
-                while (keys.hasNext()) {
-                    val k = keys.next()
-                    extractCommentTokensRecursive(node.opt(k), outTokens, depth + 1)
-                }
-            }
-            is org.json.JSONArray -> {
-                for (i in 0 until node.length()) {
-                    extractCommentTokensRecursive(node.opt(i), outTokens, depth + 1)
+                is org.json.JSONArray -> {
+                    for (i in 0 until current.length()) {
+                        if (outTokens.size >= MAX_COMMENT_TOKENS ||
+                            visited > MAX_COMMENT_TOKEN_NODES
+                        ) return
+                        walk(current.opt(i), inCommentSection, depth + 1)
+                    }
                 }
             }
         }
+        walk(node, inCommentSection = false, depth = 0)
+    }
+
+    /* Bounded key search, replacing subtree toString().contains()
+       checks that re-serialized unbounded JSON (#18). */
+    private fun jsonContainsKey(root: org.json.JSONObject, key: String): Boolean {
+        val stack = java.util.ArrayDeque<Pair<Any, Int>>()
+        stack.addLast(root to 0)
+        var visited = 0
+        while (stack.isNotEmpty()) {
+            if (++visited > 512) return false
+            val (node, depth) = stack.removeLast()
+            if (depth > 8) continue
+            when (node) {
+                is org.json.JSONObject -> {
+                    if (node.has(key)) return true
+                    val keys = node.keys()
+                    while (keys.hasNext()) {
+                        /* Bound the stack itself, not just visits: one
+                           flat object must not push every key at once. */
+                        if (stack.size >= 512) return false
+                        node.opt(keys.next())?.let { stack.addLast(it to depth + 1) }
+                    }
+                }
+                is org.json.JSONArray -> {
+                    for (i in 0 until minOf(node.length(), 64)) {
+                        node.opt(i)?.let { stack.addLast(it to depth + 1) }
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    /* Caps every published comment field (#20); over-long avatar
+       URLs are dropped rather than truncated into broken URLs. */
+    private fun boundedYtmComment(
+        id: String,
+        authorName: String,
+        authorAvatarUrl: String,
+        publishedTimeText: String,
+        text: String,
+        likeCountText: String,
+        isHearted: Boolean
+    ): YtmComment? {
+        if (id.isBlank() || id.length > MAX_COMMENT_ID_CHARS || text.isBlank()) return null
+        return YtmComment(
+            id = id,
+            authorName = authorName.take(MAX_COMMENT_AUTHOR_CHARS)
+                .ifBlank { "User" },
+            authorAvatarUrl = authorAvatarUrl
+                .takeIf { it.length <= MAX_THUMBNAIL_URL_CHARS }.orEmpty(),
+            publishedTimeText = publishedTimeText.take(MAX_COMMENT_META_CHARS),
+            text = text.take(MAX_COMMENT_TEXT_CHARS),
+            likeCountText = likeCountText.take(MAX_COMMENT_META_CHARS),
+            isHearted = isHearted
+        )
     }
 
     private fun parseCommentsFromResponseJson(
@@ -2938,12 +3369,13 @@ class MusicRepository {
             ?.optJSONObject("entityBatchUpdate")
             ?.optJSONArray("mutations")
         if (mutations != null) {
-            for (m in 0 until mutations.length()) {
+            for (m in 0 until minOf(mutations.length(), 512)) {
+                if (entityMap.size >= MAX_COMMENTS) break
                 val payloadObj = mutations.optJSONObject(m)
                     ?.optJSONObject("payload")
                     ?.optJSONObject("commentEntityPayload") ?: continue
                 val cid = payloadObj.optJSONObject("properties")?.optString("commentId", "").orEmpty()
-                if (cid.isNotBlank()) {
+                if (cid.isNotBlank() && cid.length <= MAX_COMMENT_ID_CHARS) {
                     entityMap[cid] = payloadObj
                 }
             }
@@ -2951,16 +3383,20 @@ class MusicRepository {
 
         fun inspectItemsArray(items: org.json.JSONArray?) {
             if (items == null) return
-            for (h in 0 until items.length()) {
+            for (h in 0 until minOf(items.length(), 256)) {
+                if (commentsList.size >= MAX_COMMENTS) return
                 val item = items.optJSONObject(h) ?: continue
                 val headerR = item.optJSONObject("commentsHeaderRenderer")
                 if (headerR != null) {
                     val cText = extractRunsText(headerR.optJSONObject("countText"))
                         .ifBlank { extractRunsText(headerR.optJSONObject("commentsCount")) }
-                    if (cText.isNotBlank()) commentCountText = cText
-                    if (createCommentParams.isNullOrBlank()) {
-                        createCommentParams = extractCreateCommentParamsDeep(headerR.toString())
+                    if (cText.isNotBlank()) {
+                        commentCountText = cText.take(MAX_COMMENT_META_CHARS)
                     }
+                    /* createCommentParams was already regex-extracted
+                       from the raw body above; re-serializing the
+                       header subtree to search it again is exactly
+                       the unbounded work #18 removes. */
                 }
 
                 val thread = item.optJSONObject("commentThreadRenderer") ?: continue
@@ -2975,18 +3411,19 @@ class MusicRepository {
                     val avatar = if (thumbs != null && thumbs.length() > 0) {
                         thumbs.optJSONObject(thumbs.length() - 1)?.optString("url", "").orEmpty()
                     } else ""
-                    if (textContent.isNotBlank() && seenIds.add(cid)) {
-                        commentsList.add(
-                            YtmComment(
-                                id = cid,
-                                authorName = author,
-                                authorAvatarUrl = avatar,
-                                publishedTimeText = pubTime,
-                                text = textContent,
-                                likeCountText = likes,
-                                isHearted = legacyComment.has("actionButtons") && legacyComment.toString().contains("creatorHeart")
-                            )
-                        )
+                    if (textContent.isNotBlank() && cid.length <= MAX_COMMENT_ID_CHARS &&
+                        seenIds.add(cid)
+                    ) {
+                        boundedYtmComment(
+                            id = cid,
+                            authorName = author,
+                            authorAvatarUrl = avatar,
+                            publishedTimeText = pubTime,
+                            text = textContent,
+                            likeCountText = likes,
+                            isHearted = legacyComment.optJSONObject("actionButtons")
+                                ?.let { jsonContainsKey(it, "creatorHeart") } ?: false
+                        )?.let { commentsList.add(it) }
                     }
                 } else {
                     val outerVm = thread.optJSONObject("commentViewModel")
@@ -3004,18 +3441,18 @@ class MusicRepository {
                         val likes = toolbar?.optString("likeCountNotliked", "")
                             ?.ifBlank { toolbar.optString("likeCountLiked", "") }.orEmpty()
                         val hearted = !toolbar?.optString("heartActiveTooltip", "").isNullOrBlank()
-                        if (textContent.isNotBlank() && seenIds.add(cid)) {
-                            commentsList.add(
-                                YtmComment(
-                                    id = cid,
-                                    authorName = authorName,
-                                    authorAvatarUrl = avatar,
-                                    publishedTimeText = pubTime,
-                                    text = textContent,
-                                    likeCountText = likes,
-                                    isHearted = hearted
-                                )
-                            )
+                        if (textContent.isNotBlank() && cid.length <= MAX_COMMENT_ID_CHARS &&
+                            seenIds.add(cid)
+                        ) {
+                            boundedYtmComment(
+                                id = cid,
+                                authorName = authorName,
+                                authorAvatarUrl = avatar,
+                                publishedTimeText = pubTime,
+                                text = textContent,
+                                likeCountText = likes,
+                                isHearted = hearted
+                            )?.let { commentsList.add(it) }
                         }
                     }
                 }
@@ -3025,7 +3462,8 @@ class MusicRepository {
         val actions = commentsJson.optJSONArray("onResponseReceivedEndpoints")
             ?: commentsJson.optJSONArray("onResponseReceivedActions")
         if (actions != null) {
-            for (a in 0 until actions.length()) {
+            for (a in 0 until minOf(actions.length(), 16)) {
+                if (commentsList.size >= MAX_COMMENTS) break
                 val act = actions.optJSONObject(a) ?: continue
                 inspectItemsArray(act.optJSONObject("reloadContinuationItemsCommand")?.optJSONArray("continuationItems"))
                 inspectItemsArray(act.optJSONObject("appendContinuationItemsAction")?.optJSONArray("continuationItems"))
@@ -3039,6 +3477,7 @@ class MusicRepository {
 
         if (commentsList.isEmpty() && entityMap.isNotEmpty()) {
             for ((cid, entity) in entityMap) {
+                if (commentsList.size >= MAX_COMMENTS) break
                 val props = entity.optJSONObject("properties")
                 val authorObj = entity.optJSONObject("author")
                 val toolbar = entity.optJSONObject("toolbar")
@@ -3049,18 +3488,18 @@ class MusicRepository {
                 val likes = toolbar?.optString("likeCountNotliked", "")
                     ?.ifBlank { toolbar.optString("likeCountLiked", "") }.orEmpty()
                 val hearted = !toolbar?.optString("heartActiveTooltip", "").isNullOrBlank()
-                if (textContent.isNotBlank() && seenIds.add(cid)) {
-                    commentsList.add(
-                        YtmComment(
-                            id = cid,
-                            authorName = authorName,
-                            authorAvatarUrl = avatar,
-                            publishedTimeText = pubTime,
-                            text = textContent,
-                            likeCountText = likes,
-                            isHearted = hearted
-                        )
-                    )
+                if (textContent.isNotBlank() && cid.length <= MAX_COMMENT_ID_CHARS &&
+                    seenIds.add(cid)
+                ) {
+                    boundedYtmComment(
+                        id = cid,
+                        authorName = authorName,
+                        authorAvatarUrl = avatar,
+                        publishedTimeText = pubTime,
+                        text = textContent,
+                        likeCountText = likes,
+                        isHearted = hearted
+                    )?.let { commentsList.add(it) }
                 }
             }
         }
@@ -3120,9 +3559,11 @@ class MusicRepository {
                 }
                 reqBuilder.post(payload.toString().toRequestBody("application/json".toMediaType()))
                 HttpClientProvider.client.newCall(reqBuilder.build()).execute().use { resp ->
+                    if (resp.code == 400) invalidateVisitorDataIfCurrent(visitorData)
                     if (!resp.isSuccessful) return null
                     val body = resp.body.readStringCapped(MAX_INNERTUBE_BYTES) ?: return null
-                    return Pair(org.json.JSONObject(body), body)
+                    val parsed = parseInnerTubeJson(body) ?: return null
+                    return Pair(parsed, body)
                 }
             }
 
@@ -3133,18 +3574,20 @@ class MusicRepository {
 
                 val panels = initialJson.optJSONArray("engagementPanels")
                 if (panels != null) {
-                    for (p in 0 until panels.length()) {
+                    for (p in 0 until minOf(panels.length(), 32)) {
                         val panel = panels.optJSONObject(p)?.optJSONObject("engagementPanelSectionListRenderer") ?: continue
                         val id = panel.optString("panelIdentifier", "")
-                        if (id.contains("comment", ignoreCase = true)) {
+                        if (id.length <= MAX_COMMENT_ID_CHARS &&
+                            id.contains("comment", ignoreCase = true)
+                        ) {
                             val headerRenderer = panel.optJSONObject("header")
                                 ?.optJSONObject("engagementPanelTitleHeaderRenderer")
                             val titleTxt = extractRunsText(headerRenderer?.optJSONObject("title"))
                             val countTxt = extractRunsText(headerRenderer?.optJSONObject("contextualInfo"))
                             if (countTxt.isNotBlank()) {
-                                commentCountText = countTxt
+                                commentCountText = countTxt.take(MAX_COMMENT_META_CHARS)
                             } else if (titleTxt.isNotBlank()) {
-                                commentCountText = titleTxt
+                                commentCountText = titleTxt.take(MAX_COMMENT_META_CHARS)
                             }
                         }
                     }
@@ -3173,14 +3616,17 @@ class MusicRepository {
                             ?.optJSONObject("reloadContinuationItemsCommand")
                             ?.optJSONArray("continuationItems")
                         if (reloadItems != null) {
-                            for (r in 0 until reloadItems.length()) {
+                            for (r in 0 until minOf(reloadItems.length(), 64)) {
+                                if (nestedTokens.size >= 2) break
                                 val subTok = reloadItems.optJSONObject(r)
                                     ?.optJSONObject("continuationItemRenderer")
                                     ?.optJSONObject("continuationEndpoint")
                                     ?.optJSONObject("continuationCommand")
                                     ?.optString("token", "")
                                     .orEmpty()
-                                if (subTok.isNotBlank()) nestedTokens.add(subTok)
+                                if (subTok.isNotBlank() &&
+                                    subTok.length <= MAX_CONTINUATION_TOKEN_CHARS
+                                ) nestedTokens.add(subTok)
                             }
                         }
                         for (subTok in nestedTokens.take(2)) {
@@ -3209,24 +3655,25 @@ class MusicRepository {
                 if (commentCountText.isBlank() && commentsInfo.commentsCount > 0) {
                     commentCountText = "${commentsInfo.commentsCount}"
                 }
+                var examinedComments = 0
                 for (item in commentsInfo.relatedItems) {
+                    if (commentsList.size >= MAX_COMMENTS || ++examinedComments > 512) break
                     val text = item.commentText?.content?.trim().orEmpty()
                     if (text.isBlank()) continue
                     val avatar = item.uploaderAvatars.lastOrNull()?.url.orEmpty()
                     val likes = if (item.likeCount > 0) item.likeCount.toString() else item.textualLikeCount.orEmpty()
-                    val cid = item.commentId ?: "${item.uploaderName}_${commentsList.size}"
+                    val cid = (item.commentId ?: "${item.uploaderName}_${commentsList.size}")
+                        .take(MAX_COMMENT_ID_CHARS)
                     if (seenIds.add(cid)) {
-                        commentsList.add(
-                            YtmComment(
-                                id = cid,
-                                authorName = item.uploaderName ?: "YouTube User",
-                                authorAvatarUrl = avatar,
-                                publishedTimeText = item.textualUploadDate ?: "",
-                                text = text,
-                                likeCountText = likes,
-                                isHearted = item.isHeartedByUploader
-                            )
-                        )
+                        boundedYtmComment(
+                            id = cid,
+                            authorName = item.uploaderName ?: "YouTube User",
+                            authorAvatarUrl = avatar,
+                            publishedTimeText = item.textualUploadDate ?: "",
+                            text = text,
+                            likeCountText = likes,
+                            isHearted = item.isHeartedByUploader
+                        )?.let { commentsList.add(it) }
                     }
                 }
             } catch (e: Exception) {
@@ -3235,9 +3682,10 @@ class MusicRepository {
         }
 
         CommentsResult(
-            comments = commentsList,
-            commentCountText = commentCountText,
+            comments = commentsList.take(MAX_COMMENTS),
+            commentCountText = commentCountText.take(MAX_COMMENT_META_CHARS),
             createCommentParams = createCommentParams
+                ?.takeIf { it.length <= MAX_CONTINUATION_TOKEN_CHARS }
         )
     }
 
@@ -3331,12 +3779,22 @@ class MusicRepository {
         commentText: String,
         expectedGeneration: Long? = accountGenerationOrNull()
     ): Boolean = withContext(Dispatchers.IO) {
-        if (videoId.isBlank() || commentText.isBlank()) return@withContext false
+        /* Cap before trim/hash/payload so every downstream use sees the
+           bounded draft; take() can split a surrogate pair at the
+           boundary, so drop a trailing high surrogate. */
+        val cappedCommentText = commentText.take(MAX_COMMENT_DRAFT_CHARS).let { capped ->
+            if (capped.lastOrNull()?.isHighSurrogate() == true) {
+                capped.dropLast(1)
+            } else {
+                capped
+            }
+        }.trim()
+        if (videoId.isBlank() || cappedCommentText.isBlank()) return@withContext false
         val auth = com.ayashii.kuro.data.auth.AuthManager.getInstance()
         if (!auth.isLoggedIn() || auth.getCookie().isNullOrBlank()) return@withContext false
         if (!isGenerationCurrent(expectedGeneration)) return@withContext false
 
-        val postKey = "$expectedGeneration|$videoId|${commentText.trim().hashCode()}"
+        val postKey = "$expectedGeneration|$videoId|${cappedCommentText.hashCode()}"
         synchronized(inFlightCommentPosts) {
             if (!inFlightCommentPosts.add(postKey)) return@withContext false
         }
@@ -3379,7 +3837,7 @@ class MusicRepository {
                             })
                         })
                         put("createCommentParams", paramsToUse)
-                        put("commentText", commentText.trim())
+                        put("commentText", cappedCommentText)
                     }
 
                     val reqBuilder = okhttp3.Request.Builder()
@@ -3408,18 +3866,23 @@ class MusicRepository {
                        the next params/origin would post a duplicate
                        under the user's account. Stop instead. */
                     val outcome = HttpClientProvider.client.newCall(reqBuilder.build()).execute().use { resp ->
+                        if (resp.code == 400) invalidateVisitorDataIfCurrent(visitorData)
                         val bodyStr = resp.body.readStringCapped(MAX_INNERTUBE_BYTES).orEmpty()
-                        val hasError = runCatching {
-                            bodyStr.isNotBlank() && JSONObject(bodyStr).has("error")
-                        }.getOrDefault(false)
+                        /* Parse once, through the same depth/token
+                           guard as every other InnerTube body; an
+                           unparseable body keeps the old ambiguous
+                           handling below. */
+                        val responseJson = if (bodyStr.isNotBlank()) {
+                            parseInnerTubeJson(bodyStr)
+                        } else null
+                        val hasError = responseJson?.has("error") == true
                         when {
                             resp.isSuccessful && !hasError -> {
-                                val recognized = runCatching {
-                                    val json = JSONObject(bodyStr)
-                                    json.has("actions") ||
-                                        json.has("actionResults") ||
-                                        json.has("frameworkUpdates")
-                                }.getOrDefault(false)
+                                val recognized = responseJson != null && (
+                                    responseJson.has("actions") ||
+                                        responseJson.has("actionResults") ||
+                                        responseJson.has("frameworkUpdates")
+                                    )
                                 if (recognized) "posted" else "ambiguous-ok"
                             }
                             hasError || resp.code in 400..499 -> "failed"

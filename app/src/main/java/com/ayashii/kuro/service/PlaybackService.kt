@@ -28,6 +28,7 @@ import androidx.media3.datasource.okhttp.OkHttpDataSource
 import com.ayashii.kuro.data.remote.YoutubeChunkedDataSource
 import okhttp3.ConnectionPool
 import okhttp3.OkHttpClient
+import okhttp3.Request
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import androidx.media3.exoplayer.DefaultLoadControl
@@ -56,11 +57,17 @@ import androidx.media3.database.StandaloneDatabaseProvider
 import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
 import androidx.media3.datasource.cache.SimpleCache
+import com.ayashii.kuro.data.FavoritesStoreLock
 import com.ayashii.kuro.data.auth.AuthManager
 import com.ayashii.kuro.data.cache.HistoryStore
 import com.ayashii.kuro.data.offline.OfflineMusicManager
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
+import com.ayashii.kuro.data.remote.HttpClientProvider
 import com.ayashii.kuro.data.remote.MusicRepository
+import com.ayashii.kuro.data.remote.TrustedHosts
+import com.ayashii.kuro.data.remote.hasStrictHttpsShape
 import com.ayashii.kuro.data.settings.SettingsManager
 import com.ayashii.kuro.widget.WIDGET_SOURCE_URL_KEY
 import com.ayashii.kuro.widget.cachedFavoriteIds
@@ -68,7 +75,10 @@ import com.ayashii.kuro.widget.clearKuroWidgetState
 import com.ayashii.kuro.widget.invalidateFavoriteIdsCache
 import com.ayashii.kuro.widget.hasKuroWidgets
 import com.ayashii.kuro.widget.loadPersistedTrack
+import com.ayashii.kuro.widget.parsePersistedTrackArray
 import com.ayashii.kuro.widget.persist
+import com.ayashii.kuro.widget.sanitizedFavoriteEntries
+import com.ayashii.kuro.widget.sanitizedPersistedTrackUrl
 import com.ayashii.kuro.widget.updateKuroWidgetProgress
 import com.ayashii.kuro.widget.updateKuroWidgets
 import com.google.common.util.concurrent.ListenableFuture
@@ -111,8 +121,40 @@ private class KuroNotificationBitmapLoader(
 
     private companion object {
         const val MAX_EMBEDDED_ARTWORK_BYTES = 8 * 1024 * 1024
+        /* Run-2 #51: remote notification artwork gets a hard byte cap
+           and a total call deadline, like the image loader's artwork
+           client. 4 MiB is far above a real 512px thumbnail (hundreds
+           of KB); a huge or slow-drip allowlisted response can no
+           longer consume unbounded data/time or hold the in-flight
+           entry for that track forever. */
+        const val MAX_REMOTE_ARTWORK_BYTES = 4 * 1024 * 1024
+        const val ARTWORK_CALL_TIMEOUT_SECONDS = 15L
         const val MAX_ARTWORK_DIMENSION = 16_384
         const val MAX_ARTWORK_DECODE_PX = 512
+    }
+
+    /* Run-2 #51: dedicated bounded client for remote artwork. The
+       network interceptor re-validates every redirect hop (strict
+       https shape: port 443, no userinfo, on an allowlisted artwork
+       host), and callTimeout bounds the whole call including
+       redirects and slow drips inside the read timeout. Derived from
+       baseClient, so the credential-abort interceptor is inherited;
+       no credentials are ever attached here. */
+    private val remoteArtworkClient: OkHttpClient by lazy {
+        HttpClientProvider.baseClient.newBuilder()
+            .callTimeout(ARTWORK_CALL_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            .addNetworkInterceptor { chain ->
+                val url = chain.request().url
+                if (!url.hasStrictHttpsShape() ||
+                    !ArtworkUrls.isAllowedRemoteArtworkHost(url.host)
+                ) {
+                    throw IOException(
+                        "Blocked artwork redirect to non-allowlisted host: ${url.host}"
+                    )
+                }
+                chain.proceed(chain.request())
+            }
+            .build()
     }
 
     override fun supportsMimeType(mimeType: String): Boolean = true
@@ -129,36 +171,7 @@ private class KuroNotificationBitmapLoader(
                     future.setException(IllegalArgumentException("Embedded artwork size out of bounds"))
                     return@launch
                 }
-                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                BitmapFactory.decodeByteArray(data, 0, data.size, bounds)
-                if (bounds.outWidth <= 0 || bounds.outHeight <= 0 ||
-                    bounds.outWidth > MAX_ARTWORK_DIMENSION ||
-                    bounds.outHeight > MAX_ARTWORK_DIMENSION
-                ) {
-                    future.setException(IllegalArgumentException("Embedded artwork dimensions out of bounds"))
-                    return@launch
-                }
-                /* Sample by the larger dimension so extreme aspect ratios
-                   are bounded too, not just square images. The old
-                   condition (max/(sample*2) >= 512) left a 1023px image
-                   at sampleSize 1, decoding ~1023px for a 512px slot;
-                   now the decoded max dimension is <= 512. */
-                var sampleSize = 1
-                val maxDimension = maxOf(bounds.outWidth, bounds.outHeight)
-                while (maxDimension / sampleSize > MAX_ARTWORK_DECODE_PX) {
-                    sampleSize *= 2
-                }
-                val decodeOptions = BitmapFactory.Options().apply {
-                    inSampleSize = sampleSize
-                    /* Honor the 32-bit RGB_565 tier instead of forcing
-                       ARGB_8888 (efficiency #12). */
-                    inPreferredConfig = if (is64Bit) {
-                        Bitmap.Config.ARGB_8888
-                    } else {
-                        Bitmap.Config.RGB_565
-                    }
-                }
-                val bmp = BitmapFactory.decodeByteArray(data, 0, data.size, decodeOptions)
+                val bmp = decodeSampledArtwork(data)
                 if (bmp != null) {
                     future.set(bmp)
                 } else {
@@ -169,6 +182,76 @@ private class KuroNotificationBitmapLoader(
             }
         }
         return future
+    }
+
+    /* Bounds-first sampled decode shared by embedded and remote
+       artwork: dimensions are capped before any pixel allocation and
+       the decoded max dimension is <= MAX_ARTWORK_DECODE_PX. */
+    private fun decodeSampledArtwork(data: ByteArray): Bitmap? {
+        if (data.isEmpty()) return null
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(data, 0, data.size, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0 ||
+            bounds.outWidth > MAX_ARTWORK_DIMENSION ||
+            bounds.outHeight > MAX_ARTWORK_DIMENSION
+        ) {
+            return null
+        }
+        /* Sample by the larger dimension so extreme aspect ratios
+           are bounded too, not just square images. The old
+           condition (max/(sample*2) >= 512) left a 1023px image
+           at sampleSize 1, decoding ~1023px for a 512px slot;
+           now the decoded max dimension is <= 512. */
+        var sampleSize = 1
+        val maxDimension = maxOf(bounds.outWidth, bounds.outHeight)
+        while (maxDimension / sampleSize > MAX_ARTWORK_DECODE_PX) {
+            sampleSize *= 2
+        }
+        val decodeOptions = BitmapFactory.Options().apply {
+            inSampleSize = sampleSize
+            /* Honor the 32-bit RGB_565 tier instead of forcing
+               ARGB_8888 (efficiency #12). */
+            inPreferredConfig = if (is64Bit) {
+                Bitmap.Config.ARGB_8888
+            } else {
+                Bitmap.Config.RGB_565
+            }
+        }
+        return BitmapFactory.decodeByteArray(data, 0, data.size, decodeOptions)
+    }
+
+    /* Run-2 #51: bounded remote artwork fetch. The body is counted
+       as it streams (a lying or absent Content-Length cannot bypass
+       the cap) and the call carries the client's total deadline.
+       Blocking; called on Dispatchers.IO from loadBitmap. */
+    private fun fetchRemoteArtwork(url: String): Bitmap? {
+        val request = Request.Builder()
+            .url(url)
+            .header(
+                "User-Agent",
+                "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 " +
+                    "(KHTML, like Gecko) Chrome/130.0.0.0 Mobile Safari/537.36"
+            )
+            .get()
+            .build()
+        remoteArtworkClient.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) return null
+            val body = response.body ?: return null
+            if (body.contentLength() > MAX_REMOTE_ARTWORK_BYTES) return null
+            val out = ByteArrayOutputStream()
+            body.byteStream().use { input ->
+                val buffer = ByteArray(16 * 1024)
+                var total = 0L
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read == -1) break
+                    total += read
+                    if (total > MAX_REMOTE_ARTWORK_BYTES) return null
+                    out.write(buffer, 0, read)
+                }
+            }
+            return decodeSampledArtwork(out.toByteArray())
+        }
     }
 
     override fun loadBitmap(uri: Uri): ListenableFuture<Bitmap> {
@@ -242,6 +325,15 @@ private class KuroNotificationBitmapLoader(
         for (candidate in candidates.distinct()) {
             if (ArtworkUrls.sanitizedArtworkUrl(candidate, context.filesDir) == null) continue
             try {
+                /* Run-2 #51: remote artwork goes through the bounded
+                   fetch above (byte cap + call deadline + per-hop
+                   allowlist), never the unbounded-by-itself Coil
+                   request. Coil remains only for this app's own
+                   offline thumbnail file, which involves no network. */
+                if (ArtworkUrls.sanitizedRemoteArtworkUrl(candidate) != null) {
+                    fetchRemoteArtwork(candidate)?.let { return it }
+                    continue
+                }
                 val req = ImageRequest.Builder(context)
                     .data(candidate)
                     .size(512, 512)
@@ -292,11 +384,15 @@ class PlaybackService : MediaSessionService() {
         getSystemService(Context.POWER_SERVICE) as? PowerManager
     }
     private var queuePersistJob: Job? = null
+    /* Run-2 #24: serializes a queue persist's commit against the auth
+       collector's logout/switch clear, so the two can never interleave
+       into a resurrected previous-account queue. */
+    private val queuePersistLock = Any()
     private var servicePlayJob: Job? = null
     private var lastFallbackTriedTrackId: String? = null
     private var lastRequestedPlayTrackId: String? = null
     private val radioAppendLock = Any()
-    private var queuePopulatedThisProcess = false
+    @Volatile private var queuePopulatedThisProcess = false
     private val favSyncReceiver = object : android.content.BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == WIDGET_FAVORITES_CHANGED) {
@@ -397,6 +493,27 @@ class PlaybackService : MediaSessionService() {
         val streamHttpClient = com.ayashii.kuro.data.remote.HttpClientProvider.baseClient.newBuilder()
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(15, TimeUnit.SECONDS)
+            /* Run-2 #53: re-validate every redirect hop, not just the
+               resolved URL. A network interceptor runs again for each
+               hop, so an allowlisted googlevideo/youtube endpoint
+               cannot bounce playback to an arbitrary, private,
+               loopback or cleartext URL (strict https shape: port
+               443, no userinfo). Legitimate googlevideo-to-
+               googlevideo and youtube manifest hops stay inside
+               TrustedHosts.isStreamUrl. Local/offline files never
+               reach OkHttp. */
+            .addNetworkInterceptor { chain ->
+                val url = chain.request().url
+                if (!url.hasStrictHttpsShape() ||
+                    !TrustedHosts.isStreamUrl(url.toString())
+                ) {
+                    /* Host only: stream URLs are signed. */
+                    throw IOException(
+                        "Blocked stream redirect to non-allowlisted host: ${url.host}"
+                    )
+                }
+                chain.proceed(chain.request())
+            }
             .addInterceptor { chain ->
                 val orig = chain.request()
                 val urlStr = orig.url.toString()
@@ -722,14 +839,20 @@ class PlaybackService : MediaSessionService() {
                         /* Trusted system controllers get transport only:
                            no COMMAND_SET_MEDIA_ITEM / CHANGE_MEDIA_ITEMS /
                            SET_PLAYLIST_METADATA, so they cannot inject
-                           arbitrary URIs or rewrite the queue. */
+                           arbitrary URIs or rewrite the queue. Run-2 #54:
+                           also no COMMAND_GET_CURRENT_MEDIA_ITEM /
+                           GET_TIMELINE / SEEK_TO_MEDIA_ITEM — the playing
+                           MediaItem carries the resolved signed stream URI
+                           and cache key in localConfiguration, and whether
+                           Media3 strips that for remote controllers is not
+                           something to rely on. GET_METADATA (title/artist/
+                           artwork) still feeds system media controls. */
                         Player.Commands.Builder()
                             .add(Player.COMMAND_PLAY_PAUSE)
                             .add(Player.COMMAND_PREPARE)
                             .add(Player.COMMAND_STOP)
                             .add(Player.COMMAND_SEEK_TO_DEFAULT_POSITION)
                             .add(Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM)
-                            .add(Player.COMMAND_SEEK_TO_MEDIA_ITEM)
                             .add(Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM)
                             .add(Player.COMMAND_SEEK_TO_PREVIOUS)
                             .add(Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
@@ -739,8 +862,6 @@ class PlaybackService : MediaSessionService() {
                             .add(Player.COMMAND_SET_SPEED_AND_PITCH)
                             .add(Player.COMMAND_SET_SHUFFLE_MODE)
                             .add(Player.COMMAND_SET_REPEAT_MODE)
-                            .add(Player.COMMAND_GET_CURRENT_MEDIA_ITEM)
-                            .add(Player.COMMAND_GET_TIMELINE)
                             .add(Player.COMMAND_GET_METADATA)
                             .add(Player.COMMAND_GET_AUDIO_ATTRIBUTES)
                             .add(Player.COMMAND_GET_VOLUME)
@@ -844,9 +965,16 @@ class PlaybackService : MediaSessionService() {
                         } catch (_: Throwable) {}
                         PlayerQueueManager.setQueue(emptyList())
                         queuePopulatedThisProcess = true
-                        runCatching {
-                            getSharedPreferences(QUEUE_PREFS, Context.MODE_PRIVATE)
-                                .edit().clear().commit()
+                        /* Run-2 #24: same lock as persistQueueNow's
+                           commit. Cancelling queuePersistJob does not
+                           interrupt a persist already executing on IO;
+                           the generation recheck under this lock is
+                           what stops it writing after this clear. */
+                        synchronized(queuePersistLock) {
+                            runCatching {
+                                getSharedPreferences(QUEUE_PREFS, Context.MODE_PRIVATE)
+                                    .edit().clear().commit()
+                            }
                         }
                         clearKuroWidgetState(this@PlaybackService)
                         updateNotificationCustomLayout()
@@ -938,6 +1066,9 @@ class PlaybackService : MediaSessionService() {
         val generation = runCatching {
             AuthManager.getInstance().currentAccountGeneration()
         }.getOrNull()
+        /* Captured with the generation, before any snapshot reads, so
+           the pair describes one session. */
+        val fingerprint = currentAccountFingerprint()
         val activePlayer = player
         val current = PlayerQueueManager.currentTrack.value
         val persisted = loadPersistedTrack(this)
@@ -947,47 +1078,89 @@ class PlaybackService : MediaSessionService() {
             ?: persisted?.id
             ?: return
 
+        /* Run-2 residual #30: never read, merge or retag a fav_list
+           tagged for a different (or since logged-out) account — the
+           same dropStaleFavorites pattern the widget toggle uses. A
+           stale list is deleted before it can be adopted; untagged
+           rows are anonymous/local favorites and stay.
+           The whole read-modify-write runs under FavoritesStoreLock,
+           the lock the ViewModel's logout clear and favorites writer
+           also hold, and the generation/fingerprint is rechecked
+           inside it before the drop and again before the write. The
+           check-and-apply is therefore atomic against that clear:
+           this toggle either lands before the clear (which removes
+           it) or sees the new session and writes nothing -- it can
+           no longer apply() the previous account's list after the
+           clear, nor delete/retag the next account's list. */
         val prefs = getSharedPreferences("kuro_favorites", Context.MODE_PRIVATE)
-        val array = try { JSONArray(prefs.getString("fav_list", "[]")) } catch (_: Exception) { JSONArray() }
-        val match = (0 until array.length()).firstOrNull { array.optJSONObject(it)?.optString("id") == id }
-        val isNowLiked = match == null
-        if (match != null) {
-            val next = JSONArray()
-            for (index in 0 until array.length()) {
-                if (index != match) next.put(array.getJSONObject(index))
+        val isNowLiked = synchronized(FavoritesStoreLock.lock) {
+            if (!isQueuePersistGenerationCurrent(generation, fingerprint)) return
+            val storedFp = prefs.getString("fav_account_fp", null)?.takeIf { it.isNotBlank() }
+            val array = if (storedFp != null && storedFp != fingerprint) {
+                if (!isQueuePersistGenerationCurrent(generation, fingerprint)) return
+                prefs.edit().remove("fav_list").remove("fav_account_fp").commit()
+                invalidateFavoriteIdsCache()
+                JSONArray()
+            } else {
+                /* L7: guarded parse; corrupt/over-budget fails
+                   closed to empty instead of overflowing the stack
+                   inside the favorites lock. */
+                parsePersistedTrackArray(prefs.getString("fav_list", "[]"))
+                    ?: JSONArray()
             }
-            prefs.edit().putString("fav_list", next.toString())
-                .putString("fav_account_fp", currentAccountFingerprint().orEmpty()).apply()
-        } else {
-            val newEntry = JSONObject().apply {
-                put("id", id)
-                put("url", current?.url?.takeIf { it.isNotBlank() }
-                    ?: metadata?.extras?.getString(WIDGET_SOURCE_URL_KEY)
-                    ?: activePlayer?.currentMediaItem?.localConfiguration?.uri?.toString()
-                    ?: persisted?.url.orEmpty())
-                put("title", current?.title?.takeIf { it.isNotBlank() }
-                    ?: metadata?.title?.toString()
-                    ?: persisted?.title.orEmpty())
-                put("artist", current?.artist?.takeIf { it.isNotBlank() }
-                    ?: metadata?.artist?.toString()
-                    ?: persisted?.artist.orEmpty())
-                put("thumbnailUrl", current?.thumbnailUrl?.takeIf { it.isNotBlank() }
-                    ?: metadata?.artworkUri?.toString()
-                    ?: persisted?.thumbnailUrl.orEmpty())
-                put("durationSeconds", current?.durationSeconds?.takeIf { it > 0L }
-                    ?: (activePlayer?.duration?.takeIf { it > 0 }?.div(1000L))
-                    ?: persisted?.durationSeconds ?: 0L)
+            val match = (0 until array.length()).firstOrNull { array.optJSONObject(it)?.optString("id") == id }
+            val liked = match == null
+            if (match != null) {
+                /* L2: carried-over entries are url-sanitized so a
+                   legacy signed googlevideo URL is not re-persisted;
+                   non-object entries drop instead of throwing. */
+                val next = sanitizedFavoriteEntries(array, excludeIndex = match)
+                if (!isQueuePersistGenerationCurrent(generation, fingerprint)) return
+                prefs.edit().putString("fav_list", next.toString())
+                    .putString("fav_account_fp", fingerprint.orEmpty()).apply()
+            } else {
+                val newEntry = JSONObject().apply {
+                    put("id", id)
+                    /* Never fall back to localConfiguration.uri here: that
+                       is the resolved signed stream URL, which must not be
+                       persisted into fav_list. The source watch URL from
+                       metadata extras / the persisted track is enough. */
+                    /* L2: drop a signed googlevideo URL from any
+                       candidate (legacy snapshot/queue included). */
+                    put("url", sanitizedPersistedTrackUrl(
+                        current?.url?.takeIf { it.isNotBlank() }
+                            ?: metadata?.extras?.getString(WIDGET_SOURCE_URL_KEY)
+                                ?.takeIf { it.isNotBlank() }
+                            ?: persisted?.url?.takeIf { it.isNotBlank() },
+                        id
+                    ))
+                    put("title", current?.title?.takeIf { it.isNotBlank() }
+                        ?: metadata?.title?.toString()
+                        ?: persisted?.title.orEmpty())
+                    put("artist", current?.artist?.takeIf { it.isNotBlank() }
+                        ?: metadata?.artist?.toString()
+                        ?: persisted?.artist.orEmpty())
+                    put("thumbnailUrl", current?.thumbnailUrl?.takeIf { it.isNotBlank() }
+                        ?: metadata?.artworkUri?.toString()
+                        ?: persisted?.thumbnailUrl.orEmpty())
+                    put("durationSeconds", current?.durationSeconds?.takeIf { it > 0L }
+                        ?: (activePlayer?.duration?.takeIf { it > 0 }?.div(1000L))
+                        ?: persisted?.durationSeconds ?: 0L)
+                }
+                val next = JSONArray()
+                next.put(newEntry)
+                val carried = sanitizedFavoriteEntries(array)
+                for (index in 0 until carried.length()) {
+                    next.put(carried.getJSONObject(index))
+                }
+                if (!isQueuePersistGenerationCurrent(generation, fingerprint)) return
+                prefs.edit().putString("fav_list", next.toString())
+                    .putString("fav_account_fp", fingerprint.orEmpty()).apply()
             }
-            val next = JSONArray()
-            next.put(newEntry)
-            for (index in 0 until array.length()) {
-                next.put(array.getJSONObject(index))
-            }
-            prefs.edit().putString("fav_list", next.toString())
-                .putString("fav_account_fp", currentAccountFingerprint().orEmpty()).apply()
+            invalidateFavoriteIdsCache()
+            liked
         }
 
-        invalidateFavoriteIdsCache()
         if (current != null && current.id == id) {
             PlayerQueueManager.updateCurrentTrack(current.copy(isFavorite = isNowLiked))
         }
@@ -1138,7 +1311,10 @@ class PlaybackService : MediaSessionService() {
             .setArtworkUri(if (artworkUrl.isNotBlank()) Uri.parse(artworkUrl) else null)
             .setDisplayTitle(track.title)
             .setExtras(Bundle().apply {
-                putString(WIDGET_SOURCE_URL_KEY, track.url)
+                /* L2: the source extra feeds persisted snapshot/
+                   favorites, so it never carries a signed
+                   googlevideo URL from a legacy track. */
+                putString(WIDGET_SOURCE_URL_KEY, sanitizedPersistedTrackUrl(track.url, track.id))
                 putString("track_id", track.id)
                 putLong("duration_ms", track.durationSeconds.coerceAtLeast(0L) * 1000L)
             })
@@ -1663,7 +1839,14 @@ class PlaybackService : MediaSessionService() {
                 return null
             }
             val raw = prefs.getString(KEY_QUEUE, null) ?: return null
-            val array = JSONArray(raw)
+            /* L7: guarded parse on the service-start restore path;
+               a corrupt/over-budget queue drops to null (no restore)
+               instead of overflowing the stack and crash-looping
+               every service start. */
+            val array = parsePersistedTrackArray(raw) ?: run {
+                Log.w(TAG, "Ignoring corrupt/oversized persisted queue")
+                return null
+            }
             val tracks = ArrayList<Track>(array.length())
             for (i in 0 until array.length()) {
                 val obj = array.optJSONObject(i) ?: continue
@@ -1672,7 +1855,9 @@ class PlaybackService : MediaSessionService() {
                 tracks.add(
                     Track(
                         id = id,
-                        url = obj.optString("url"),
+                        /* L2: legacy queue entries may hold a signed
+                           googlevideo URL; restore the watch URL. */
+                        url = sanitizedPersistedTrackUrl(obj.optString("url"), id),
                         title = obj.optString("title"),
                         artist = obj.optString("artist"),
                         thumbnailUrl = obj.optString("thumbnailUrl"),
@@ -1712,52 +1897,102 @@ class PlaybackService : MediaSessionService() {
         } catch (e: Exception) {
             Log.w(TAG, "Ignoring unreadable persisted queue: ${e.message}")
             null
+        } catch (_: StackOverflowError) {
+            /* Defense in depth behind the JsonGuard pre-parse scan. */
+            Log.w(TAG, "Ignoring unreadable persisted queue: stack overflow")
+            null
         }
     }
 
-    private fun persistQueueNow() {
+    /* Run-2 #24: the account generation and fingerprint are captured
+       together with the queue snapshot, and rechecked atomically under
+       queuePersistLock at commit time (the same lock the auth
+       collector's logout/switch clear holds). A persist already
+       executing on IO when the account changes therefore aborts
+       instead of writing the previous account's queue after the clear
+       and retagging it with the new account's fingerprint (or empty on
+       logout, which loadPersistedQueue would accept as untagged).
+       [expectedGeneration] additionally binds a debounced persist to
+       the session that scheduled it. */
+    private fun persistQueueNow(expectedGeneration: Long? = null) {
         try {
+            val generation = expectedGeneration ?: runCatching {
+                AuthManager.getInstance().currentAccountGeneration()
+            }.getOrNull()
+            val fingerprint = currentAccountFingerprint()
             val tracks = PlayerQueueManager.queueState.value
+            val currentIndex = PlayerQueueManager.currentIndex.value
+            val repeatMode = PlayerQueueManager.repeatMode.value
+            val shuffle = PlayerQueueManager.isShuffle.value
             val prefs = getSharedPreferences(QUEUE_PREFS, Context.MODE_PRIVATE)
             if (tracks.isEmpty()) {
                 /* A fresh process starts with an empty in-memory queue; writing*/
                 /* that state would delete the snapshot we are about to restore.*/
                 /* Only clear the snapshot after this process actually emptied a*/
-                /* queue it had populated itself.*/
+                /* queue it had populated itself. Generation-bound like the*/
+                /* write below, so a stale empty snapshot cannot clear the*/
+                /* next account's persisted queue.*/
                 if (queuePopulatedThisProcess) {
-                    prefs.edit().clear().commit()
+                    synchronized(queuePersistLock) {
+                        if (isQueuePersistGenerationCurrent(generation, fingerprint)) {
+                            prefs.edit().clear().commit()
+                        }
+                    }
                 }
                 return
             }
             queuePopulatedThisProcess = true
+            /* Serialize outside the lock; only the recheck + write are
+               atomic against the auth collector's clear. */
             val array = JSONArray()
             tracks.forEach { t ->
                 array.put(JSONObject().apply {
                     put("id", t.id)
-                    put("url", t.url)
+                    put("url", sanitizedPersistedTrackUrl(t.url, t.id))
                     put("title", t.title)
                     put("artist", t.artist)
                     put("thumbnailUrl", t.thumbnailUrl)
                     put("durationSeconds", t.durationSeconds)
                 })
             }
-            prefs.edit()
-                .putString(KEY_QUEUE, array.toString())
-                .putInt(KEY_QUEUE_INDEX, PlayerQueueManager.currentIndex.value)
-                .putInt(KEY_QUEUE_REPEAT, PlayerQueueManager.repeatMode.value)
-                .putBoolean(KEY_QUEUE_SHUFFLE, PlayerQueueManager.isShuffle.value)
-                .putString(KEY_QUEUE_ACCOUNT_FP, currentAccountFingerprint().orEmpty())
-                .apply()
+            val serialized = array.toString()
+            synchronized(queuePersistLock) {
+                if (!isQueuePersistGenerationCurrent(generation, fingerprint)) return
+                prefs.edit()
+                    .putString(KEY_QUEUE, serialized)
+                    .putInt(KEY_QUEUE_INDEX, currentIndex)
+                    .putInt(KEY_QUEUE_REPEAT, repeatMode)
+                    .putBoolean(KEY_QUEUE_SHUFFLE, shuffle)
+                    /* The fingerprint captured with the snapshot, never
+                       one read at write time after a switch. */
+                    .putString(KEY_QUEUE_ACCOUNT_FP, fingerprint.orEmpty())
+                    .apply()
+            }
         } catch (e: Exception) {
             Log.w(TAG, "Unable to persist queue: ${e.message}")
         }
     }
 
+    private fun isQueuePersistGenerationCurrent(generation: Long?, fingerprint: String?): Boolean {
+        if (generation == null) {
+            /* AuthManager unavailable (should not happen after app init):
+               fall back to the fingerprint alone. */
+            return currentAccountFingerprint() == fingerprint
+        }
+        val current = runCatching {
+            AuthManager.getInstance().currentAccountGeneration()
+        }.getOrNull() ?: return false
+        return current == generation && currentAccountFingerprint() == fingerprint
+    }
+
     private fun scheduleQueuePersist() {
+        val generation = runCatching {
+            AuthManager.getInstance().currentAccountGeneration()
+        }.getOrNull()
         queuePersistJob?.cancel()
         queuePersistJob = serviceScope.launch(Dispatchers.IO) {
             delay(QUEUE_PERSIST_DEBOUNCE_MS)
-            persistQueueNow()
+            persistQueueNow(expectedGeneration = generation)
         }
     }
 
@@ -1780,8 +2015,20 @@ class PlaybackService : MediaSessionService() {
            through the authenticated MediaController instead
            (CUSTOM_ACTION_PLAY_CURRENT; MusicViewModel re-triggers it once
            its controller connects if it had to start the service first).
-           super still handles system media-button intents. The ACTION_*
-           constants remain for the in-app broadcast receiver. */
+           The ACTION_* constants remain for the in-app broadcast
+           receiver.
+           Run-2 #52: ACTION_MEDIA_BUTTON start intents are dropped
+           without delegating to super. They carry no verifiable
+           sender, so any foreground app could forge one with a
+           KeyEvent extra and drive transport (play/pause/skip, radio
+           resolution, wake-locks), bypassing the controller
+           authorization in onGetSession/onConnect. Genuine headset /
+           Bluetooth / system media buttons arrive through the
+           platform media session as a trusted controller, not as a
+           start-service intent, so they keep working. */
+        if (intent?.action == Intent.ACTION_MEDIA_BUTTON) {
+            return START_STICKY
+        }
         super.onStartCommand(intent, flags, startId)
         return START_STICKY
     }

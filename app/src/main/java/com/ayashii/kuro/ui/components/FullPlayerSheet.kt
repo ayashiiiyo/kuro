@@ -4,12 +4,17 @@ import android.content.Intent
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.AnimatedVisibilityScope
 import androidx.compose.animation.ExperimentalSharedTransitionApi
 import androidx.compose.animation.SharedTransitionScope
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.AnimationSpec
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
@@ -26,6 +31,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -122,6 +128,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -133,8 +140,9 @@ import com.ayashii.kuro.data.lyrics.LrcParser
 import com.ayashii.kuro.data.lyrics.LyricsData
 import com.ayashii.kuro.data.model.Track
 import com.ayashii.kuro.ui.motion.rememberKuroHaptics
-import com.ayashii.kuro.ui.motion.KuroMotion.defaultEffects
 import com.ayashii.kuro.ui.motion.KuroMotion.spatialSpring
+import com.ayashii.kuro.ui.motion.kuroPressScale
+import com.ayashii.kuro.ui.motion.rememberReduceMotion
 import com.ayashii.kuro.ui.theme.KuroAppTheme
 import com.ayashii.kuro.ui.motion.KuroMotion as ThemeKuroMotion
 import com.ayashii.kuro.ui.theme.PureBlack
@@ -180,6 +188,9 @@ fun FullPlayerSheet(
     val haptic = LocalHapticFeedback.current
     val kuroHaptics = rememberKuroHaptics()
     val scrollState = rememberScrollState()
+    /* Reduce motion: crossfade/slide/scale ganti lagu & play/pause dimatikan. */
+    val reduceMotion = rememberReduceMotion()
+    val playPauseInteractionSource = remember { MutableInteractionSource() }
 
     val currentLyrics by viewModel.currentLyrics.collectAsState()
     val audioDeviceState by viewModel.audioDeviceState.collectAsState()
@@ -240,12 +251,19 @@ fun FullPlayerSheet(
         }
     }
 
-    val settledDragY by animateFloatAsState(
-        targetValue = dragOffsetY,
-        animationSpec = spring(
+    /* Drag mengikuti jari 1:1 (animatedDragY memakai dragOffsetY mentah
+       selagi dragging); yang digate hanya spring settle setelah lepas. */
+    val settledDragSpec: AnimationSpec<Float> = if (reduceMotion) {
+        snap()
+    } else {
+        spring(
             dampingRatio = Spring.DampingRatioNoBouncy,
             stiffness = Spring.StiffnessMedium
-        ),
+        )
+    }
+    val settledDragY by animateFloatAsState(
+        targetValue = dragOffsetY,
+        animationSpec = settledDragSpec,
         label = "sheet_drag_offset"
     )
     val animatedDragY = if (isDraggingSheet || isDismissingSheet) dragOffsetY else settledDragY
@@ -263,7 +281,10 @@ fun FullPlayerSheet(
        (fase draw): tween 450ms tidak lagi me-recompose seluruh sheet
        per frame (audit efisiensi #2). Ekstraksi memakai varian SMALL,
        bukan artwork 640/768. */
-    val dominantColorState = rememberDynamicDominantColor(track.artworkUrl(ArtworkBucket.SMALL))
+    val dominantColorState = rememberDynamicDominantColor(
+        track.artworkUrl(ArtworkBucket.SMALL),
+        reduceMotion = reduceMotion
+    )
     val baseBg = colors.background
 
     val validLyricsLines = remember(currentLyrics) {
@@ -481,9 +502,11 @@ fun FullPlayerSheet(
                             )
                             switchIcons.forEachIndexed { idx, (iconVec, desc) ->
                                 val active = topSwitchMode == idx
+                                val pillBgSpec: AnimationSpec<Color> =
+                                    if (reduceMotion) snap() else tween(200)
                                 val pillBg by animateColorAsState(
                                     targetValue = if (active) colors.textPrimary.copy(alpha = 0.16f) else Color.Transparent,
-                                    animationSpec = tween(200),
+                                    animationSpec = pillBgSpec,
                                     label = "top_switch_bg_$idx"
                                 )
                                 Box(
@@ -564,19 +587,31 @@ fun FullPlayerSheet(
                             if (!track.isFavorite) {
                                 onFavoriteClick()
                             }
-                        }
+                        },
+                        reduceMotion = reduceMotion
                     )
 
                     androidx.compose.animation.AnimatedVisibility(
                         visible = showHeartBurst,
-                        enter = scaleIn(
-                            initialScale = 0.4f,
-                            animationSpec = spring(
-                                dampingRatio = Spring.DampingRatioMediumBouncy,
-                                stiffness = Spring.StiffnessMedium
-                            )
-                        ) + fadeIn(tween(150)),
-                        exit = scaleOut(targetScale = 1.35f, animationSpec = tween(200)) + fadeOut(tween(200))
+                        /* Reduce motion: hati tampil statis sebentar,
+                           tanpa burst scale/fade. */
+                        enter = if (reduceMotion) {
+                            EnterTransition.None
+                        } else {
+                            scaleIn(
+                                initialScale = 0.4f,
+                                animationSpec = spring(
+                                    dampingRatio = Spring.DampingRatioMediumBouncy,
+                                    stiffness = Spring.StiffnessMedium
+                                )
+                            ) + fadeIn(tween(150))
+                        },
+                        exit = if (reduceMotion) {
+                            ExitTransition.None
+                        } else {
+                            scaleOut(targetScale = 1.35f, animationSpec = tween(200)) +
+                                fadeOut(tween(200))
+                        }
                     ) {
                         Box(
                             modifier = Modifier
@@ -601,7 +636,8 @@ fun FullPlayerSheet(
                     LiveLyricSnippet(
                         lyricsData = sanitizedLyricsData,
                         viewModel = viewModel,
-                        onClick = { showFullScreenLyrics = true }
+                        onClick = { showFullScreenLyrics = true },
+                        reduceMotion = reduceMotion
                     )
                 }
 
@@ -615,15 +651,20 @@ fun FullPlayerSheet(
                         targetState = track,
                         contentKey = { it.id },
                         transitionSpec = {
-                            /* Judul/artist fade-slide pendek saat lagu berganti*/
-                            /* (KuroMotion.defaultEffects pacing, offset 8-12dp).*/
-                            val forward = targetState.id != initialState.id
-                            (fadeIn(defaultEffects()) +
-                                slideInVertically(defaultEffects()) { if (forward) 10 else -10 })
-                                .togetherWith(
-                                    fadeOut(tween(150)) +
-                                        slideOutVertically(tween(150)) { if (forward) -10 else 10 }
-                                )
+                            /* Judul/artis geser naik tipis + fade saat ganti lagu:
+                               masuk 240 ms dari bawah (seperempat tinggi blok
+                               teks), keluar 150 ms ke atas. Reduce motion:
+                               langsung ganti, tanpa slide/fade. */
+                            if (reduceMotion) {
+                                EnterTransition.None togetherWith ExitTransition.None
+                            } else {
+                                (fadeIn(ThemeKuroMotion.trackTitleEffects()) +
+                                    slideInVertically(ThemeKuroMotion.trackTitleEffects()) { height -> height / 4 })
+                                    .togetherWith(
+                                        fadeOut(tween(150)) +
+                                            slideOutVertically(tween(150)) { height -> -height / 4 }
+                                    )
+                            }
                         },
                         label = "full_player_title"
                     ) { animatedTrack ->
@@ -675,9 +716,11 @@ fun FullPlayerSheet(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     item(key = "pill_like_dislike") {
+                        val favTintSpec: AnimationSpec<Color> =
+                            if (reduceMotion) snap() else tween(durationMillis = 200)
                         val favTint by animateColorAsState(
                             targetValue = if (track.isFavorite) colors.textPrimary else colors.textSecondary,
-                            animationSpec = tween(durationMillis = 200),
+                            animationSpec = favTintSpec,
                             label = "player_fav_tint"
                         )
                         Row(
@@ -700,16 +743,21 @@ fun FullPlayerSheet(
                                 AnimatedContent(
                                     targetState = track.isFavorite,
                                     transitionSpec = {
-                                        (scaleIn(
-                                            initialScale = 0.55f,
-                                            animationSpec = ThemeKuroMotion.appleSnappySpring()
-                                        ) + fadeIn(tween(150)))
-                                            .togetherWith(
-                                                scaleOut(
-                                                    targetScale = 0.55f,
-                                                    animationSpec = tween(150)
-                                                ) + fadeOut(tween(150))
-                                            )
+                                        if (reduceMotion) {
+                                            EnterTransition.None togetherWith
+                                                ExitTransition.None
+                                        } else {
+                                            (scaleIn(
+                                                initialScale = 0.55f,
+                                                animationSpec = ThemeKuroMotion.appleSnappySpring()
+                                            ) + fadeIn(tween(150)))
+                                                .togetherWith(
+                                                    scaleOut(
+                                                        targetScale = 0.55f,
+                                                        animationSpec = tween(150)
+                                                    ) + fadeOut(tween(150))
+                                                )
+                                        }
                                     },
                                     label = "player_fav_icon_morph"
                                 ) { isFav ->
@@ -845,6 +893,7 @@ fun FullPlayerSheet(
                 PlayerScrubber(
                     viewModel = viewModel,
                     track = track,
+                    reduceMotion = reduceMotion,
                     modifier = Modifier.padding(horizontal = 16.dp)
                 )
 
@@ -895,6 +944,13 @@ fun FullPlayerSheet(
                     Box(
                         modifier = Modifier
                             .size(72.dp)
+                            /* Tombol membal kecil saat ditekan (0.94, fastSpring);
+                               state dibaca di graphicsLayer leaf, bukan di body. */
+                            .kuroPressScale(
+                                interactionSource = playPauseInteractionSource,
+                                pressedScale = 0.94f,
+                                reduceMotion = reduceMotion
+                            )
                             .clip(CircleShape)
                             .background(colors.textPrimary),
                         contentAlignment = Alignment.Center
@@ -908,23 +964,28 @@ fun FullPlayerSheet(
                         } else {
                             IconButton(
                                 onClick = onPlayPauseClick,
+                                interactionSource = playPauseInteractionSource,
                                 modifier = Modifier.size(72.dp)
                             ) {
-                                /* PLAY/PAUSE MORPH: crossfade+scale between icons in the*/
-                                /* same button (150-200ms), matching the artwork.*/
+                                /* PLAY/PAUSE MORPH: ikon crossfade+scale ~150 ms di
+                                   tombol yang sama. Reduce motion: ganti langsung. */
                                 AnimatedContent(
                                     targetState = isPlaying,
                                     transitionSpec = {
-                                        (scaleIn(
-                                            initialScale = 0.6f,
-                                            animationSpec = spatialSpring()
-                                        ) + fadeIn(tween(150)))
-                                            .togetherWith(
-                                                scaleOut(
-                                                    targetScale = 0.6f,
-                                                    animationSpec = tween(150)
-                                                ) + fadeOut(tween(150))
-                                            )
+                                        if (reduceMotion) {
+                                            EnterTransition.None togetherWith ExitTransition.None
+                                        } else {
+                                            (scaleIn(
+                                                initialScale = 0.6f,
+                                                animationSpec = ThemeKuroMotion.fastSpring()
+                                            ) + fadeIn(tween(150)))
+                                                .togetherWith(
+                                                    scaleOut(
+                                                        targetScale = 0.6f,
+                                                        animationSpec = tween(150)
+                                                    ) + fadeOut(tween(150))
+                                                )
+                                        }
                                     },
                                     label = "full_playpause_morph"
                                 ) { playing ->
@@ -1064,14 +1125,24 @@ fun FullPlayerSheet(
 
         AnimatedVisibility(
             visible = showFullScreenLyrics,
-            enter = fadeIn(tween(200, easing = ThemeKuroMotion.EmphasizedDecelerate)) + slideInVertically(
-                animationSpec = tween(300, easing = ThemeKuroMotion.EmphasizedDecelerate),
-                initialOffsetY = { it }
-            ),
-            exit = fadeOut(tween(150, easing = ThemeKuroMotion.EmphasizedDecelerate)) + slideOutVertically(
-                animationSpec = tween(200, easing = ThemeKuroMotion.EmphasizedDecelerate),
-                targetOffsetY = { it }
-            )
+            enter = if (reduceMotion) {
+                EnterTransition.None
+            } else {
+                fadeIn(tween(200, easing = ThemeKuroMotion.EmphasizedDecelerate)) +
+                    slideInVertically(
+                        animationSpec = tween(300, easing = ThemeKuroMotion.EmphasizedDecelerate),
+                        initialOffsetY = { it }
+                    )
+            },
+            exit = if (reduceMotion) {
+                ExitTransition.None
+            } else {
+                fadeOut(tween(150, easing = ThemeKuroMotion.EmphasizedDecelerate)) +
+                    slideOutVertically(
+                        animationSpec = tween(200, easing = ThemeKuroMotion.EmphasizedDecelerate),
+                        targetOffsetY = { it }
+                    )
+            }
         ) {
             FullScreenLyricsSheet(
                 track = track,
@@ -1412,7 +1483,8 @@ private fun RelatedTracksBottomSheet(
 private fun LiveLyricSnippet(
     lyricsData: LyricsData?,
     viewModel: MusicViewModel,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    reduceMotion: Boolean = false
 ) {
     val colors = KuroAppTheme.colors
     val currentPositionMs by viewModel.playbackPosition.collectAsState()
@@ -1434,10 +1506,14 @@ private fun LiveLyricSnippet(
         AnimatedContent(
             targetState = activeLineText,
             transitionSpec = {
-                (slideInVertically(animationSpec = tween(300, easing = FastOutSlowInEasing)) { height -> height / 2 } + fadeIn(tween(300)))
-                    .togetherWith(
-                        slideOutVertically(animationSpec = tween(300, easing = FastOutSlowInEasing)) { height -> -height / 2 } + fadeOut(tween(200))
-                    )
+                if (reduceMotion) {
+                    EnterTransition.None togetherWith ExitTransition.None
+                } else {
+                    (slideInVertically(animationSpec = tween(300, easing = FastOutSlowInEasing)) { height -> height / 2 } + fadeIn(tween(300)))
+                        .togetherWith(
+                            slideOutVertically(animationSpec = tween(300, easing = FastOutSlowInEasing)) { height -> -height / 2 } + fadeOut(tween(200))
+                        )
+                }
             },
             label = "live_lyric_snippet",
             modifier = Modifier
@@ -1463,10 +1539,12 @@ private fun LiveLyricSnippet(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun PlayerScrubber(
     viewModel: MusicViewModel,
     track: Track,
+    reduceMotion: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val currentPositionMs by viewModel.playbackPosition.collectAsState()
@@ -1492,13 +1570,28 @@ fun PlayerScrubber(
 
     val colors = KuroAppTheme.colors
 
-    val barHeight by animateDpAsState(
-        targetValue = if (isDragging) 11.dp else 6.5.dp,
-        animationSpec = spring(
+    val barHeightSpec: AnimationSpec<Dp> = if (reduceMotion) {
+        snap()
+    } else {
+        spring(
             dampingRatio = Spring.DampingRatioMediumBouncy,
             stiffness = Spring.StiffnessMedium
-        ),
+        )
+    }
+    val barHeight by animateDpAsState(
+        targetValue = if (isDragging) 11.dp else 6.5.dp,
+        animationSpec = barHeightSpec,
         label = "ytm2026_scrubber_height"
+    )
+
+    /* Knob membesar saat drag: 0 = sembunyi (bar bersih), 1 = knob penuh.
+       Nilai dibaca di graphicsLayer thumb (leaf), bukan di body scrubber. */
+    val thumbGrowSpec: AnimationSpec<Float> =
+        if (reduceMotion) snap() else ThemeKuroMotion.fastSpring()
+    val thumbGrowState = animateFloatAsState(
+        targetValue = if (isDragging) 1f else 0f,
+        animationSpec = thumbGrowSpec,
+        label = "scrubber_thumb_grow"
     )
 
     Column(modifier = modifier.fillMaxWidth()) {
@@ -1537,10 +1630,34 @@ fun PlayerScrubber(
                     isDragging = false
                 },
                 colors = SliderDefaults.colors(
-                    thumbColor = if (isDragging) colors.textPrimary else Color.Transparent,
+                    thumbColor = Color.Transparent,
                     activeTrackColor = Color.Transparent,
                     inactiveTrackColor = Color.Transparent
                 ),
+                /* Custom thumb (slot material3 1.3.0): footprint layout tetap
+                   20.dp seperti thumb bawaan, jadi inset track & mapping
+                   nilai seek tidak berubah; yang membesar hanya lingkaran
+                   di dalamnya via graphicsLayer (11 dp -> 22 dp + fade). */
+                thumb = {
+                    Box(
+                        modifier = Modifier.size(20.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(16.dp)
+                                .graphicsLayer {
+                                    val grow = thumbGrowState.value
+                                    val knobScale = 0.7f + (0.65f * grow)
+                                    scaleX = knobScale
+                                    scaleY = knobScale
+                                    alpha = grow.coerceIn(0f, 1f)
+                                }
+                                .clip(CircleShape)
+                                .background(colors.textPrimary)
+                        )
+                    }
+                },
                 modifier = Modifier.fillMaxWidth()
             )
         }
@@ -1677,6 +1794,17 @@ private fun formatMs(ms: Long): String {
 }
 
 /**
+ * Identitas artwork untuk crossfade ganti lagu: hanya field yang menentukan
+ * gambar, supaya perubahan Track lain (mis. isFavorite, judul yang baru
+ * ter-resolve) tidak memicu fade. Judul sengaja TIDAK ikut state ini;
+ * contentDescription membaca track.title langsung di luar pemicu fade.
+ */
+private data class ArtworkCrossfadeState(
+    val trackId: String,
+    val artworkUrl: String
+)
+
+/**
  * Static artwork card. The artwork stays full size whether playing or
  * paused, and there is no swipe-to-skip pager: track changes happen only
  * via the next/previous buttons and the queue. Double-tap left/right
@@ -1697,7 +1825,8 @@ private fun ArtworkSection(
     showTranslationInPreview: Boolean,
     onToggleTranslation: () -> Unit,
     onExpandFull: () -> Unit,
-    onDoubleTapFavorite: (() -> Unit)? = null
+    onDoubleTapFavorite: (() -> Unit)? = null,
+    reduceMotion: Boolean = false
 ) {
     val colors = KuroAppTheme.colors
 
@@ -1775,23 +1904,97 @@ private fun ArtworkSection(
                     .clip(RoundedCornerShape(16.dp)),
                 contentAlignment = Alignment.Center
             ) {
-                AsyncImage(
-                    model = ImageRequest.Builder(LocalContext.current)
-                        .data(track.artworkUrl(ArtworkBucket.LARGE))
-                        .crossfade(200)
-                        .build(),
-                    contentDescription = track.title,
-                    modifier = Modifier.fillMaxSize(),
-                    contentScale = ContentScale.Crop
+                /* Ganti lagu: SATU mekanisme fade saja, yaitu Crossfade
+                   Compose 280 ms di dalam Box sharedElement yang sama,
+                   jadi hero morph Mini<->Full tidak berubah dan ukuran
+                   artwork tetap statis penuh (tanpa shrink-on-pause,
+                   tanpa swipe ganti lagu). Coil crossfade dimatikan:
+                   sebelumnya fade Compose 280 ms ditumpuk fade Coil
+                   200 ms, dan artwork yang belum ter-cache membuat
+                   cabang baru berupa kotak kosong selagi cabang lama
+                   memudar (dip). Sekarang target Crossfade TIDAK diganti
+                   sampai gambar baru selesai dimuat (preload tak terlihat
+                   di bawah, ukuran sama persis supaya memory-cache Coil
+                   hit saat cabang baru ter-compose): artwork lama tetap
+                   tampil penuh selama loading, lalu satu crossfade ke
+                   gambar yang sudah siap. State hanya membawa id+url:
+                   toggle favorite/judul berubah tidak memicu fade.
+                   Reduce motion: snap, tukar langsung begitu siap. */
+                val pendingArtwork = ArtworkCrossfadeState(
+                    trackId = track.id,
+                    artworkUrl = track.artworkUrl(ArtworkBucket.LARGE)
                 )
+                var displayedArtwork by remember {
+                    mutableStateOf(pendingArtwork)
+                }
+                val latestPendingArtwork by rememberUpdatedState(pendingArtwork)
+                Crossfade(
+                    targetState = displayedArtwork,
+                    animationSpec = if (reduceMotion) {
+                        snap<Float>()
+                    } else {
+                        ThemeKuroMotion.artworkCrossfade()
+                    },
+                    modifier = Modifier.fillMaxSize()
+                ) { artworkState ->
+                    AsyncImage(
+                        model = ImageRequest.Builder(LocalContext.current)
+                            .data(artworkState.artworkUrl)
+                            .crossfade(false)
+                            .build(),
+                        contentDescription = track.title,
+                        modifier = Modifier.fillMaxSize(),
+                        contentScale = ContentScale.Crop
+                    )
+                }
+                if (pendingArtwork != displayedArtwork) {
+                    /* Preload gambar berikutnya tanpa terlihat (alpha 0,
+                       ukuran sama dengan slot artwork). onSuccess/onError
+                       baru memindahkan target Crossfade; guard
+                       latestPendingArtwork membuang hasil preload lagu
+                       yang sudah dilewati skip cepat. onError tetap
+                       berpindah supaya artwork rusak tidak menahan
+                       gambar lagu sebelumnya selamanya. */
+                    AsyncImage(
+                        model = ImageRequest.Builder(LocalContext.current)
+                            .data(pendingArtwork.artworkUrl)
+                            .crossfade(false)
+                            .build(),
+                        contentDescription = null,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer { alpha = 0f },
+                        contentScale = ContentScale.Crop,
+                        onSuccess = {
+                            if (latestPendingArtwork == pendingArtwork) {
+                                displayedArtwork = pendingArtwork
+                            }
+                        },
+                        onError = {
+                            if (latestPendingArtwork == pendingArtwork) {
+                                displayedArtwork = pendingArtwork
+                            }
+                        }
+                    )
+                }
             }
         }
 
         /* DOUBLE-TAP SEEK side indicator (fades out automatically).*/
         androidx.compose.animation.AnimatedVisibility(
             visible = seekIndicatorSide != 0,
-            enter = fadeIn(tween(150)) + scaleIn(initialScale = 0.7f, animationSpec = spatialSpring()),
-            exit = fadeOut(tween(300)) + scaleOut(targetScale = 1.15f, animationSpec = tween(300))
+            enter = if (reduceMotion) {
+                EnterTransition.None
+            } else {
+                fadeIn(tween(150)) +
+                    scaleIn(initialScale = 0.7f, animationSpec = spatialSpring())
+            },
+            exit = if (reduceMotion) {
+                ExitTransition.None
+            } else {
+                fadeOut(tween(300)) +
+                    scaleOut(targetScale = 1.15f, animationSpec = tween(300))
+            }
         ) {
             Box(
                 modifier = Modifier

@@ -3,7 +3,8 @@ package com.ayashii.kuro.data.remote
 import android.content.Context
 import android.os.Looper
 import okhttp3.Cache
-import okhttp3.ConnectionPool
+import okhttp3.HttpUrl
+import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -29,6 +30,63 @@ class KuroDownloader private constructor(context: Context? = null) : Downloader(
         runCatching { client.cache?.evictAll() }
     }
 
+    /* Run-2 finding 45: the extractor only ever talks to YouTube/Google
+       (ServiceList.YouTube is the sole service), so every URL it hands us
+       -- initial request and every redirect hop -- must be strict https
+       (port 443, no userinfo) on one of these public Google hosts.
+       Anything else (cleartext, LAN/loopback/link-local literals or
+       names, arbitrary hosts from a compromised upstream response) is
+       rejected instead of fetched from inside the user's network:
+       - youtube.com / google.com: watch/music pages, InnerTube on
+         www/music.youtube.com, consent/accounts/suggestqueries.
+       - youtubei.googleapis.com (exact host only): InnerTube API host
+         some extractor clients use; other googleapis.com hosts are not
+         needed and stay blocked.
+       - googlevideo.com: signed stream/manifest URLs.
+       - ytimg.com / googleusercontent.com / ggpht.com: thumbnail,
+         storyboard and avatar artwork the extractor may fetch.
+       - youtu.be: short links, which redirect to youtube.com. */
+    private fun isAllowedExtractorUrl(url: HttpUrl): Boolean {
+        if (!url.hasStrictHttpsShape()) return false
+        val host = url.host.lowercase().trimEnd('.')
+        if (host == "youtubei.googleapis.com") return true
+        return ALLOWED_EXTRACTOR_HOST_SUFFIXES.any { suffix ->
+            host == suffix || host.endsWith(".$suffix")
+        }
+    }
+
+    /* Body-carrying methods (InnerTube POSTs, whose payload can hold
+       visitorData/account context) get the narrow list: auth hosts plus
+       the exact InnerTube API host. A 307/308 redirect that tries to
+       replay the body to a stream/artwork host is aborted here, and the
+       base client's credential interceptor additionally aborts any hop
+       carrying Cookie/Authorization/X-Goog-* off the auth allowlist. */
+    private fun isAllowedExtractorBodyUrl(url: HttpUrl): Boolean {
+        if (!url.hasStrictHttpsShape()) return false
+        val host = url.host.lowercase().trimEnd('.')
+        return host == "youtubei.googleapis.com" || TrustedHosts.isAuthHost(host)
+    }
+
+    /* Network interceptor: re-validates every redirect hop, not just the
+       initial URL execute() checks, so an allowlisted host cannot bounce
+       the extractor to a private/cleartext destination. */
+    private val extractorHostInterceptor = Interceptor { chain ->
+        val request = chain.request()
+        val url = request.url
+        val hasBody = request.method == "POST" || request.method == "PUT" ||
+            request.method == "PATCH"
+        val allowed = if (hasBody) {
+            isAllowedExtractorBodyUrl(url)
+        } else {
+            isAllowedExtractorUrl(url)
+        }
+        if (!allowed) {
+            /* Host only: the full URL may carry signed parameters. */
+            throw IOException("Blocked extractor request to non-allowlisted host: ${url.host}")
+        }
+        chain.proceed(request)
+    }
+
     /* Volatile + swappable: an instance created cache-less via
        getInstance() before any context was available (cold-start
        service/widget race) must still gain its http_cache when
@@ -37,6 +95,25 @@ class KuroDownloader private constructor(context: Context? = null) : Downloader(
        in a local, so a swap never disturbs in-flight calls. */
     @Volatile
     private var client: OkHttpClient = HttpClientProvider.baseClient.newBuilder()
+        /* Reviewer B L6 (run-2): overall deadline per extractor call,
+           covering connect, request write, server processing and the
+           whole response-body read. The inherited 15 s read timeout
+           only bounds the idle gap between reads, so a slow-drip
+           server sending a byte just inside it could hold the calling
+           thread -- and, during a batch download, one of the two
+           batch permits -- effectively forever under the 32 MB body
+           cap. callTimeout aborts such a call outright (the socket
+           read fails), which is also the only thing that can stop an
+           extractor resolution abandoned by the download deadline in
+           OfflineMusicManager, since blocking extractor code ignores
+           coroutine cancellation. This bounds each individual call;
+           an extractor flow making several sequential calls can still
+           take a multiple of it in total. Inherited by the
+           ensureHttpCache rebuild (newBuilder copies timeouts). */
+        .callTimeout(EXTRACTOR_CALL_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+        /* Inherited by the ensureHttpCache rebuild (newBuilder copies
+           interceptors), so the per-hop check cannot be lost on swap. */
+        .addNetworkInterceptor(extractorHostInterceptor)
         .apply {
             context?.let { ctx ->
                 val cacheDir = File(ctx.cacheDir, "http_cache")
@@ -74,14 +151,38 @@ class KuroDownloader private constructor(context: Context? = null) : Downloader(
         val dataToSend = request.dataToSend()
 
         val parsedUrl = url.toHttpUrlOrNull()
-        val reqBuilder = okhttp3.Request.Builder().url(url)
+        /* Run-2 finding 45: reject before building the request so an
+           extractor-supplied cleartext/private/arbitrary URL never reaches
+           the network; the network interceptor re-checks redirect hops.
+           IOException is what extractor callers already handle as a fetch
+           failure. Host only in the message (URLs may be signed). */
+        val hasBody = httpMethod == "POST" || httpMethod == "PUT" || httpMethod == "PATCH"
+        val parsed = parsedUrl ?: throw IOException(
+            "Blocked extractor request to non-allowlisted host: unparseable"
+        )
+        val initialAllowed = if (hasBody) {
+            isAllowedExtractorBodyUrl(parsed)
+        } else {
+            isAllowedExtractorUrl(parsed)
+        }
+        if (!initialAllowed) {
+            throw IOException(
+                "Blocked extractor request to non-allowlisted host: ${parsed.host}"
+            )
+        }
+        val reqBuilder = okhttp3.Request.Builder().url(parsed)
 
         headers.forEach { (name, values) ->
             /* Extractor-supplied credential headers must never ride along
-               to a host outside the https youtube/google allowlist. */
+               to a host outside the https youtube/google allowlist. This
+               includes X-Goog-* (visitor id etc.), not just Cookie /
+               Authorization; stripping here also keeps a legitimate
+               stream/artwork fetch from tripping the base client's
+               credential abort. */
             if ((name.equals("Cookie", ignoreCase = true) ||
-                    name.equals("Authorization", ignoreCase = true)) &&
-                (parsedUrl == null || !TrustedHosts.isAuthUrl(parsedUrl))
+                    name.equals("Authorization", ignoreCase = true) ||
+                    name.startsWith("X-Goog-", ignoreCase = true)) &&
+                !TrustedHosts.isAuthUrl(parsed)
             ) {
                 return@forEach
             }
@@ -173,6 +274,24 @@ class KuroDownloader private constructor(context: Context? = null) : Downloader(
 
     companion object {
         private const val MAX_RESPONSE_BYTES = 32L * 1024L * 1024L
+
+        /* Reviewer B L6 (run-2) per-call extractor deadline (see the
+           client builder). Legitimate InnerTube/page payloads are far
+           below the 32 MB cap and normally arrive in seconds; 60 s is
+           generous headroom for slow networks while still bounding a
+           slow-drip response. */
+        private const val EXTRACTOR_CALL_TIMEOUT_SECONDS = 60L
+
+        /* See isAllowedExtractorUrl for why each host is allowed. */
+        private val ALLOWED_EXTRACTOR_HOST_SUFFIXES = listOf(
+            "youtube.com",
+            "google.com",
+            "googlevideo.com",
+            "ytimg.com",
+            "googleusercontent.com",
+            "ggpht.com",
+            "youtu.be"
+        )
         @Volatile
         private var instance: KuroDownloader? = null
 

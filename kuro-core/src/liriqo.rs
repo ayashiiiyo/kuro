@@ -1,20 +1,127 @@
-use serde::{Deserialize, Serialize};
+use serde::de::{self, IgnoredAny, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
+use std::fmt;
+use std::marker::PhantomData;
 
 fn default_neg_one() -> i64 {
     -1
 }
 
-#[derive(Debug, Deserialize, Serialize, Clone)]
-pub struct LiriqoWord {
-    #[serde(default)]
-    pub text: String,
-    #[serde(default = "default_neg_one")]
-    pub start: i64,
-    #[serde(default = "default_neg_one")]
-    pub end: i64,
+/* Deserialize an optional array keeping only the first `max` elements;
+   the rest are drained as IgnoredAny so a crafted payload (e.g. ~1.3M
+   empty timed-line objects inside the 4 MB body cap) is never
+   materialized into structs before the post-parse caps run
+   (finding F-8d56cfff88). Truncation keeps the same prefix the old
+   take()/line-cap logic would have used. */
+fn deserialize_capped_vec<'de, D, T>(
+    deserializer: D,
+    max: usize,
+) -> Result<Option<Vec<T>>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct CappedVecVisitor<T> {
+        max: usize,
+        marker: PhantomData<fn() -> T>,
+    }
+
+    impl<'de, T> Visitor<'de> for CappedVecVisitor<T>
+    where
+        T: Deserialize<'de>,
+    {
+        type Value = Option<Vec<T>>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+            formatter.write_str("an optional array")
+        }
+
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            struct SeqVisitor<T> {
+                max: usize,
+                marker: PhantomData<fn() -> T>,
+            }
+
+            impl<'de, T> Visitor<'de> for SeqVisitor<T>
+            where
+                T: Deserialize<'de>,
+            {
+                type Value = Vec<T>;
+
+                fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                    formatter.write_str("an array")
+                }
+
+                fn visit_seq<A: SeqAccess<'de>>(
+                    self,
+                    mut seq: A,
+                ) -> Result<Self::Value, A::Error> {
+                    let mut out =
+                        Vec::with_capacity(seq.size_hint().unwrap_or(0).min(self.max));
+                    while out.len() < self.max {
+                        match seq.next_element()? {
+                            Some(value) => out.push(value),
+                            None => return Ok(out),
+                        }
+                    }
+                    /* Past the cap: skip without allocating per element. */
+                    while seq.next_element::<IgnoredAny>()?.is_some() {}
+                    Ok(out)
+                }
+            }
+
+            deserializer
+                .deserialize_seq(SeqVisitor::<T> {
+                    max: self.max,
+                    marker: PhantomData,
+                })
+                .map(Some)
+        }
+    }
+
+    deserializer.deserialize_option(CappedVecVisitor::<T> {
+        max,
+        marker: PhantomData,
+    })
 }
 
-#[derive(Debug, Deserialize, Serialize, Clone)]
+fn deserialize_tracks<'de, D>(deserializer: D) -> Result<Option<Vec<LiriqoTrack>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserialize_capped_vec(deserializer, MAX_TRACKS)
+}
+
+fn deserialize_timed_lines<'de, D>(
+    deserializer: D,
+) -> Result<Option<Vec<LiriqoTimedLine>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserialize_capped_vec(deserializer, MAX_LYRIC_LINES)
+}
+
+fn deserialize_netease_tokens<'de, D>(
+    deserializer: D,
+) -> Result<Option<Vec<NetEaseCreditToken>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserialize_capped_vec(deserializer, MAX_LYRIC_LINES)
+}
+
+#[derive(Debug, Deserialize, Clone)]
 pub struct LiriqoTimedLine {
     #[serde(default)]
     pub id: Option<usize>,
@@ -24,15 +131,17 @@ pub struct LiriqoTimedLine {
     pub start: i64,
     #[serde(default = "default_neg_one")]
     pub end: i64,
+    /* Word-level timings are never read; skip them during parsing
+       instead of materializing a Vec per line. */
     #[serde(default)]
-    pub words: Option<Vec<LiriqoWord>>,
+    pub words: Option<IgnoredAny>,
     #[serde(default, rename = "isCue")]
     pub is_cue: Option<bool>,
     #[serde(default, rename = "isInstrumental")]
     pub is_instrumental: Option<bool>,
 }
 
-#[derive(Debug, Deserialize, Serialize, Clone)]
+#[derive(Debug, Deserialize, Clone)]
 pub struct LiriqoTrack {
     #[serde(default)]
     pub provider: String,
@@ -40,21 +149,22 @@ pub struct LiriqoTrack {
     pub sync_level: Option<String>,
     #[serde(default)]
     pub tier: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_timed_lines")]
     pub timed: Option<Vec<LiriqoTimedLine>>,
     #[serde(default)]
     pub plain: Option<String>,
     #[serde(default)]
     pub lrc: Option<String>,
+    /* TTML is never read; skip it instead of copying the string. */
     #[serde(default)]
-    pub ttml: Option<String>,
+    pub ttml: Option<IgnoredAny>,
 }
 
-#[derive(Debug, Deserialize, Serialize, Clone)]
+#[derive(Debug, Deserialize, Clone)]
 pub struct LiriqoResponse {
     #[serde(default, rename = "videoId")]
     pub video_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_tracks")]
     pub tracks: Option<Vec<LiriqoTrack>>,
 }
 
@@ -83,7 +193,10 @@ struct NetEaseCreditToken {
 struct NetEaseJsonLine {
     #[serde(default)]
     t: Option<i64>,
-    #[serde(default)]
+    /* Capped during deserialization, not just by the take() at the
+       join site, so a crafted token array is not fully materialized
+       first (primitive X-6377a7276c). */
+    #[serde(default, deserialize_with = "deserialize_netease_tokens")]
     c: Option<Vec<NetEaseCreditToken>>,
 }
 
@@ -92,6 +205,13 @@ struct NetEaseJsonLine {
 const MAX_LYRIC_LINES: usize = 2_000;
 const MAX_TIMESTAMPS_PER_LINE: usize = 16;
 const MAX_LYRIC_TEXT_CHARS: usize = 2_000;
+/* Tracks kept per response; enforced while deserializing (was take(32)
+   after full materialization). */
+const MAX_TRACKS: usize = 32;
+/* Defense in depth mirroring the Kotlin caller's 4 MB response-body cap
+   (LyricsRepository.MAX_RESPONSE_BYTES), in case a future caller hands
+   this parser an uncapped string. */
+const MAX_LIRIQO_JSON_BYTES: usize = 4 * 1024 * 1024;
 
 const PROVIDER_RANK: &[&str] = &[
     "apple_music_liriqo",
@@ -278,7 +398,7 @@ fn sanitize_lyric_line_text(raw: &str) -> Option<(Option<i64>, String)> {
 }
 
 pub fn parse_liriqo_response(json_str: &str, duration_ms: i64) -> Option<NormalizedLyrics> {
-    if json_str.trim().is_empty() {
+    if json_str.len() > MAX_LIRIQO_JSON_BYTES || json_str.trim().is_empty() {
         return None;
     }
 
@@ -291,7 +411,7 @@ pub fn parse_liriqo_response(json_str: &str, duration_ms: i64) -> Option<Normali
     /* Candidate: (score, is_synced, provider, lines) */
     let mut candidates: Vec<(i32, bool, String, Vec<NormalizedLyricLine>)> = Vec::new();
 
-    for track in tracks.into_iter().take(32) {
+    for track in tracks.into_iter().take(MAX_TRACKS) {
         let p_rank = provider_rank(&track.provider) as i32;
         let is_syllable_or_word = track.sync_level.as_deref() == Some("syllable")
             || track.sync_level.as_deref() == Some("word");
@@ -607,7 +727,10 @@ pub fn pack_lyrics(lyrics: &NormalizedLyrics) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_lrc_lines;
+    use super::{
+        parse_liriqo_response, parse_lrc_lines, unwrap_netease_json_line,
+        MAX_LIRIQO_JSON_BYTES,
+    };
 
     #[test]
     fn test_multi_timestamp_expansion_is_capped() {
@@ -621,5 +744,71 @@ mod tests {
 
         let chorus = "[0:01][0:02][0:03]hello";
         assert_eq!(parse_lrc_lines(chorus, 0).len(), 3);
+    }
+
+    #[test]
+    fn test_normal_response_still_parses() {
+        let json = r#"{"videoId":"abc","tracks":[{"provider":"musixmatch",
+            "syncLevel":"line","ttml":"<tt>ignored</tt>",
+            "timed":[{"text":"la la","start":1000,"end":2000,
+                      "words":[{"text":"la","start":1000,"end":1500}]}]}]}"#;
+        let parsed = parse_liriqo_response(json, 0).expect("normal response");
+        assert_eq!(parsed.provider, "musixmatch");
+        assert!(parsed.is_synced);
+        assert_eq!(parsed.lines.len(), 1);
+        assert_eq!(parsed.lines[0].text, "la la");
+        assert_eq!(parsed.lines[0].time_ms, 1000);
+        assert_eq!(parsed.lines[0].end_time_ms, Some(2000));
+    }
+
+    #[test]
+    fn test_tracks_truncated_at_32_during_deserialize() {
+        /* The only usable track sits past the cap: it must not be seen. */
+        let mut json = String::from(r#"{"tracks":["#);
+        for _ in 0..32 {
+            json.push_str("{},");
+        }
+        json.push_str(r#"{"provider":"lrclib","plain":"hello world"}]}"#);
+        assert!(parse_liriqo_response(&json, 0).is_none());
+
+        /* Same track inside the cap parses as before. */
+        let json = r#"{"tracks":[{},{"provider":"lrclib","plain":"hello world"}]}"#;
+        assert!(parse_liriqo_response(json, 0).is_some());
+    }
+
+    #[test]
+    fn test_timed_lines_truncated_at_2000_during_deserialize() {
+        /* 2000 instrumental lines fill the cap; the valid line after
+           them is drained as IgnoredAny, never materialized. */
+        let mut json = String::from(
+            r#"{"tracks":[{"provider":"musixmatch","timed":["#,
+        );
+        for _ in 0..2000 {
+            json.push_str(r#"{"text":"x","start":0,"isInstrumental":true},"#);
+        }
+        json.push_str(r#"{"text":"too late","start":1000}]}]}"#);
+        assert!(parse_liriqo_response(&json, 0).is_none());
+    }
+
+    #[test]
+    fn test_oversized_json_rejected() {
+        /* Valid JSON padded past the cap with trailing whitespace. */
+        let mut json =
+            String::from(r#"{"tracks":[{"provider":"lrclib","plain":"hello world"}]}"#);
+        assert!(parse_liriqo_response(&json, 0).is_some());
+        json.push_str(&" ".repeat(MAX_LIRIQO_JSON_BYTES));
+        assert!(parse_liriqo_response(&json, 0).is_none());
+    }
+
+    #[test]
+    fn test_netease_tokens_capped_during_deserialize() {
+        let mut line = String::from(r#"{"t":1000,"c":["#);
+        for _ in 0..3000 {
+            line.push_str(r#"{"tx":"a"},"#);
+        }
+        line.push_str(r#"{"tx":"b"}]}"#);
+        let (time, text) = unwrap_netease_json_line(&line).expect("netease line");
+        assert_eq!(time, Some(1000));
+        assert_eq!(text.expect("joined text").len(), 2000);
     }
 }

@@ -4,7 +4,9 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.util.LruCache
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.AnimationSpec
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -30,15 +32,18 @@ import coil.request.CachePolicy
 import coil.request.ImageRequest
 import coil.request.SuccessResult
 import com.ayashii.kuro.data.model.ArtworkUrls
-import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 private val COLOR_WH_REGEX = Regex("=w\\d+-h\\d+[^&?]*")
 private val COLOR_S_REGEX = Regex("=s\\d+[^&?]*")
@@ -106,19 +111,50 @@ private fun smallestArtworkVariant(validatedUrl: String): String {
 object DynamicThemeHelper {
     private val colorCache = LruCache<String, Color>(64)
 
-    /* Dedupe in-flight per artwork: beberapa tile/sheet yang meminta
-       warna artwork yang sama bersamaan berbagi satu ekstraksi.
-       Scope independen supaya satu pemanggil yang batal (tile keluar
-       komposisi) tidak membatalkan ekstraksi untuk pemanggil lain;
-       hasilnya tetap masuk cache. */
+    /* Run-2 findings 27/31: ekstraksi yang gagal/timeout/tanpa swatch
+       tidak boleh di-fetch ulang setiap tile masuk komposisi lagi.
+       Negative cache berbatas (128 kunci, TTL 2 menit): cukup menahan
+       retry beruntun saat scroll bolak-balik, tapi kegagalan transien
+       (mis. jaringan putus sesaat) tidak mengunci warna selamanya.
+       Nilai = batas expiry monotonic (nanoTime). */
+    private val negativeCache = LruCache<String, Long>(128)
+
+    /* Satu ekstraksi bersama per artwork (coalesce). waiters dihitung
+       supaya antrean yang belum jalan bisa dibatalkan saat pemanggil
+       terakhir pergi (tile keluar komposisi); yang sudah memegang
+       permit dibiarkan selesai masuk cache — jumlahnya maks 4 dan
+       dibatasi timeout ekstraksi, jadi tidak bisa mengunci antrean
+       selamanya seperti slow-drip sebelumnya. Semua field dijaga
+       inFlightLock. */
+    private class ExtractionEntry {
+        lateinit var deferred: Deferred<Color?>
+        var waiters = 0
+        var started = false
+    }
+
     private val extractionScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val inFlight = ConcurrentHashMap<String, Deferred<Color?>>()
+    private val inFlightLock = Any()
+    private val inFlight = HashMap<String, ExtractionEntry>()
 
     /* Batas konkurensi ekstraksi: Speed Dial bisa memunculkan ~12 tile
        sekaligus; tanpa batas semuanya fetch+decode+Palette bersamaan
-       dan berebut CPU dengan scroll. Antrean di semaphore tetap
-       menyelesaikan semuanya, hanya tidak serentak. */
+       dan berebut CPU dengan scroll. */
     private val extractionGate = Semaphore(4)
+
+    /* Batas total in-flight (jalan + antre). Scroll daftar remote yang
+       panjang tidak lagi menumpuk Deferred tanpa batas: permintaan
+       baru di atas batas dibuang (return null, TANPA negative cache)
+       dan tile memakai warna default; masuk komposisi lagi nanti
+       boleh mencoba lagi. */
+    private const val MAX_IN_FLIGHT_EXTRACTIONS = 32
+
+    /* Batas waktu satu ekstraksi yang sudah memegang permit (fetch +
+       decode 32x32 + Palette). Antrean tidak ikut dihitung: permit
+       selalu bebas dalam batas ini, jadi antrean berbatas di atas
+       pasti terkuras. Backstop jaringan ada di KuroApp (callTimeout
+       + cap byte respons pada client gambar). */
+    private const val EXTRACTION_TIMEOUT_MS = 15_000L
+    private const val NEGATIVE_CACHE_TTL_NANOS = 2L * 60L * 1_000_000_000L
 
     fun getCachedColor(imageUrl: String?): Color? {
         if (imageUrl.isNullOrBlank()) return null
@@ -126,6 +162,13 @@ object DynamicThemeHelper {
     }
 
     fun extractDominantColorFast(imageUrl: String?): Color? = getCachedColor(imageUrl)
+
+    private fun recordNegative(cacheKey: String) {
+        /* Sukses yang balapan dengan timeout sudah masuk colorCache;
+           jangan timpa dengan catatan gagal. */
+        if (colorCache.get(cacheKey) != null) return
+        negativeCache.put(cacheKey, System.nanoTime() + NEGATIVE_CACHE_TTL_NANOS)
+    }
 
     suspend fun extractDominantColor(context: Context, imageUrl: String?): Color? {
         /* Finding 45: never fetch an unvalidated thumbnail URL, even
@@ -136,18 +179,71 @@ object DynamicThemeHelper {
         val cacheKey = normalizedArtworkColorKey(validatedUrl)
         colorCache.get(cacheKey)?.let { return it }
 
+        /* Pemanggil yang sudah batal tidak menciptakan pekerjaan baru. */
+        currentCoroutineContext().ensureActive()
+
         val appContext = context.applicationContext
-        val deferred = inFlight.computeIfAbsent(cacheKey) {
-            extractionScope.async {
-                extractionGate.withPermit {
-                    extractUncached(appContext, validatedUrl, cacheKey)
+        val entry = synchronized(inFlightLock) {
+            colorCache.get(cacheKey)?.let { return it }
+            val negativeUntil = negativeCache.get(cacheKey)
+            if (negativeUntil != null) {
+                if (System.nanoTime() < negativeUntil) return null
+                negativeCache.remove(cacheKey)
+            }
+            val existing = inFlight[cacheKey]
+            if (existing != null) {
+                existing.waiters++
+                return@synchronized existing
+            }
+            if (inFlight.size >= MAX_IN_FLIGHT_EXTRACTIONS) return null
+            val newEntry = ExtractionEntry()
+            newEntry.waiters = 1
+            inFlight[cacheKey] = newEntry
+            newEntry.deferred = extractionScope.async {
+                try {
+                    val result = extractionGate.withPermit {
+                        synchronized(inFlightLock) { newEntry.started = true }
+                        withTimeoutOrNull(EXTRACTION_TIMEOUT_MS) {
+                            extractUncached(appContext, validatedUrl, cacheKey)
+                        }
+                    }
+                    /* null di sini = gagal/error/tanpa swatch/timeout
+                       ekstraksi (pembatalan antrean melempar
+                       CancellationException, bukan null). */
+                    if (result == null) recordNegative(cacheKey)
+                    result
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    recordNegative(cacheKey)
+                    null
                 }
             }
+            /* Bersihkan entri saat ekstraksi selesai; pemanggil
+               berikutnya memakai colorCache/negativeCache. */
+            newEntry.deferred.invokeOnCompletion {
+                synchronized(inFlightLock) {
+                    if (inFlight[cacheKey] === newEntry) inFlight.remove(cacheKey)
+                }
+            }
+            newEntry
         }
-        /* Bersihkan entri saat ekstraksi selesai, bahkan bila pemanggil
-           ini batal menunggu; pemanggil berikutnya memakai colorCache. */
-        deferred.invokeOnCompletion { inFlight.remove(cacheKey, deferred) }
-        return deferred.await()
+        var cancelQueued = false
+        try {
+            return entry.deferred.await()
+        } finally {
+            synchronized(inFlightLock) {
+                entry.waiters--
+                if (entry.waiters == 0 && !entry.started && !entry.deferred.isCompleted) {
+                    /* Tidak ada lagi yang menunggu antrean ini: buang
+                       dari map dulu supaya pemanggil baru memulai
+                       ekstraksi segar, lalu batalkan di luar lock. */
+                    if (inFlight[cacheKey] === entry) inFlight.remove(cacheKey)
+                    cancelQueued = true
+                }
+            }
+            if (cancelQueued) entry.deferred.cancel()
+        }
     }
 
     private suspend fun extractUncached(
@@ -191,8 +287,13 @@ object DynamicThemeHelper {
 
                 val extractedColor = swatch?.let { Color(it.rgb) } ?: return@withContext null
                 colorCache.put(cacheKey, extractedColor)
+                negativeCache.remove(cacheKey)
                 return@withContext extractedColor
             }
+        } catch (e: CancellationException) {
+            /* Timeout ekstraksi / pembatalan harus benar-benar
+               menghentikan fetch Coil, bukan ditelan jadi null. */
+            throw e
         } catch (_: Exception) {}
 
         null
@@ -213,7 +314,11 @@ object DynamicThemeHelper {
 @Composable
 fun rememberDynamicDominantColor(
     imageUrl: String?,
-    defaultColor: Color = DarkCard
+    defaultColor: Color = DarkCard,
+    /* Reduce motion diteruskan pemanggil yang sudah membacanya sekali
+       di level layar (helper ini dipanggil per tile di tempat lain,
+       jadi tidak membaca setting/observer sendiri per pemanggil). */
+    reduceMotion: Boolean = false
 ): State<Color> {
     val context = LocalContext.current
     /* Keyed on imageUrl so a fast track skip never shows the previous artwork's color*/
@@ -234,9 +339,14 @@ fun rememberDynamicDominantColor(
         }
     }
 
+    val colorSpec: AnimationSpec<Color> = if (reduceMotion) {
+        snap()
+    } else {
+        tween(durationMillis = 450, easing = FastOutSlowInEasing)
+    }
     return animateColorAsState(
         targetValue = dominantColor,
-        animationSpec = tween(durationMillis = 450, easing = FastOutSlowInEasing),
+        animationSpec = colorSpec,
         label = "dynamic_ambient_color"
     )
 }

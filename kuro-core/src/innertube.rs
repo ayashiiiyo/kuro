@@ -2,6 +2,82 @@ use crate::sanitizer::clean_title;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
+/* Parser caps (audit run-2 findings 62-64). The Kotlin caller already
+   caps InnerTube bodies at 8 MB, but that alone does not bound the
+   serde_json::Value tree: ~2.6M empty objects fit in 8 MB and become
+   well over 100 MB of Value/Map allocations before any track cap can
+   run, and search fires three such parses in parallel. So reject
+   oversized input up front (defense in depth if a future caller hands
+   us an uncapped string) and bound the structural-token count before
+   materializing the tree. Every Value except the root is introduced
+   by a '{', '[' or ',' outside strings (object values follow a ':',
+   but each entry beyond the first also follows a ','), so the token
+   count bounds the node count to roughly the same order: at 150k
+   tokens the tree stays in the low tens of MB worst case, while a
+   normal search/automix response (well under 1 MB of dense JSON,
+   tens of thousands of tokens) passes untouched. */
+const MAX_INNERTUBE_JSON_BYTES: usize = 8 * 1024 * 1024;
+const MAX_JSON_STRUCTURAL_TOKENS: usize = 150_000;
+/* Tracks returned per parse; the automix caller keeps 50 and a normal
+   search page holds far fewer than 256 (finding 62). */
+const MAX_TRACKS: usize = 256;
+/* Artist strings are capped like titles (clean_title caps at 512). */
+const MAX_ARTIST_CHARS: usize = 512;
+/* Real thumbnail URLs are a few hundred bytes; anything longer is
+   dropped rather than cloned/normalized (finding 62). */
+const MAX_THUMBNAIL_URL_BYTES: usize = 2_048;
+/* Bounds on how much of a (node-budgeted) tree the walkers examine,
+   so duplicate/invalid items cannot keep the loops busy either. */
+const MAX_ITEMS_EXAMINED: usize = 2_048;
+const MAX_TABS: usize = 16;
+const MAX_SECTIONS_PER_TAB: usize = 64;
+const MAX_COLUMNS: usize = 32;
+const MAX_RUNS: usize = 64;
+const MAX_MENU_ITEMS: usize = 64;
+
+fn json_within_budget(json_str: &str) -> bool {
+    if json_str.len() > MAX_INNERTUBE_JSON_BYTES {
+        return false;
+    }
+    /* Single allocation-free scan. Byte-wise is safe: UTF-8
+       continuation bytes never equal the ASCII delimiters. */
+    let mut tokens = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for &b in json_str.as_bytes() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+        } else {
+            match b {
+                b'"' => in_string = true,
+                b'{' | b'[' | b',' => {
+                    tokens += 1;
+                    if tokens > MAX_JSON_STRUCTURAL_TOKENS {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    true
+}
+
+/* First `max_chars` chars of `s` as a slice, so callers truncate
+   before cloning instead of after (finding 62). */
+fn cap_chars(s: &str, max_chars: usize) -> &str {
+    match s.char_indices().nth(max_chars) {
+        Some((idx, _)) => &s[..idx],
+        None => s,
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct ParsedTrack {
     pub id: String,
@@ -29,9 +105,10 @@ pub fn pack_tracks(tracks: &[ParsedTrack]) -> String {
     if tracks.is_empty() {
         return String::new();
     }
-    let mut out = String::with_capacity(tracks.len() * 128);
+    let mut out = String::with_capacity(tracks.len().min(MAX_TRACKS) * 128);
     for (idx, t) in tracks
         .iter()
+        .take(MAX_TRACKS)
         .filter(|t| is_valid_video_id(&t.id))
         .enumerate()
     {
@@ -60,6 +137,9 @@ pub fn pack_tracks(tracks: &[ParsedTrack]) -> String {
 
 pub fn parse_automix_radio(json_str: &str, current_video_id: &str) -> Vec<ParsedTrack> {
     let mut tracks = Vec::new();
+    if !json_within_budget(json_str) {
+        return tracks;
+    }
     let val: serde_json::Value = match serde_json::from_str(json_str) {
         Ok(v) => v,
         Err(_) => return tracks,
@@ -93,7 +173,10 @@ pub fn parse_automix_radio(json_str: &str, current_video_id: &str) -> Vec<Parsed
 
     let mut seen_keys = HashSet::new();
 
-    for item in items {
+    for item in items.iter().take(MAX_ITEMS_EXAMINED) {
+        if tracks.len() >= MAX_TRACKS {
+            break;
+        }
         let unwrapped = item
             .pointer("/playlistPanelVideoWrapperRenderer/primaryRenderer")
             .unwrap_or(item);
@@ -122,7 +205,10 @@ pub fn parse_automix_radio(json_str: &str, current_video_id: &str) -> Vec<Parsed
             .pointer("/longBylineText/runs/0/text")
             .and_then(|v| v.as_str())
             .unwrap_or("Unknown Artist");
-        let artist = raw_artist.replace(" - Topic", "").trim().to_string();
+        let artist = cap_chars(raw_artist, MAX_ARTIST_CHARS)
+            .replace(" - Topic", "")
+            .trim()
+            .to_string();
 
         /* Dedup key = normalized (title, artist): two different songs sharing a
            title but with different artists are no longer dropped (#5). */
@@ -172,6 +258,9 @@ pub fn parse_automix_radio(json_str: &str, current_video_id: &str) -> Vec<Parsed
 pub fn parse_ytm_search(json_str: &str) -> Vec<ParsedTrack> {
     let mut tracks = Vec::new();
     let mut seen_ids = HashSet::new();
+    if !json_within_budget(json_str) {
+        return tracks;
+    }
     let val: serde_json::Value = match serde_json::from_str(json_str) {
         Ok(v) => v,
         Err(_) => return tracks,
@@ -185,7 +274,10 @@ pub fn parse_ytm_search(json_str: &str) -> Vec<ParsedTrack> {
         None => return tracks,
     };
 
-    for tab in tabs {
+    for tab in tabs.iter().take(MAX_TABS) {
+        if tracks.len() >= MAX_TRACKS {
+            break;
+        }
         let sections = match tab
             .pointer("/tabRenderer/content/sectionListRenderer/contents")
             .and_then(|v| v.as_array())
@@ -194,9 +286,15 @@ pub fn parse_ytm_search(json_str: &str) -> Vec<ParsedTrack> {
             None => continue,
         };
 
-        for sec in sections {
+        for sec in sections.iter().take(MAX_SECTIONS_PER_TAB) {
+            if tracks.len() >= MAX_TRACKS {
+                break;
+            }
             if let Some(card_shelf) = sec.get("musicCardShelfRenderer") {
                 for trk in parse_card_shelf(card_shelf) {
+                    if tracks.len() >= MAX_TRACKS {
+                        break;
+                    }
                     /* Check before insert to avoid cloning the id on the
                        common already-seen path (#21). */
                     if trk.id.is_empty() || seen_ids.contains(&trk.id) {
@@ -211,7 +309,10 @@ pub fn parse_ytm_search(json_str: &str) -> Vec<ParsedTrack> {
                 .pointer("/musicShelfRenderer/contents")
                 .and_then(|v| v.as_array())
             {
-                for item in items {
+                for item in items.iter().take(MAX_ITEMS_EXAMINED) {
+                    if tracks.len() >= MAX_TRACKS {
+                        break;
+                    }
                     if let Some(trk) = parse_responsive_item(item) {
                         if trk.id.is_empty() || seen_ids.contains(&trk.id) {
                             continue;
@@ -255,7 +356,7 @@ fn parse_card_shelf(card_shelf: &serde_json::Value) -> Vec<ParsedTrack> {
 
     if !is_valid_video_id(video_id) {
         if let Some(buttons) = card_shelf.get("buttons").and_then(|b| b.as_array()) {
-            for b in buttons {
+            for b in buttons.iter().take(MAX_MENU_ITEMS) {
                 if let Some(vid) = b
                     .pointer("/buttonRenderer/command/watchEndpoint/videoId")
                     .and_then(|v| v.as_str())
@@ -271,7 +372,7 @@ fn parse_card_shelf(card_shelf: &serde_json::Value) -> Vec<ParsedTrack> {
 
     if !is_valid_video_id(video_id) {
         if let Some(items) = card_shelf.pointer("/menu/menuRenderer/items").and_then(|m| m.as_array()) {
-            for m in items {
+            for m in items.iter().take(MAX_MENU_ITEMS) {
                 if let Some(vid) = m
                     .pointer("/menuNavigationItemRenderer/navigationEndpoint/watchEndpoint/videoId")
                     .and_then(|v| v.as_str())
@@ -289,8 +390,11 @@ fn parse_card_shelf(card_shelf: &serde_json::Value) -> Vec<ParsedTrack> {
         let mut artist = String::from("Unknown Artist");
         let mut dur_sec = 0i64;
         if let Some(runs) = card_shelf.pointer("/subtitle/runs").and_then(|r| r.as_array()) {
-            for run in runs {
-                let txt = run.get("text").and_then(|t| t.as_str()).unwrap_or("").trim();
+            for run in runs.iter().take(MAX_RUNS) {
+                let txt = cap_chars(
+                    run.get("text").and_then(|t| t.as_str()).unwrap_or("").trim(),
+                    MAX_ARTIST_CHARS,
+                );
                 if txt.is_empty() {
                     continue;
                 }
@@ -323,7 +427,10 @@ fn parse_card_shelf(card_shelf: &serde_json::Value) -> Vec<ParsedTrack> {
     }
 
     if let Some(sub_contents) = card_shelf.get("contents").and_then(|c| c.as_array()) {
-        for item in sub_contents {
+        for item in sub_contents.iter().take(MAX_ITEMS_EXAMINED) {
+            if out.len() >= MAX_TRACKS {
+                break;
+            }
             if let Some(t) = parse_responsive_item(item) {
                 out.push(t);
             }
@@ -385,12 +492,12 @@ fn extract_video_id(r: &serde_json::Value, cols: &[serde_json::Value]) -> String
             return vid.to_string();
         }
     }
-    for col in cols {
+    for col in cols.iter().take(MAX_COLUMNS) {
         if let Some(runs) = col
             .pointer("/musicResponsiveListItemFlexColumnRenderer/text/runs")
             .and_then(|v| v.as_array())
         {
-            for run in runs {
+            for run in runs.iter().take(MAX_RUNS) {
                 if let Some(vid) = run
                     .pointer("/navigationEndpoint/watchEndpoint/videoId")
                     .and_then(|v| v.as_str())
@@ -419,7 +526,7 @@ fn extract_video_id(r: &serde_json::Value, cols: &[serde_json::Value]) -> String
         }
     }
     if let Some(items) = r.pointer("/menu/menuRenderer/items").and_then(|v| v.as_array()) {
-        for m in items {
+        for m in items.iter().take(MAX_MENU_ITEMS) {
             if let Some(vid) = m
                 .pointer("/menuNavigationItemRenderer/navigationEndpoint/watchEndpoint/videoId")
                 .and_then(|v| v.as_str())
@@ -442,13 +549,16 @@ fn extract_artist_and_duration(
     let mut duration_sec = 0i64;
 
     if let Some(fcols) = fixed_cols {
-        for f in fcols {
+        for f in fcols.iter().take(MAX_COLUMNS) {
             if let Some(runs) = f
                 .pointer("/musicResponsiveListItemFixedColumnRenderer/text/runs")
                 .and_then(|v| v.as_array())
             {
-                for run in runs {
-                    let txt = run.get("text").and_then(|v| v.as_str()).unwrap_or("").trim();
+                for run in runs.iter().take(MAX_RUNS) {
+                    let txt = cap_chars(
+                        run.get("text").and_then(|v| v.as_str()).unwrap_or("").trim(),
+                        MAX_ARTIST_CHARS,
+                    );
                     let d = parse_duration_to_seconds(txt);
                     if d > 0 {
                         duration_sec = d;
@@ -459,7 +569,7 @@ fn extract_artist_and_duration(
         }
     }
 
-    for col in cols.iter().skip(1) {
+    for col in cols.iter().skip(1).take(MAX_COLUMNS) {
         let runs = match col
             .pointer("/musicResponsiveListItemFlexColumnRenderer/text/runs")
             .and_then(|v| v.as_array())
@@ -467,8 +577,13 @@ fn extract_artist_and_duration(
             Some(r) => r,
             None => continue,
         };
-        for run in runs {
-            let txt = run.get("text").and_then(|v| v.as_str()).unwrap_or("").trim();
+        for run in runs.iter().take(MAX_RUNS) {
+            /* Cap before the noise check lowercases the text and
+               before any artist clone (finding 62). */
+            let txt = cap_chars(
+                run.get("text").and_then(|v| v.as_str()).unwrap_or("").trim(),
+                MAX_ARTIST_CHARS,
+            );
             if txt.is_empty() {
                 continue;
             }
@@ -484,7 +599,10 @@ fn extract_artist_and_duration(
                 .pointer("/navigationEndpoint/browseEndpoint/browseId")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            if browse_id.starts_with("UC") || browse_id.to_ascii_lowercase().contains("artist") {
+            if browse_id.starts_with("UC")
+                || (browse_id.len() <= 64
+                    && browse_id.to_ascii_lowercase().contains("artist"))
+            {
                 if artist.is_empty() {
                     artist = txt.to_string();
                 }
@@ -506,7 +624,7 @@ fn extract_artist_and_duration(
 }
 
 fn is_metadata_noise(text: &str) -> bool {
-    let lower = text.trim().to_lowercase();
+    let lower = cap_chars(text.trim(), MAX_ARTIST_CHARS).to_lowercase();
     if lower.is_empty() {
         return true;
     }
@@ -598,7 +716,11 @@ fn upgrade_thumbnail(raw: &str) -> String {
     if raw.is_empty() {
         return String::new();
     }
-    let mut u = raw.trim().to_string();
+    let trimmed = raw.trim();
+    if trimmed.len() > MAX_THUMBNAIL_URL_BYTES {
+        return String::new();
+    }
+    let mut u = trimmed.to_string();
 
     /* Fast path: nothing to do. */
     if !u.starts_with("//")
@@ -647,7 +769,113 @@ fn upgrade_thumbnail(raw: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::is_valid_video_id;
+    use super::{
+        is_valid_video_id, json_within_budget, parse_automix_radio, parse_ytm_search,
+        MAX_ARTIST_CHARS, MAX_INNERTUBE_JSON_BYTES, MAX_TRACKS,
+    };
+
+    fn automix_json(count: usize, artist: &str, thumb: &str) -> String {
+        let mut json = String::from(
+            r#"{"contents":{"singleColumnMusicWatchNextResultsRenderer":{"tabbedRenderer":{"watchNextTabbedResultsRenderer":{"tabs":[{"tabRenderer":{"content":{"musicQueueRenderer":{"content":{"playlistPanelRenderer":{"contents":["#,
+        );
+        for i in 0..count {
+            if i > 0 {
+                json.push(',');
+            }
+            json.push_str(r#"{"playlistPanelVideoRenderer":{"videoId":""#);
+            json.push_str(&format!("v{:010}", i));
+            json.push_str(r#"","title":{"runs":[{"text":"Song "#);
+            json.push_str(&i.to_string());
+            json.push_str(r#""}]},"longBylineText":{"runs":[{"text":""#);
+            json.push_str(artist);
+            json.push_str(r#""}]},"lengthText":{"runs":[{"text":"3:30"}]},"thumbnail":{"thumbnails":[{"url":""#);
+            json.push_str(thumb);
+            json.push_str(r#""}]}}}"#);
+        }
+        json.push_str("]}}}}}}]}}}}}");
+        json
+    }
+
+    fn search_json(count: usize) -> String {
+        let mut json = String::from(
+            r#"{"contents":{"tabbedSearchResultsRenderer":{"tabs":[{"tabRenderer":{"content":{"sectionListRenderer":{"contents":[{"musicShelfRenderer":{"contents":["#,
+        );
+        for i in 0..count {
+            if i > 0 {
+                json.push(',');
+            }
+            json.push_str(r#"{"musicResponsiveListItemRenderer":{"playlistItemData":{"videoId":""#);
+            json.push_str(&format!("v{:010}", i));
+            json.push_str(
+                r#""},"flexColumns":[{"musicResponsiveListItemFlexColumnRenderer":{"text":{"runs":[{"text":"Song "#,
+            );
+            json.push_str(&i.to_string());
+            json.push_str(
+                r#""}]}}},{"musicResponsiveListItemFlexColumnRenderer":{"text":{"runs":[{"text":"Artist"}]}}}]}}"#,
+            );
+        }
+        json.push_str("]}}]}}}}]}}}");
+        json
+    }
+
+    #[test]
+    fn test_normal_automix_and_search_still_parse() {
+        let tracks = parse_automix_radio(
+            &automix_json(2, "Some Artist - Topic", "https://i.ytimg.com/vi/x/default.jpg"),
+            "current0000",
+        );
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0].artist, "Some Artist");
+        assert_eq!(tracks[0].duration_seconds, 210);
+        assert!(tracks[0].thumbnail_url.contains("hqdefault"));
+
+        let tracks = parse_ytm_search(&search_json(3));
+        assert_eq!(tracks.len(), 3);
+        assert_eq!(tracks[0].artist, "Artist");
+    }
+
+    #[test]
+    fn test_track_count_capped() {
+        let tracks = parse_automix_radio(&automix_json(400, "Artist", ""), "current0000");
+        assert_eq!(tracks.len(), MAX_TRACKS);
+        let tracks = parse_ytm_search(&search_json(400));
+        assert_eq!(tracks.len(), MAX_TRACKS);
+    }
+
+    #[test]
+    fn test_artist_and_thumbnail_capped() {
+        let long_artist = "a".repeat(5_000);
+        let long_thumb = format!("https://example.com/{}", "x".repeat(5_000));
+        let tracks = parse_automix_radio(&automix_json(1, &long_artist, &long_thumb), "current0000");
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].artist.chars().count(), MAX_ARTIST_CHARS);
+        assert!(tracks[0].thumbnail_url.is_empty());
+    }
+
+    #[test]
+    fn test_node_budget_rejects_empty_object_flood() {
+        /* ~200k empty objects: small body, huge Value tree if parsed. */
+        let mut json = String::from("[");
+        for _ in 0..200_000 {
+            json.push_str("{},");
+        }
+        json.push_str("{}]");
+        assert!(!json_within_budget(&json));
+        assert!(parse_ytm_search(&json).is_empty());
+        assert!(parse_automix_radio(&json, "current0000").is_empty());
+
+        /* Structural chars inside strings do not count. */
+        let json = format!(r#"{{"a":"{}"}}"#, "{[,".repeat(100_000));
+        assert!(json_within_budget(&json));
+    }
+
+    #[test]
+    fn test_oversized_json_rejected() {
+        let mut json = search_json(1);
+        assert_eq!(parse_ytm_search(&json).len(), 1);
+        json.push_str(&" ".repeat(MAX_INNERTUBE_JSON_BYTES));
+        assert!(parse_ytm_search(&json).is_empty());
+    }
 
     #[test]
     fn test_is_valid_video_id() {

@@ -65,4 +65,17 @@ object TrustedHosts {
         val host = parsed.host.lowercase().trimEnd('.')
         return hostMatches(host, "googleusercontent.com") || hostMatches(host, "ggpht.com")
     }
+
+    /* Musixmatch mobile API. The request URL carries the anonymous user
+       token as a query parameter, so this is the narrowest possible list:
+       https on the exact API host only, no subdomains. */
+    fun isMusixmatchUrl(url: HttpUrl): Boolean =
+        url.scheme == "https" &&
+            url.port == 443 &&
+            url.host.lowercase().trimEnd('.') == "apic-appmobile.musixmatch.com"
+
+    fun isMusixmatchUrl(url: String?): Boolean {
+        val parsed = url?.trim()?.toHttpUrlOrNull() ?: return false
+        return isMusixmatchUrl(parsed)
+    }
 }

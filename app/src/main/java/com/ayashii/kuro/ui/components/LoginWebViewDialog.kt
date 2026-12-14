@@ -7,6 +7,8 @@ import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
@@ -46,6 +48,7 @@ import androidx.compose.ui.window.DialogProperties
 import com.ayashii.kuro.data.auth.AuthManager
 import com.ayashii.kuro.ui.theme.KuroAppTheme
 import com.ayashii.kuro.ui.theme.Typography
+import java.io.ByteArrayInputStream
 
 /* Exact hosts the sign-in flow may navigate to. This used to be a suffix
    allowlist (any *.google.com / *.googleusercontent.com / *.gstatic.com),
@@ -81,6 +84,13 @@ private fun parseHttpsHost(url: String?): String? {
 
 private fun isTrustedGoogleAuthHost(url: String?): Boolean =
     parseHttpsHost(url) in TRUSTED_LOGIN_HOSTS
+
+/* about:blank is the page the client itself loads when it blocks an
+   untrusted main-frame navigation, so it must always be allowed or the
+   block would loop. It renders nothing and has no origin. */
+private fun isAllowedLoginMainFrameUrl(url: String?): Boolean =
+    url?.trim()?.equals("about:blank", ignoreCase = true) == true ||
+        isTrustedGoogleAuthHost(url)
 
 /* Login completes only on the exact YouTube Music host over https, never
    on a URL that merely contains the string somewhere. */
@@ -142,6 +152,20 @@ fun LoginWebViewDialog(
             pendingCheckRunnable = null
             if (wv != null) {
                 wv.stopLoading()
+                /* The login WebView shares the app-wide WebView profile:
+                   DOM storage/database, form data, history, and cookies
+                   left behind here would be readable by Google origins
+                   in the next account's sign-in (audit run-2 #55). The
+                   harvested session already lives in AuthManager by the
+                   time this runs, so clearing the WebView jar cannot
+                   log the new account out. */
+                runCatching { wv.clearHistory() }
+                runCatching { wv.clearFormData() }
+                runCatching { WebStorage.getInstance().deleteAllData() }
+                runCatching {
+                    CookieManager.getInstance().removeAllCookies(null)
+                    CookieManager.getInstance().flush()
+                }
                 (wv.parent as? android.view.ViewGroup)?.removeView(wv)
                 wv.destroy()
             }
@@ -232,10 +256,17 @@ fun LoginWebViewDialog(
                             )
 
                             val cookieManager = CookieManager.getInstance()
-                            cookieManager.removeAllCookies(null)
-                            cookieManager.flush()
                             cookieManager.setAcceptCookie(true)
                             cookieManager.setAcceptThirdPartyCookies(this, true)
+                            /* Clear any previous account's DOM
+                               storage/database, form data, and history
+                               before the sign-in page can read them
+                               (audit run-2 #55); cookies are cleared
+                               with an awaited callback just before the
+                               initial load below (#56). */
+                            runCatching { WebStorage.getInstance().deleteAllData() }
+                            runCatching { clearFormData() }
+                            runCatching { clearHistory() }
 
                             settings.apply {
                                 javaScriptEnabled = true
@@ -378,13 +409,46 @@ fun LoginWebViewDialog(
                             }
 
                             webViewClient = object : WebViewClient() {
+                                /* shouldOverrideUrlLoading alone is not
+                                   enough: WebView does not re-invoke it for
+                                   server-side redirect targets or POST
+                                   navigations, so an allowlisted redirector
+                                   (e.g. youtube.com/redirect) could land an
+                                   external page inside this credential
+                                   dialog. The exact-host allowlist is
+                                   therefore re-checked on the final
+                                   main-frame URL at every stage below.
+                                   Subresources/subframes are untouched, so
+                                   gstatic scripts and consent iframes in
+                                   the real Google flow still load. */
+                                private fun blockUntrustedMainFrame(view: WebView?, url: String?): Boolean {
+                                    if (isAllowedLoginMainFrameUrl(url)) return false
+                                    view?.stopLoading()
+                                    view?.loadUrl("about:blank")
+                                    isLoading = false
+                                    return true
+                                }
+
                                 override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                                     val targetUrl = request?.url?.toString()
-                                    return !isTrustedGoogleAuthHost(targetUrl)
+                                    return !isAllowedLoginMainFrameUrl(targetUrl)
+                                }
+
+                                override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
+                                    if (request?.isForMainFrame != true) return null
+                                    if (isAllowedLoginMainFrameUrl(request.url?.toString())) return null
+                                    /* Empty body: the redirect/POST target
+                                       never renders in the dialog. */
+                                    return WebResourceResponse(
+                                        "text/plain",
+                                        "utf-8",
+                                        ByteArrayInputStream(ByteArray(0))
+                                    )
                                 }
 
                                 override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                                     super.onPageStarted(view, url, favicon)
+                                    if (blockUntrustedMainFrame(view, url)) return
                                     isLoading = true
                                     canNavigateBack = view?.canGoBack() == true && !isInitialSignInEntryUrl(url)
                                 }
@@ -392,17 +456,17 @@ fun LoginWebViewDialog(
                                 override fun onPageFinished(view: WebView?, url: String?) {
                                     super.onPageFinished(view, url)
                                     isLoading = false
+                                    if (blockUntrustedMainFrame(view, url)) return
                                     canNavigateBack = view?.canGoBack() == true && !isInitialSignInEntryUrl(url)
                                     val currentUrl = url ?: ""
-                                    if (!isTrustedGoogleAuthHost(currentUrl)) return
                                     extractAndFinalizeLogin(view, currentUrl)
                                 }
 
                                 override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
                                     super.doUpdateVisitedHistory(view, url, isReload)
                                     val currentUrl = url ?: ""
+                                    if (blockUntrustedMainFrame(view, currentUrl)) return
                                     canNavigateBack = view?.canGoBack() == true && !isInitialSignInEntryUrl(currentUrl)
-                                    if (!isTrustedGoogleAuthHost(currentUrl)) return
                                     if (isMusicYouTubeHost(currentUrl) && !isDisposed) {
                                         pendingCheckRunnable?.let { view?.removeCallbacks(it) }
                                         val r = Runnable {
@@ -423,7 +487,24 @@ fun LoginWebViewDialog(
                             }
 
                             webViewInstance = this
-                            loadUrl("https://accounts.google.com/ServiceLogin?service=youtube&passive=true&continue=https%3A%2F%2Fmusic.youtube.com%2F")
+                            /* Await the cookie clear before issuing the
+                               passive sign-in load: fire-and-forget
+                               deletion could let the previous account's
+                               cookies attach to ServiceLogin and silently
+                               re-adopt that session, or land late and
+                               wipe the new sign-in's cookies (audit
+                               run-2 #56). The callback is posted back to
+                               the UI thread and skipped if the dialog
+                               was dismissed meanwhile. */
+                            val loginWebView = this
+                            cookieManager.removeAllCookies {
+                                loginWebView.post {
+                                    if (!isDisposed && webViewInstance === loginWebView) {
+                                        cookieManager.flush()
+                                        loginWebView.loadUrl("https://accounts.google.com/ServiceLogin?service=youtube&passive=true&continue=https%3A%2F%2Fmusic.youtube.com%2F")
+                                    }
+                                }
+                            }
                         }
                     }
                 )

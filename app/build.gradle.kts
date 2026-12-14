@@ -78,8 +78,8 @@ android {
         applicationId = "com.ayashii.kuro"
         minSdk = 26
         targetSdk = 34
-        versionCode = 83
-        versionName = "4.2.2"
+        versionCode = 84
+        versionName = "4.3.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -193,6 +193,20 @@ dependencies {
 
     implementation("androidx.palette:palette-ktx:1.0.0")
 
+    /* RESIDUAL (supply chain): "v0.26.5" is a mutable git tag served
+       by JitPack, which rebuilds from the tag; if the tag is moved,
+       different bytes can be served under the same version. Pin this
+       to the full commit SHA the tag points at (JitPack accepts a
+       commit hash as the version). That SHA must be read from the
+       upstream repo by the owner, e.g.:
+         git ls-remote https://github.com/TeamNewPipe/NewPipeExtractor \
+           'refs/tags/v0.26.5^{}'
+       then replace v0.26.5 below with the printed 40-char SHA and
+       confirm the build still resolves. It was not pinned here
+       because the SHA could not be verified from local metadata, and
+       a guessed SHA would be worse than the tag. The committed
+       lockfile + verification metadata (see root build.gradle.kts)
+       additionally pin the resolved version and artifact checksum. */
     implementation("com.github.TeamNewPipe:NewPipeExtractor:v0.26.5")
 
     implementation("com.squareup.okhttp3:okhttp:4.12.0")

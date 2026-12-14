@@ -4,16 +4,23 @@ import android.content.Context
 import android.net.Uri
 import android.provider.DocumentsContract
 import android.util.Log
+import com.ayashii.kuro.data.JsonGuard
+import com.ayashii.kuro.data.model.ArtworkUrls
 import com.ayashii.kuro.data.model.Track
 import com.ayashii.kuro.data.remote.HttpClientProvider
 import com.ayashii.kuro.data.remote.MusicRepository
+import com.ayashii.kuro.data.remote.TrustedHosts
+import com.ayashii.kuro.data.remote.hasStrictHttpsShape
 import com.ayashii.kuro.data.settings.AudioSubQuality
 import com.ayashii.kuro.data.settings.SettingsManager
+import com.ayashii.kuro.widget.sanitizedPersistedTrackUrl
+import com.ayashii.kuro.widget.scrubGoogleVideoUrlsForBackup
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -25,11 +32,18 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.Interceptor
+import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.IOException
 import java.io.OutputStream
+import java.util.concurrent.TimeUnit
 
 data class OfflineTrack(
     val track: Track,
@@ -54,6 +68,69 @@ class OfflineMusicManager private constructor(private val context: Context) {
        Queued batch tracks keep their progress entry while waiting, which is
        also what the batch UI watches to know the batch is still running. */
     private val batchDownloadSemaphore = Semaphore(permits = 2)
+
+    /* Serializes the SAF publish step (list children -> choose name ->
+       rename staged document). Without it, two concurrent downloads could
+       both list the folder before either publishes, pick the same display
+       name, and a provider that overwrites on renameDocument would let
+       one download replace the other (primitive F-e6a7677562). The lock
+       is only held for the list+rename, never during transfer. */
+    private val safPublishLock = Any()
+
+    /* Run-2 findings 15/42 + thumbnail primitive F-1a43aaf63e: derived
+       download clients that (a) re-validate every redirect hop as a
+       network interceptor -- strict https (port 443, no userinfo) on the
+       relevant allowlist, so an allowlisted stream/artwork host cannot
+       bounce the download to an arbitrary, private, loopback or
+       cleartext URL whose body then lands in app storage or the user's
+       SAF folder -- and (b) carry an overall callTimeout, so a slow-drip
+       server sending bytes just inside the read timeout cannot hold a
+       batch permit (or delay index recording) indefinitely. Derived
+       clients share the base pool/dispatcher and inherit the credential
+       abort; building one per download is cheap. */
+    private fun downloadClient(
+        callTimeoutSeconds: Long,
+        isAllowedHop: (HttpUrl) -> Boolean
+    ): OkHttpClient = HttpClientProvider.client.newBuilder()
+        .callTimeout(callTimeoutSeconds, TimeUnit.SECONDS)
+        .addNetworkInterceptor(Interceptor { chain ->
+            val url = chain.request().url
+            if (!url.hasStrictHttpsShape() || !isAllowedHop(url)) {
+                /* Host only: stream URLs are signed. */
+                throw IOException("Blocked download redirect to non-allowlisted host: ${url.host}")
+            }
+            chain.proceed(chain.request())
+        })
+        .build()
+
+    /* Audio hops: the existing stream allowlist (googlevideo.com /
+       youtube.com, see TrustedHosts.isStreamUrl). Real signed stream
+       URLs are https on *.googlevideo.com:443 without userinfo, and
+       googlevideo-to-googlevideo redirects stay inside the list. */
+    private fun audioDownloadClient(maxAudioBytes: Long): OkHttpClient {
+        /* Deadline scaled to the size cap at 32 KiB/s (the 256 kbps top
+           bitrate; since the cap itself is twice the realtime byte
+           count, this allows roughly twice the track duration, so a
+           connection at half realtime speed still finishes), clamped to
+           [3 min, 30 min] so the permit is always released in bounded
+           time even for unknown-duration tracks. */
+        val scaledSeconds = maxAudioBytes / (32L * 1024L)
+        val timeoutSeconds = scaledSeconds.coerceIn(
+            MIN_AUDIO_CALL_TIMEOUT_SECONDS,
+            MAX_AUDIO_CALL_TIMEOUT_SECONDS
+        )
+        return downloadClient(timeoutSeconds) { url ->
+            TrustedHosts.isStreamUrl(url.toString())
+        }
+    }
+
+    /* Thumbnail hops: same artwork hosts ArtworkUrls already allows for
+       the image loader (googleusercontent.com / ytimg.com / ggpht.com),
+       with a short deadline -- a 512px thumbnail is a few hundred KB. */
+    private fun thumbnailDownloadClient(): OkHttpClient =
+        downloadClient(THUMBNAIL_CALL_TIMEOUT_SECONDS) { url ->
+            ArtworkUrls.isAllowedRemoteArtworkHost(url.host)
+        }
 
     /* Offline-index writes are coalesced: a burst of completions serializes
        only the latest snapshot (efficiency audit #13). Flush points that
@@ -88,6 +165,7 @@ class OfflineMusicManager private constructor(private val context: Context) {
     init {
         scope.launch {
             indexMutex.withLock {
+                scrubExistingIndexBackup()
                 loadIndex()
             }
         }
@@ -156,6 +234,18 @@ class OfflineMusicManager private constructor(private val context: Context) {
         val remoteUrl = track.thumbnailUrlForDisplay(512)
         if (remoteUrl.isBlank()) return null
         if (remoteUrl.startsWith("file://") || remoteUrl.startsWith("content://")) return remoteUrl
+        /* Primitive F-1a43aaf63e + finding 15: only strict-https artwork
+           hosts may be fetched, redirects are re-checked per hop by
+           thumbnailDownloadClient, and the whole call has a short
+           deadline. thumbnailUrlForDisplay already sanitizes via
+           ArtworkUrls; this is the same check at the fetch site so the
+           guarantee does not depend on the caller. */
+        val parsedThumbUrl = remoteUrl.toHttpUrlOrNull() ?: return null
+        if (!parsedThumbUrl.hasStrictHttpsShape() ||
+            !ArtworkUrls.isAllowedRemoteArtworkHost(parsedThumbUrl.host)
+        ) {
+            return null
+        }
         return runCatching {
             val safeId = sanitizeIdForFilename(track.id)
             val thumbDir = File(context.filesDir, "offline_thumbs").apply { mkdirs() }
@@ -168,7 +258,7 @@ class OfflineMusicManager private constructor(private val context: Context) {
                     "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Mobile Safari/537.36"
                 )
                 .build()
-            HttpClientProvider.client.newCall(req).execute().use { resp ->
+            thumbnailDownloadClient().newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@runCatching null
                 val body = resp.body ?: return@runCatching null
                 if (body.contentLength() > MAX_THUMBNAIL_BYTES) return@runCatching null
@@ -236,6 +326,68 @@ class OfflineMusicManager private constructor(private val context: Context) {
         }
     }
 
+    /* Non-null wrapper so a null withTimeoutOrNull result unambiguously
+       means "deadline hit", distinct from a resolution that completed
+       with no URL. */
+    private class StreamResolution(val url: String?)
+
+    /* Reviewer B L6 (run-2): overall deadline for the resolution phase,
+       which runs inside the batch permit. getAudioStreamUrl is blocking
+       extractor work (StreamInfo.getInfo -> KuroDownloader.execute) that
+       never checks coroutine cancellation, so a plain
+       withTimeout { getAudioStreamUrl(...) } would NOT release the
+       permit at the deadline: withTimeout cancels its child and then
+       waits for that child, which stays blocked in the socket read.
+       Instead the resolution runs as a child of the manager scope --
+       not of the download job -- and only the await is timed: the
+       await is cancellable, so at the deadline this returns null, the
+       download fails, and the permit is released on schedule.
+       Limits, deliberately accepted: cancelling the deferred cannot
+       interrupt the blocking extractor thread (it only prevents a
+       not-yet-started resolution and takes effect at the next
+       suspension point), so an abandoned resolution keeps its IO
+       thread and connection until the extractor returns. That orphan
+       lifetime is bounded per HTTP call by KuroDownloader's
+       callTimeout, but an extractor flow making several sequential
+       calls can outlive the deadline by a multiple of it; its result
+       is discarded here (a stream-URL cache entry it writes on the
+       way out is harmless). Repeated timeouts can therefore leave a
+       few orphans running concurrently -- bounded by the batch rate
+       (a new one at most once per deadline per permit) and each
+       self-terminating via callTimeout -- which is the price of
+       freeing the permit; the alternative, holding the permit until
+       the blocking call truly ends, is the unbounded stall this
+       fixes. The same path covers the download job itself being
+       cancelled while awaiting. */
+    private suspend fun resolveStreamUrlWithDeadline(
+        track: Track,
+        subQuality: AudioSubQuality
+    ): StreamResolution? {
+        val resolution = scope.async {
+            StreamResolution(
+                MusicRepository.getInstance(context).getAudioStreamUrl(
+                    url = track.url,
+                    quality = subQuality.parent,
+                    subQualityOverride = subQuality
+                )
+            )
+        }
+        return try {
+            val resolved = withTimeoutOrNull(STREAM_RESOLUTION_TIMEOUT_MS) {
+                resolution.await()
+            }
+            if (resolved == null) {
+                /* Deadline: abandon (see limits above) instead of
+                   waiting for the blocking extractor. */
+                resolution.cancel()
+            }
+            resolved
+        } catch (e: CancellationException) {
+            resolution.cancel()
+            throw e
+        }
+    }
+
     fun downloadTrack(
         track: Track,
         subQuality: AudioSubQuality = SettingsManager.getInstance().downloadSubQuality.value
@@ -282,15 +434,52 @@ class OfflineMusicManager private constructor(private val context: Context) {
             var outputTarget: DownloadTarget? = null
             var completed = false
             try {
-                val repo = MusicRepository.getInstance(context)
-                val streamUrl = repo.getAudioStreamUrl(
-                    url = track.url,
-                    quality = subQuality.parent,
-                    subQualityOverride = subQuality
-                )
+                /* Reviewer B L6 (run-2): resolution runs under an
+                   overall deadline so a slow-drip extractor flow cannot
+                   hold a batch permit indefinitely; see
+                   resolveStreamUrlWithDeadline for the cancellation
+                   limits of the blocking extractor. */
+                val resolution = resolveStreamUrlWithDeadline(track, subQuality)
+                if (resolution == null) {
+                    failDownload(
+                        track.id,
+                        "Timed out resolving the stream URL for this track"
+                    )
+                    return@launch
+                }
+                val streamUrl = resolution.url
                 if (streamUrl.isNullOrBlank()) {
                     failDownload(track.id, "Stream URL unavailable for this track")
                     return@launch
+                }
+                /* Run-2 finding 42: the resolved URL must be strict https
+                   (port 443, no userinfo) on the stream allowlist before
+                   any request; audioDownloadClient re-checks every
+                   redirect hop against the same rules. getAudioStreamUrl
+                   already filters by isStreamUrl, which does not cover
+                   port/userinfo. */
+                val parsedStreamUrl = streamUrl.toHttpUrlOrNull()
+                if (parsedStreamUrl == null ||
+                    !parsedStreamUrl.hasStrictHttpsShape() ||
+                    !TrustedHosts.isStreamUrl(streamUrl)
+                ) {
+                    failDownload(track.id, "Stream URL unavailable for this track")
+                    return@launch
+                }
+                /* Size cap (finding 12): 64 KiB/s is twice the highest
+                   offered bitrate (256 kbps), with a 16 MB floor for
+                   short tracks and a 1 GB absolute ceiling so a bogus
+                   duration cannot raise the cap without bound. Unknown
+                   duration gets 256 MB (~2.2 h at 256 kbps). Computed
+                   before the request because the overall call deadline
+                   (finding 15) is scaled from it. */
+                val maxAudioBytes = if (track.durationSeconds > 0) {
+                    minOf(
+                        MAX_AUDIO_BYTES,
+                        maxOf(16L * 1024 * 1024, track.durationSeconds * 64L * 1024)
+                    )
+                } else {
+                    256L * 1024 * 1024
                 }
 
                 val req = Request.Builder()
@@ -306,7 +495,7 @@ class OfflineMusicManager private constructor(private val context: Context) {
                     "audio/mp4"
                 }
 
-                HttpClientProvider.client.newCall(req).execute().use { resp ->
+                audioDownloadClient(maxAudioBytes).newCall(req).execute().use { resp ->
                     if (!resp.isSuccessful) {
                         failDownload(track.id, "Server returned HTTP ${resp.code}")
                         return@launch
@@ -318,36 +507,37 @@ class OfflineMusicManager private constructor(private val context: Context) {
                     val isWebm = resolvedMimeType.contains("webm") || resolvedMimeType.contains("opus")
                     val ext = if (isWebm) "webm" else "m4a"
                     val safeId = sanitizeIdForFilename(track.id)
+                    /* Primitive F-e6a7677562: the FULL sanitized id goes
+                       in the display name, not a 32-char prefix. Two ids
+                       sharing that prefix (plus the same artist/title)
+                       previously produced the identical SAF name, so
+                       concurrent downloads could overwrite each other on
+                       providers that replace on renameDocument.
+                       sanitizeIdForFilename already appends a hash when
+                       sanitizing/truncation changed the id, so distinct
+                       ids always yield distinct names; real YouTube ids
+                       (11 chars) are unaffected. The artist/title part
+                       shrinks when a crafted long id would otherwise
+                       push the name toward filesystem limits. */
+                    val nameBudget = (150 - safeId.length - ext.length - 4)
+                        .coerceIn(16, 64)
                     val safeName = "${track.artist} - ${track.title}"
                         .replace(Regex("[\\\\/:*?\"<>|]"), "_")
                         .trim()
-                        .take(64)
+                        .take(nameBudget)
                         .trim()
                         .ifBlank { safeId }
                     /* The track id suffix keeps two different tracks with the*/
                     /* same artist/title from colliding in a user-picked SAF*/
                     /* folder, where a name clash must never be resolved by*/
                     /* deleting the document that was already there.*/
-                    val fileName = "$safeName [${safeId.take(32)}].$ext"
+                    val fileName = "$safeName [$safeId].$ext"
 
                     val body = resp.body ?: run {
                         failDownload(track.id, "Empty response body")
                         return@launch
                     }
                     val contentLength = body.contentLength()
-                    /* Size cap (finding 12): 64 KiB/s is twice the highest
-                       offered bitrate (256 kbps), with a 16 MB floor for
-                       short tracks and a 1 GB absolute ceiling so a bogus
-                       duration cannot raise the cap without bound. Unknown
-                       duration gets 256 MB (~2.2 h at 256 kbps). */
-                    val maxAudioBytes = if (track.durationSeconds > 0) {
-                        minOf(
-                            MAX_AUDIO_BYTES,
-                            maxOf(16L * 1024 * 1024, track.durationSeconds * 64L * 1024)
-                        )
-                    } else {
-                        256L * 1024 * 1024
-                    }
                     if (contentLength > maxAudioBytes) {
                         failDownload(track.id, "Download exceeds the size limit for this track")
                         return@launch
@@ -547,33 +737,47 @@ class OfflineMusicManager private constructor(private val context: Context) {
                 DownloadTarget(
                     stream = stream,
                     publish = {
-                        /* Only a document whose URI is recorded in the index*/
-                        /* for this very track may be deleted to free its name.*/
-                        /* Anything else already in the folder -- a file the*/
-                        /* user put there, or another track's download -- is*/
-                        /* left untouched and this download publishes under an*/
-                        /* alternate name instead.*/
-                        val children = listChildDocuments(treeUri)
-                        val publishName = when {
-                            children == null -> {
-                                /* Child listing is unavailable, so absence of a*/
-                                /* same-named document cannot be proven and a*/
-                                /* rename could overwrite it. Publish under a*/
-                                /* unique name; the recorded previous file is*/
-                                /* still removed after the index update.*/
-                                val base = displayFileName.removeSuffix(".$ext")
-                                "$base ${System.currentTimeMillis()}.$ext"
+                        /* Primitive F-e6a7677562: list -> choose -> rename
+                           runs under safPublishLock so a concurrent Kuro
+                           download cannot observe the same pre-publish
+                           folder state and pick the same name. Combined
+                           with the full-id display name, two downloads
+                           can no longer target one document. (SAF has no
+                           atomic no-replace rename, so an external actor
+                           creating the exact chosen name between listing
+                           and rename remains a provider-dependent
+                           residual; Kuro-vs-Kuro is closed.)
+                           Only a document whose URI is recorded in the
+                           index for this very track may be deleted to free
+                           its name. Anything else already in the folder --
+                           a file the user put there, or another track's
+                           download -- is left untouched and this download
+                           publishes under an alternate name instead. */
+                        synchronized(safPublishLock) {
+                            val children = listChildDocuments(treeUri)
+                            val publishName = when {
+                                children == null -> {
+                                    /* Child listing is unavailable, so absence of a*/
+                                    /* same-named document cannot be proven and a*/
+                                    /* rename could overwrite it. Publish under a*/
+                                    /* unique name; the recorded previous file is*/
+                                    /* still removed after the index update.
+                                       nanoTime, not millis: two downloads in
+                                       the same millisecond must not collide. */
+                                    val base = displayFileName.removeSuffix(".$ext")
+                                    "$base ${System.nanoTime()}.$ext"
+                                }
+                                else -> choosePublishName(children, displayFileName, ext, trackId)
                             }
-                            else -> choosePublishName(children, displayFileName, ext, trackId)
+                            val renamed = runCatching {
+                                DocumentsContract.renameDocument(
+                                    context.contentResolver,
+                                    stagingDocUri,
+                                    publishName
+                                )
+                            }.getOrNull()
+                            (renamed ?: stagingDocUri).toString()
                         }
-                        val renamed = runCatching {
-                            DocumentsContract.renameDocument(
-                                context.contentResolver,
-                                stagingDocUri,
-                                publishName
-                            )
-                        }.getOrNull()
-                        (renamed ?: stagingDocUri).toString()
                     },
                     discard = {
                         runCatching { stream.close() }
@@ -742,6 +946,24 @@ class OfflineMusicManager private constructor(private val context: Context) {
     private fun loadIndex() {
         val raw = prefs.getString(KEY_INDEX, "[]") ?: "[]"
         try {
+            /* Reviewer B L7 (run-2): the stored index is local, but a
+               corrupt or crafted value (bad restore, hand-edited
+               prefs) must not crash or exhaust memory at startup.
+               org.json's parser recurses per nesting level, so a
+               deeply nested index overflows the stack -- and
+               StackOverflowError is an Error the catch below would
+               miss -- while a flat flood of tiny values materializes
+               as millions of DOM nodes. JsonGuard rejects over-deep
+               nesting before parsing and JsonGuard's node scan bounds
+               node count; an over-budget index takes the same
+               corrupt-index path as a parse failure. Legitimate
+               indexes are depth 3 with ~27 nodes per track (see
+               MAX_INDEX_JSON_NODES). */
+            if (JsonGuard.depthExceeds(raw) ||
+                JsonGuard.nodeCountExceeds(raw, MAX_INDEX_JSON_NODES)
+            ) {
+                throw IllegalArgumentException("Offline index exceeds JSON budget")
+            }
             val arr = JSONArray(raw)
             val list = ArrayList<OfflineTrack>(arr.length())
             for (i in 0 until arr.length()) {
@@ -761,7 +983,15 @@ class OfflineMusicManager private constructor(private val context: Context) {
                     OfflineTrack(
                         track = Track(
                             id = trackId,
-                            url = tObj.optString("url"),
+                            /* Reviewer B3 L2: a legacy signed googlevideo
+                               URL stored by an older build is replaced by
+                               the watch URL (or empty) on load, so it is
+                               neither used nor re-persisted on save. The
+                               downloaded file itself (localUri) is
+                               untouched. */
+                            url = sanitizedPersistedTrackUrl(
+                                tObj.optString("url"), trackId
+                            ),
                             title = tObj.optString("title"),
                             artist = tObj.optString("artist"),
                             thumbnailUrl = verifiedThumb ?: rawThumb,
@@ -778,13 +1008,58 @@ class OfflineMusicManager private constructor(private val context: Context) {
             }
             _offlineTracks.value = list
         } catch (_: Exception) {
-            /* Corrupt index (finding 13): quarantine the raw value under a
-               backup key before any later saveIndex() overwrites it, so the
-               downloaded-file index stays recoverable. Only the first
-               corrupt copy is kept. */
-            runCatching {
-                if (!prefs.contains(KEY_INDEX_BACKUP)) {
-                    prefs.edit().putString(KEY_INDEX_BACKUP, raw).apply()
+            quarantineCorruptIndex(raw)
+        } catch (_: StackOverflowError) {
+            /* Defense in depth (reviewer B L7): JsonGuard should
+               already have rejected anything deep enough to overflow
+               org.json's recursive parser, but if it ever happens the
+               index is quarantined like any other corrupt value
+               instead of crashing startup. */
+            quarantineCorruptIndex(raw)
+        }
+    }
+
+    /* Corrupt index (finding 13): quarantine the raw value under a
+       backup key before any later saveIndex() overwrites it, so the
+       downloaded-file index stays recoverable. Only the first corrupt
+       copy is kept.
+       Reviewer B4 L2: the backup is permanent, so a legacy signed
+       googlevideo URL inside the raw index is scrubbed out first
+       (structure preserved for recovery); a backup written verbatim
+       by an older build is scrubbed in place the next time this runs.
+       Reviewer B5: that next quarantine may never come, so
+       scrubExistingIndexBackup below also scrubs any pre-existing
+       backup proactively at init. */
+    private fun quarantineCorruptIndex(raw: String) {
+        runCatching {
+            val existing = prefs.getString(KEY_INDEX_BACKUP, null)
+            if (existing == null) {
+                prefs.edit()
+                    .putString(KEY_INDEX_BACKUP, scrubGoogleVideoUrlsForBackup(raw))
+                    .apply()
+            } else {
+                val scrubbed = scrubGoogleVideoUrlsForBackup(existing)
+                if (scrubbed != existing) {
+                    prefs.edit().putString(KEY_INDEX_BACKUP, scrubbed).apply()
+                }
+            }
+        }
+    }
+
+    /* Reviewer B5: a backup written verbatim by an older build must
+       not keep a signed googlevideo URL until some future corrupt
+       index happens to quarantine again. Scrub the existing backup
+       once at init, before loadIndex, under the same indexMutex
+       the quarantine path runs under. Cheap: an absent backup is
+       one getString, a present one is one scan, and prefs are
+       written only when the value actually changed. */
+    private fun scrubExistingIndexBackup() {
+        runCatching {
+            val existing = prefs.getString(KEY_INDEX_BACKUP, null)
+            if (existing != null) {
+                val scrubbed = scrubGoogleVideoUrlsForBackup(existing)
+                if (scrubbed != existing) {
+                    prefs.edit().putString(KEY_INDEX_BACKUP, scrubbed).apply()
                 }
             }
         }
@@ -808,7 +1083,13 @@ class OfflineMusicManager private constructor(private val context: Context) {
             arr.put(JSONObject().apply {
                 put("track", JSONObject().apply {
                     put("id", item.track.id)
-                    put("url", item.track.url)
+                    /* Reviewer B3 L2: never write a signed
+                       googlevideo URL back to the index, even if an
+                       in-memory track still carries one. */
+                    put(
+                        "url",
+                        sanitizedPersistedTrackUrl(item.track.url, item.track.id)
+                    )
                     put("title", item.track.title)
                     put("artist", item.track.artist)
                     put("thumbnailUrl", item.track.thumbnailUrl)
@@ -834,6 +1115,23 @@ class OfflineMusicManager private constructor(private val context: Context) {
         private const val MAX_THUMBNAIL_BYTES = 5L * 1024 * 1024
         private const val MAX_AUDIO_BYTES = 1024L * 1024 * 1024
         private const val MAX_PUBLISH_NAME_ATTEMPTS = 100
+        /* Run-2 finding 15 overall download deadlines (see
+           audioDownloadClient/thumbnailDownloadClient). */
+        private const val MIN_AUDIO_CALL_TIMEOUT_SECONDS = 180L
+        private const val MAX_AUDIO_CALL_TIMEOUT_SECONDS = 1_800L
+        private const val THUMBNAIL_CALL_TIMEOUT_SECONDS = 30L
+        /* Reviewer B L6 (run-2) overall stream-resolution deadline
+           (see resolveStreamUrlWithDeadline). Resolution is normally a
+           few InnerTube calls finishing in seconds; 90 s is generous
+           for slow networks (and above KuroDownloader's 60 s per-call
+           deadline, so one slow call usually fails on its own first)
+           while keeping a batch permit's worst-case hold bounded. */
+        private const val STREAM_RESOLUTION_TIMEOUT_MS = 90_000L
+        /* Reviewer B L7 (run-2) offline-index JsonGuard node budget
+           (see loadIndex): half the old structural-token budget
+           (nodes run at roughly half the token count); at ~27 nodes
+           per downloaded track this admits roughly 4,600 tracks. */
+        private const val MAX_INDEX_JSON_NODES = 125_000
 
         @Volatile
         private var INSTANCE: OfflineMusicManager? = null

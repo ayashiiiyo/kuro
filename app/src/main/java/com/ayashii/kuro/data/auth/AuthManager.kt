@@ -13,6 +13,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import com.ayashii.kuro.data.JsonGuard
 import com.ayashii.kuro.data.remote.readStringCapped
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
@@ -149,12 +150,34 @@ class AuthManager private constructor(private val context: Context) {
         return u
     }
 
+    /* Legacy stored profile fields (name/email/handle) may hold raw
+       runs JSON from older builds. It is local prefs data, but a
+       corrupt or bloated value must not reach org.json unbounded:
+       its parser recurses per nesting level (StackOverflowError is
+       an Error, not caught by catch (Exception)) and materializes
+       one DOM node per element. JsonGuard bounds depth and node
+       count before parsing; the
+       length cap bounds a single huge string value, which neither
+       scan counts. A legitimate runs/simpleText value is a few
+       hundred bytes, far below all three budgets. Over-budget
+       values fail closed to "" (callers fall back to a placeholder
+       name / empty email/handle) instead of surfacing raw JSON. */
     private fun parseRawJsonRuns(jsonStr: String): String {
+        if (jsonStr.length > MAX_LEGACY_PROFILE_JSON_LENGTH ||
+            JsonGuard.depthExceeds(jsonStr) ||
+            JsonGuard.nodeCountExceeds(jsonStr, MAX_LEGACY_PROFILE_JSON_NODES)
+        ) {
+            return ""
+        }
         return try {
             val json = JSONObject(jsonStr)
             extractTextFromAny(json)
         } catch (_: Exception) {
             jsonStr
+        } catch (_: StackOverflowError) {
+            /* Defense in depth: the depth scan above should already
+               have rejected anything deep enough to overflow. */
+            ""
         }
     }
 
@@ -365,7 +388,16 @@ class AuthManager private constructor(private val context: Context) {
            previous account survives in prefs when the new login did not
            provide one. */
         val editor = prefs.edit()
-        putCookie(editor, cleanCookie)
+        if (!putCookie(editor, cleanCookie)) {
+            /* Run-2 #10: Keystore encryption failed, so the session is
+               kept in memory only for this process instead of being
+               persisted in plaintext. Both stored representations are
+               removed so a previous account's cookie cannot resurrect
+               on the next start; the user simply has to sign in again
+               after a restart on such a device. */
+            Log.w("KuroAuth", "Cookie encryption unavailable; session will not persist")
+            editor.remove(KEY_COOKIE).remove(KEY_COOKIE_ENC)
+        }
         editor
             .putString(KEY_NAME, savedName)
             .putString(KEY_EMAIL, savedEmail)
@@ -399,17 +431,29 @@ class AuthManager private constructor(private val context: Context) {
        source of identity cookies; only session/rotation cookies merge.
 
        Cookie attributes are honored instead of discarded, because the
-       stored session is a flat header replayed to youtube.com hosts:
+       stored session is a flat header replayed to youtube.com/google.com
+       hosts and every path, with no per-cookie scope stored (run-2 #9):
        - The responding host must be one of the exact hosts the app talks
          to authenticated (music/www/m youtube, accounts.google.com), so
          a less-trusted subdomain cannot toss cookies into the session.
-       - A Domain attribute must domain-match the responding host and stay
-         inside youtube.com/google.com.
-       - A Path other than "/" is rejected: merging it would widen a
-         narrowly-scoped cookie to every path.
-       - Max-Age<=0 / a past Expires deletes the (non-identity) cookie.
-       - __Secure-/__Host- prefixed cookies must carry the attributes
-         browsers require for those prefixes. */
+       - An explicit Domain attribute is required and must be exactly
+         youtube.com or google.com (the scope the flat header is
+         replayed at) and domain-match the responding host. A missing
+         Domain is a host-only cookie (RFC 6265) and a subdomain Domain
+         is narrower than the replay scope; merging either would widen
+         it to every host, so both are rejected.
+       - An explicit Path=/ is required. A missing Path means the
+         default-path of the request URI, and any other Path is
+         narrower than "/"; merging either would widen it to every
+         path, so both are rejected.
+       - Duplicate Domain/Path attributes are malformed and rejected
+         rather than letting attribute order decide the scope.
+       - Max-Age<=0 / a past Expires deletes the (non-identity) cookie,
+         under the same scope requirements, so a narrowly-scoped
+         deletion cannot delete a broadly-scoped cookie.
+       - __Secure- prefixed cookies must carry Secure. __Host- cookies
+         are host-only by definition (no Domain allowed), so the
+         explicit-Domain rule above always rejects them. */
     @Synchronized
     fun mergeResponseCookies(
         setCookieHeaders: List<String>,
@@ -447,8 +491,14 @@ class AuthManager private constructor(private val context: Context) {
                 val aName = (if (aEq >= 0) attr.substring(0, aEq) else attr).trim().lowercase()
                 val aValue = if (aEq >= 0) attr.substring(aEq + 1).trim() else ""
                 when (aName) {
-                    "domain" -> domain = aValue.lowercase().removePrefix(".").trimEnd('.')
-                    "path" -> path = aValue
+                    "domain" -> {
+                        if (domain != null) malformed = true
+                        domain = aValue.lowercase().removePrefix(".").trimEnd('.')
+                    }
+                    "path" -> {
+                        if (path != null) malformed = true
+                        path = aValue
+                    }
                     "secure" -> secure = true
                     "max-age" -> {
                         val seconds = aValue.toLongOrNull()
@@ -467,16 +517,18 @@ class AuthManager private constructor(private val context: Context) {
                 }
             }
             if (malformed) continue
-            if (path != null && path != "/") continue
-            val cookieDomain = domain
-            if (cookieDomain != null) {
-                val domainOk = (cookieDomain == "youtube.com" || cookieDomain.endsWith(".youtube.com") ||
-                    cookieDomain == "google.com" || cookieDomain.endsWith(".google.com")) &&
-                    (host == cookieDomain || host.endsWith(".$cookieDomain"))
-                if (!domainOk) continue
-            }
+            /* Run-2 #9: absent Path is default-path scope, absent Domain
+               is host-only scope. The flat session header has no place
+               to record either, so only cookies explicitly scoped to
+               Path=/ on an apex domain the responding host belongs to
+               may merge; everything narrower is dropped, not widened. */
+            if (path != "/") continue
+            val cookieDomain = domain ?: continue
+            val domainOk = (cookieDomain == "youtube.com" || cookieDomain == "google.com") &&
+                (host == cookieDomain || host.endsWith(".$cookieDomain"))
+            if (!domainOk) continue
             if (key.startsWith("__Secure-") && !secure) continue
-            if (key.startsWith("__Host-") && (!secure || domain != null || path != "/")) continue
+            if (key.startsWith("__Host-")) continue
 
             if (expired || value.isEmpty() || value.equals("deleted", ignoreCase = true)) {
                 if (merged.remove(key) != null) changed = true
@@ -490,7 +542,15 @@ class AuthManager private constructor(private val context: Context) {
             val updatedCookie = merged.entries.joinToString("; ") { "${it.key}=${it.value}" }
             if (updatedCookie.length > MAX_COOKIE_LENGTH) return
             val editor = prefs.edit()
-            putCookie(editor, updatedCookie)
+            if (!putCookie(editor, updatedCookie)) {
+                /* Run-2 #10: never persist the merged cookie in
+                   plaintext. Drop the merge entirely so the in-memory
+                   and stored cookies stay consistent (a later response
+                   retries the rotation); the existing session, encrypted
+                   or in-memory-only, is untouched. */
+                Log.w("KuroAuth", "Cookie encryption unavailable; dropping cookie merge")
+                return
+            }
             editor.apply()
             _authState.value = current.copy(cookie = updatedCookie)
         }
@@ -688,6 +748,21 @@ class AuthManager private constructor(private val context: Context) {
         return false
     }
 
+    /* Run-2 #32: the 4 MB byte cap alone admits ~1.3M empty objects,
+       which JSONObject materializes as ~1.3M HashMap nodes before the
+       depth-capped, length-capped profile extraction can run (and
+       OutOfMemoryError is not caught by the fetchers). Bound the DOM
+       before parsing: JsonGuard rejects nesting deep enough to overflow
+       org.json's recursive parser, and JsonGuard's node scan bounds
+       the DOM node count directly.
+       Real account-menu/accounts-list payloads are far below it;
+       over-budget bodies are a fetch failure, like over-size ones. */
+    private fun parseAccountInfoJson(text: String): JSONObject? {
+        if (text.isBlank() || JsonGuard.depthExceeds(text)) return null
+        if (JsonGuard.nodeCountExceeds(text, MAX_ACCOUNT_INFO_JSON_NODES)) return null
+        return JsonGuard.parseObjectOrNull(text)
+    }
+
     private fun tryFetchAccountMenu(cookie: String, isMusic: Boolean, expectedGeneration: Long): Boolean {
         if (!isCurrentAccountGeneration(expectedGeneration)) return false
         try {
@@ -742,8 +817,8 @@ class AuthManager private constructor(private val context: Context) {
             httpClient.newCall(reqBuilder.build()).execute().use { resp ->
                 val respString = resp.body.readStringCapped(MAX_ACCOUNT_INFO_BYTES).orEmpty()
                 if (resp.isSuccessful && respString.isNotBlank()) {
-                    val json = JSONObject(respString)
-                    if (extractAccountDetailsFromJson(json, expectedGeneration)) {
+                    val json = parseAccountInfoJson(respString)
+                    if (json != null && extractAccountDetailsFromJson(json, expectedGeneration)) {
                         return true
                     }
                 }
@@ -796,8 +871,8 @@ class AuthManager private constructor(private val context: Context) {
             httpClient.newCall(reqBuilder.build()).execute().use { resp ->
                 val respString = resp.body.readStringCapped(MAX_ACCOUNT_INFO_BYTES).orEmpty()
                 if (resp.isSuccessful && respString.isNotBlank()) {
-                    val json = JSONObject(respString)
-                    if (extractAccountDetailsFromJson(json, expectedGeneration)) {
+                    val json = parseAccountInfoJson(respString)
+                    if (json != null && extractAccountDetailsFromJson(json, expectedGeneration)) {
                         return true
                     }
                 }
@@ -867,16 +942,21 @@ class AuthManager private constructor(private val context: Context) {
        KeyGenParameterSpec/GCM are available since API 23, minSdk is 26).
        Stored format under KEY_COOKIE_ENC: "v1:" + Base64(IV || ciphertext).
 
-       Failure policy is deliberately biased toward keeping the user
-       logged in:
-       - Encrypting fails (broken OEM Keystore): fall back to the legacy
-         plaintext key, exactly as before this change.
+       Failure policy is fail-closed (run-2 #10): the long-lived session
+       cookie is never persisted in plaintext.
+       - Encrypting fails at login (broken OEM Keystore): the session
+         lives in memory only for this process and both stored
+         representations are removed, so no previous cookie resurrects
+         and nothing recoverable is left in prefs. The user signs in
+         again after a restart on such a device.
+       - Encrypting fails during a cookie merge: the merge is dropped,
+         keeping the in-memory and stored cookies consistent.
        - A legacy plaintext cookie is migrated only after the encrypted
-         copy round-trips back to the identical value, and the plaintext
-         key is removed in the same commit; any failure leaves the
-         plaintext untouched and the session usable.
-       - Decrypting fails while a plaintext copy still exists (interrupted
-         migration): the plaintext copy wins and migration is retried.
+         copy round-trips back to the identical value, with the
+         plaintext key removed in the same commit. If migration cannot
+         encrypt, the plaintext key is removed and the value is returned
+         for this process only, so the current session survives but the
+         plaintext copy does not.
        - Decrypting fails with no plaintext copy: report "no session"
          without clearing prefs, so a transient Keystore error does not
          destroy the stored login. */
@@ -897,40 +977,50 @@ class AuthManager private constructor(private val context: Context) {
                 Log.w("KuroAuth", "Stored session cookie could not be decrypted")
                 return null
             }
-            /* Fall through to the plaintext copy below. */
+            /* Fall through to the plaintext copy below; the undecryptable
+               encrypted copy is kept (it may be a transient Keystore
+               error) unless migration overwrites it. */
         }
         if (plaintext.isNullOrBlank()) return null
-        if (migratePlaintext) {
-            val migrated = encryptCookie(plaintext)
-            if (migrated != null && decryptCookie(migrated) == plaintext) {
-                val committed = runCatching {
-                    prefs.edit()
-                        .putString(KEY_COOKIE_ENC, migrated)
-                        .remove(KEY_COOKIE)
-                        .commit()
-                }.getOrDefault(false)
-                if (!committed) {
-                    Log.w("KuroAuth", "Cookie encryption migration could not be committed")
-                }
-            } else {
-                Log.w("KuroAuth", "Cookie encryption unavailable; keeping legacy storage")
+        if (!migratePlaintext) {
+            /* The login path only compares fingerprints here and then
+               overwrites or removes both representations itself. */
+            return plaintext
+        }
+        val migrated = encryptCookie(plaintext)
+        if (migrated != null && decryptCookie(migrated) == plaintext) {
+            val committed = runCatching {
+                prefs.edit()
+                    .putString(KEY_COOKIE_ENC, migrated)
+                    .remove(KEY_COOKIE)
+                    .commit()
+            }.getOrDefault(false)
+            if (!committed) {
+                Log.w("KuroAuth", "Cookie encryption migration could not be committed")
+                runCatching { prefs.edit().remove(KEY_COOKIE).commit() }
             }
+        } else {
+            /* Fail closed: do not keep the plaintext copy on disk just
+               because encryption is unavailable. The caller still gets
+               the value, so this process keeps its session; it simply
+               will not persist across a restart. */
+            Log.w("KuroAuth", "Cookie encryption unavailable; session will not persist")
+            runCatching { prefs.edit().remove(KEY_COOKIE).commit() }
         }
         return plaintext
     }
 
-    /* Writes [cookie] encrypted when possible, plaintext otherwise, and
-       always removes the other representation so a stale copy can never
-       resurrect an old session. */
-    private fun putCookie(editor: SharedPreferences.Editor, cookie: String) {
+    /* Writes [cookie] encrypted into [editor] and removes the plaintext
+       representation, returning true. On encryption failure the editor
+       is left untouched and false is returned; callers decide between
+       an in-memory-only session (login) and dropping the write (merge).
+       Plaintext is never written. */
+    private fun putCookie(editor: SharedPreferences.Editor, cookie: String): Boolean {
         val encrypted = encryptCookie(cookie)
-        if (encrypted != null && decryptCookie(encrypted) == cookie) {
-            editor.putString(KEY_COOKIE_ENC, encrypted)
-            editor.remove(KEY_COOKIE)
-        } else {
-            editor.putString(KEY_COOKIE, cookie)
-            editor.remove(KEY_COOKIE_ENC)
-        }
+        if (encrypted == null || decryptCookie(encrypted) != cookie) return false
+        editor.putString(KEY_COOKIE_ENC, encrypted)
+        editor.remove(KEY_COOKIE)
+        return true
     }
 
     private fun cookieKey(): SecretKey? {
@@ -1030,6 +1120,16 @@ class AuthManager private constructor(private val context: Context) {
         private const val MAX_COOKIE_LENGTH = 64 * 1024
         private const val MAX_COOKIE_COUNT = 128
         private const val MAX_ACCOUNT_INFO_BYTES = 4L * 1024L * 1024L
+        /* JsonGuard node budget for account-info JSON (run-2 #32):
+           half the old structural-token budget (nodes run at roughly
+           half the token count), far above real account-menu /
+           accounts-list payloads. */
+        private const val MAX_ACCOUNT_INFO_JSON_NODES = 50_000
+        /* Budgets for legacy runs JSON in stored profile fields
+           (parseRawJsonRuns): length, plus a JsonGuard node budget
+           at half the old structural-token count. */
+        private const val MAX_LEGACY_PROFILE_JSON_LENGTH = 16 * 1024
+        private const val MAX_LEGACY_PROFILE_JSON_NODES = 1_000
         private const val MAX_PROFILE_HTML_BYTES = 8L * 1024L * 1024L
         private const val COOKIE_KEY_ALIAS = "kuro_auth_cookie_v1"
         private const val GCM_IV_BYTES = 12

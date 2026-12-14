@@ -58,6 +58,21 @@ import com.ayashii.kuro.ui.theme.artworkUrl
 import com.ayashii.kuro.ui.theme.Typography
 import com.ayashii.kuro.viewmodel.MusicViewModel
 
+/* Playlist names are persisted verbatim in the whole-library store that is
+   re-serialized on every mutation, so an oversized clipboard paste must not
+   enter the field at all (audit run-2 #25). */
+private const val MAX_PLAYLIST_NAME_LENGTH = 100
+
+private fun capPlaylistNameInput(value: String): String {
+    val capped = value.take(MAX_PLAYLIST_NAME_LENGTH)
+    /* take() can split a surrogate pair at the boundary. */
+    return if (capped.lastOrNull()?.isHighSurrogate() == true) {
+        capped.dropLast(1)
+    } else {
+        capped
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AddToPlaylistDialog(
@@ -272,7 +287,7 @@ fun AddToPlaylistDialog(
             text = {
                 OutlinedTextField(
                     value = newPlaylistName,
-                    onValueChange = { newPlaylistName = it },
+                    onValueChange = { newPlaylistName = capPlaylistNameInput(it) },
                     placeholder = { Text(stringResource(R.string.lib_playlist_name_hint), color = colors.textMuted) },
                     singleLine = true,
                     colors = TextFieldDefaults.colors(
@@ -291,7 +306,9 @@ fun AddToPlaylistDialog(
                 Button(
                     onClick = {
                         if (newPlaylistName.isNotBlank()) {
-                            val created = viewModel.createPlaylist(newPlaylistName.trim())
+                            val created = viewModel.createPlaylist(
+                                capPlaylistNameInput(newPlaylistName.trim())
+                            )
                             viewModel.addTrackToPlaylist(created.id, track)
                             showCreateDialog = false
                             onDismiss()

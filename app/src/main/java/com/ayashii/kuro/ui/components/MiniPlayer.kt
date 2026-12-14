@@ -2,9 +2,13 @@ package com.ayashii.kuro.ui.components
 
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibilityScope
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.ExperimentalSharedTransitionApi
 import androidx.compose.animation.SharedTransitionScope
+import androidx.compose.animation.core.AnimationSpec
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -62,6 +66,8 @@ import com.ayashii.kuro.data.model.Track
 import com.ayashii.kuro.ui.motion.KuroFlowEngine
 import com.ayashii.kuro.ui.motion.KuroFlowEngine.kuroElasticPress
 import com.ayashii.kuro.ui.motion.KuroMotion
+import com.ayashii.kuro.ui.motion.kuroPressScale
+import com.ayashii.kuro.ui.motion.rememberReduceMotion
 import com.ayashii.kuro.ui.theme.ArtworkBucket
 import com.ayashii.kuro.ui.theme.KuroAppTheme
 import com.ayashii.kuro.ui.theme.artworkUrl
@@ -98,16 +104,24 @@ fun MiniPlayer(
     var dragOffsetY by remember { mutableFloatStateOf(0f) }
     var lockedAxis by remember { mutableIntStateOf(0) }
     val interactionSource = remember { MutableInteractionSource() }
+    val playPauseInteractionSource = remember { MutableInteractionSource() }
+    /* Reduce motion: crossfade/slide ganti lagu & scale play/pause dimatikan. */
+    val reduceMotion = rememberReduceMotion()
 
+    /* Offset mengikuti jari selagi drag; reduce motion memakai snap
+       supaya settle setelah lepas tidak membal (elastic spring mati),
+       sementara gerakan selama drag tetap 1:1 dengan jari. */
+    val dragOffsetSpec: AnimationSpec<Float> =
+        if (reduceMotion) snap() else KuroFlowEngine.elasticSpring()
     val animatedOffsetX by animateFloatAsState(
         targetValue = dragOffsetX,
-        animationSpec = KuroFlowEngine.elasticSpring(),
+        animationSpec = dragOffsetSpec,
         label = "mini_swipe_offset_x"
     )
 
     val animatedOffsetY by animateFloatAsState(
         targetValue = dragOffsetY,
-        animationSpec = KuroFlowEngine.elasticSpring(),
+        animationSpec = dragOffsetSpec,
         label = "mini_swipe_offset_y"
     )
 
@@ -136,7 +150,10 @@ fun MiniPlayer(
     Column(
         modifier = morphedModifier
             .fillMaxWidth()
-            .kuroElasticPress(interactionSource, pressedScale = 0.985f)
+            .kuroElasticPress(
+                interactionSource,
+                pressedScale = if (reduceMotion) 1f else 0.985f
+            )
             .graphicsLayer {
                 /* Fluid ColorOS 17-style upward lift & rubber-band expansion when swiping up*/
                 translationY = (animatedOffsetY * 0.62f).coerceIn(-96f, 34f)
@@ -247,12 +264,18 @@ fun MiniPlayer(
                     targetState = track,
                     contentKey = { it.id },
                     transitionSpec = {
-                        (fadeIn(tween(220, easing = KuroFlowEngine.EmphasizedDecelerate)) +
-                            slideInHorizontally(animationSpec = KuroFlowEngine.fluidSpring()) { it / 6 })
-                            .togetherWith(
-                                fadeOut(tween(150, easing = KuroFlowEngine.EmphasizedAccelerate)) +
-                                    slideOutHorizontally(animationSpec = tween(150)) { -it / 6 }
-                            )
+                        /* Crossfade ringan di slot 48dp tetap: tanpa layout shift.
+                           Reduce motion: langsung ganti. */
+                        if (reduceMotion) {
+                            EnterTransition.None togetherWith ExitTransition.None
+                        } else {
+                            (fadeIn(tween(220, easing = KuroFlowEngine.EmphasizedDecelerate)) +
+                                slideInHorizontally(animationSpec = KuroFlowEngine.fluidSpring()) { it / 6 })
+                                .togetherWith(
+                                    fadeOut(tween(150, easing = KuroFlowEngine.EmphasizedAccelerate)) +
+                                        slideOutHorizontally(animationSpec = tween(150)) { -it / 6 }
+                                )
+                        }
                     },
                     label = "mini_artwork"
                 ) { animatedTrack ->
@@ -295,11 +318,15 @@ fun MiniPlayer(
                     targetState = track,
                     contentKey = { it.id },
                     transitionSpec = {
-                        (fadeIn(tween(220, easing = KuroFlowEngine.EmphasizedDecelerate)) +
-                            slideInHorizontally(animationSpec = KuroFlowEngine.fluidSpring()) { it / 8 })
-                            .togetherWith(
-                                fadeOut(tween(150, easing = KuroFlowEngine.EmphasizedAccelerate))
-                            )
+                        if (reduceMotion) {
+                            EnterTransition.None togetherWith ExitTransition.None
+                        } else {
+                            (fadeIn(tween(220, easing = KuroFlowEngine.EmphasizedDecelerate)) +
+                                slideInHorizontally(animationSpec = KuroFlowEngine.fluidSpring()) { it / 8 })
+                                .togetherWith(
+                                    fadeOut(tween(150, easing = KuroFlowEngine.EmphasizedAccelerate))
+                                )
+                        }
                     },
                     label = "mini_metadata"
                 ) { animatedTrack ->
@@ -377,21 +404,34 @@ fun MiniPlayer(
                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         onPlayPauseClick()
                     },
-                    modifier = Modifier.size(KuroSpacing.huge)
+                    interactionSource = playPauseInteractionSource,
+                    modifier = Modifier
+                        .size(KuroSpacing.huge)
+                        /* Membal kecil saat ditekan (0.92, fastSpring); state
+                           dibaca di graphicsLayer leaf. */
+                        .kuroPressScale(
+                            interactionSource = playPauseInteractionSource,
+                            pressedScale = 0.92f,
+                            reduceMotion = reduceMotion
+                        )
                 ) {
                     AnimatedContent(
                         targetState = isPlaying,
                         transitionSpec = {
-                            (scaleIn(
-                                initialScale = 0.6f,
-                                animationSpec = KuroMotion.fastSpring()
-                            ) + fadeIn(KuroMotion.fastEffects()))
-                                .togetherWith(
-                                    scaleOut(
-                                        targetScale = 0.6f,
-                                        animationSpec = tween(150)
-                                    ) + fadeOut(KuroMotion.fastEffects())
-                                )
+                            if (reduceMotion) {
+                                EnterTransition.None togetherWith ExitTransition.None
+                            } else {
+                                (scaleIn(
+                                    initialScale = 0.6f,
+                                    animationSpec = KuroMotion.fastSpring()
+                                ) + fadeIn(KuroMotion.fastEffects()))
+                                    .togetherWith(
+                                        scaleOut(
+                                            targetScale = 0.6f,
+                                            animationSpec = tween(150)
+                                        ) + fadeOut(KuroMotion.fastEffects())
+                                    )
+                            }
                         },
                         label = "mini_playpause_morph"
                     ) { playing ->

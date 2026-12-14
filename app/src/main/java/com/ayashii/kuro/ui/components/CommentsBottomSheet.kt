@@ -73,6 +73,21 @@ import com.ayashii.kuro.ui.theme.artworkUrl
 import com.ayashii.kuro.ui.theme.Typography
 import com.ayashii.kuro.viewmodel.MusicViewModel
 
+/* Matches the platform comment limit. Without a cap, an oversized clipboard
+   paste is measured/laid out by the field and the optimistic comment row
+   before any server rejection (audit run-2 #26). */
+private const val MAX_COMMENT_LENGTH = 10_000
+
+private fun capCommentInput(value: String): String {
+    val capped = value.take(MAX_COMMENT_LENGTH)
+    /* take() can split a surrogate pair at the boundary. */
+    return if (capped.lastOrNull()?.isHighSurrogate() == true) {
+        capped.dropLast(1)
+    } else {
+        capped
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun CommentsBottomSheet(
@@ -409,7 +424,7 @@ fun CommentsBottomSheet(
                     val submitCommentAction = {
                         if (commentDraft.isNotBlank() && !isPosting) {
                             keyboardController?.hide()
-                            val toSend = commentDraft
+                            val toSend = capCommentInput(commentDraft)
                             statusBanner = null
                             viewModel.postCommentOnCurrentTrack(toSend, expectedTrackId = track.id) { ok ->
                                 if (ok) {
@@ -444,7 +459,7 @@ fun CommentsBottomSheet(
                         }
                         BasicTextField(
                             value = commentDraft,
-                            onValueChange = { commentDraft = it },
+                            onValueChange = { commentDraft = capCommentInput(it) },
                             singleLine = false,
                             maxLines = 3,
                             textStyle = Typography.bodyMedium.copy(

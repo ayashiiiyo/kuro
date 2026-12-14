@@ -1,6 +1,7 @@
 package com.ayashii.kuro.data.native
 
 import android.util.Log
+import com.ayashii.kuro.data.JsonGuard
 import com.ayashii.kuro.data.lyrics.LrcParser
 import com.ayashii.kuro.data.model.Track
 import org.json.JSONArray
@@ -10,6 +11,34 @@ object KuroNativeCore {
 
     private const val TAG = "KuroNativeCore"
     private const val UNIT_SEP = '\u001F'
+    /* Depth bound for the Kotlin JSON fallbacks (F-2fce22315d): org.json
+       parses recursively, so an over-nested Liriqo/DeepL body must be
+       rejected by JsonGuard before JSONObject(...) instead of
+       overflowing the stack; legitimate Liriqo/DeepL payloads nest
+       only a few levels. */
+    private const val MAX_JSON_DEPTH = 128
+    /* Node budgets before org.json DOM materialization (findings
+       40/41): DeepL answers with at most MAX_LYRIC_LINES translations;
+       Liriqo aggregates several providers, each with at most
+       MAX_LYRIC_LINES timed entries, hence the larger budget. Both
+       reject the ~1.3M-empty-object body a 4 MB cap alone admits. */
+    private const val MAX_DEEPL_JSON_NODES = 32_768
+    private const val MAX_LIRIQO_JSON_NODES = 200_000
+    /* Finding 40 cardinality caps, mirroring the Rust parser
+       (32 tracks) and LrcParser.MAX_LYRIC_LINES kept items; examined
+       caps allow skipping instrumental/cue/junk entries first. */
+    private const val MAX_LIRIQO_TRACKS_EXAMINED = 32
+    private const val MAX_LIRIQO_ENTRIES_EXAMINED = 10_000
+    /* Finding 14: native search/automix unpacking caps. A search page
+       or automix queue is tens of tracks (automix caller keeps 50);
+       200 per response bounds the three-way search merge and every
+       downstream quadratic dedup. Field caps bound retained strings. */
+    private const val MAX_UNPACKED_TRACKS = 200
+    private const val MAX_UNPACKED_LINES_EXAMINED = 2_000
+    private const val MAX_TRACK_ID_LENGTH = 128
+    private const val MAX_TRACK_TEXT_LENGTH = 500
+    private const val MAX_TRACK_URL_LENGTH = 2_048
+    private const val MAX_RANK_CANDIDATES = 500
     private val CLEAN_NOISE_REGEX = Regex("""(?i)\s*[\(\[](?:official\s*(?:music\s*)?video|official\s*audio|official\s*lyric\s*video|official\s*mv|music\s*video|lyric\s*video|lyrics|audio|visualizer|remastered|remaster|4k|hd|hq|mv|clip\s*officiel|video\s*oficial)[\)\]]""")
     private val CLEAN_PIPE_REGEX = Regex("""(?i)\s*\|\s*(?:official\s*(?:music\s*)?video|official\s*audio|official\s*lyric|visualizer).*""")
     private val LRC_TAG_REGEX = Regex("""\[(\d{1,2}):(\d{2}(?:\.\d{1,3})?)\]""")
@@ -45,7 +74,9 @@ object KuroNativeCore {
     }
 
     fun normalizeSongTitleKey(rawTitle: String): String {
-        val cleaned = sanitizeTitle(rawTitle).lowercase()
+        /* Dedup keys never need more than this; cap before the native
+           cleaner / lowercase copies chew on a crafted title. */
+        val cleaned = sanitizeTitle(rawTitle.take(1_000)).lowercase()
         val sb = StringBuilder(cleaned.length)
         for (ch in cleaned) {
             if (ch.isLetterOrDigit()) {
@@ -99,24 +130,31 @@ object KuroNativeCore {
         topArtists: List<String>
     ): List<Track> {
         if (candidates.size <= 1) return candidates
+        /* Finding 14: bound the O(n^2) dedup input. Radio queues are
+           tens of tracks; anything past this is crafted. */
+        val boundedCandidates = if (candidates.size > MAX_RANK_CANDIDATES) {
+            candidates.take(MAX_RANK_CANDIDATES)
+        } else {
+            candidates
+        }
         /* Normalize each candidate once up front (#23): dedup is O(n^2) on
            comparisons but no longer re-normalizes 4 strings per pair. */
-        val titleKeys = ArrayList<String>(candidates.size)
-        val artistKeys = ArrayList<String>(candidates.size)
-        for (track in candidates) {
+        val titleKeys = ArrayList<String>(boundedCandidates.size)
+        val artistKeys = ArrayList<String>(boundedCandidates.size)
+        for (track in boundedCandidates) {
             titleKeys.add(normalizeSongTitleKey(track.title))
             artistKeys.add(normalizeSongTitleKey(track.artist))
         }
-        /* Keyed by identity position: candidates can contain equal tracks, so
+        /* Keyed by identity position: boundedCandidates can contain equal tracks, so
            indexOf() would be ambiguous. */
-        val keptIndices = ArrayList<Int>(candidates.size)
-        val deduplicated = ArrayList<Track>(candidates.size)
-        for ((idx, track) in candidates.withIndex()) {
+        val keptIndices = ArrayList<Int>(boundedCandidates.size)
+        val deduplicated = ArrayList<Track>(boundedCandidates.size)
+        for ((idx, track) in boundedCandidates.withIndex()) {
             var duplicate = false
             for (keptIdx in keptIndices) {
                 if (isDuplicateOrVariantTrack(
                         track.id, titleKeys[idx], artistKeys[idx],
-                        candidates[keptIdx].id, titleKeys[keptIdx], artistKeys[keptIdx]
+                        boundedCandidates[keptIdx].id, titleKeys[keptIdx], artistKeys[keptIdx]
                     )
                 ) {
                     duplicate = true
@@ -134,20 +172,28 @@ object KuroNativeCore {
     private fun unpackTracks(packed: String): List<Track>? {
         if (packed.isBlank()) return null
         val list = ArrayList<Track>(24)
+        var examined = 0
         for (line in packed.lineSequence()) {
+            /* Finding 14: cap kept tracks, examined lines, and every
+               retained field before this list reaches search merging
+               or quadratic dedup. */
+            if (list.size >= MAX_UNPACKED_TRACKS) break
+            if (++examined > MAX_UNPACKED_LINES_EXAMINED) break
             if (line.isBlank()) continue
-            val parts = line.split(UNIT_SEP)
+            val parts = line.split(UNIT_SEP, limit = 7)
             if (parts.size < 6) continue
             val vid = parts[0]
-            if (vid.isBlank()) continue
+            if (vid.isBlank() || vid.length > MAX_TRACK_ID_LENGTH) continue
             list.add(
                 Track(
                     id = vid,
-                    title = parts[1],
-                    artist = parts[2].ifBlank { "Unknown Artist" },
-                    url = parts[3].ifBlank { "https://www.youtube.com/watch?v=$vid" },
-                    thumbnailUrl = parts[4],
-                    durationSeconds = parts[5].toLongOrNull() ?: 0L
+                    title = parts[1].take(MAX_TRACK_TEXT_LENGTH),
+                    artist = parts[2].take(MAX_TRACK_TEXT_LENGTH)
+                        .ifBlank { "Unknown Artist" },
+                    url = parts[3].take(MAX_TRACK_URL_LENGTH)
+                        .ifBlank { "https://www.youtube.com/watch?v=$vid" },
+                    thumbnailUrl = parts[4].take(MAX_TRACK_URL_LENGTH),
+                    durationSeconds = parts[5].take(16).toLongOrNull() ?: 0L
                 )
             )
         }
@@ -197,20 +243,22 @@ object KuroNativeCore {
 
     fun buildDeepLRequestPayload(lines: List<String>, targetLang: String): String {
         val normalizedLang = normalizeDeepLTargetLang(targetLang)
+        val boundedLines = lines.take(LrcParser.MAX_LYRIC_LINES)
+            .map { it.take(LrcParser.MAX_LYRIC_TEXT_LENGTH) }
         if (!isLoaded) {
             val arr = JSONArray()
-            lines.forEach { arr.put(it) }
+            boundedLines.forEach { arr.put(it) }
             val obj = JSONObject()
             obj.put("text", arr)
             obj.put("target_lang", normalizedLang)
             return obj.toString()
         }
         return try {
-            val linesJson = JSONArray(lines).toString()
+            val linesJson = JSONArray(boundedLines).toString()
             buildDeepLPayload(linesJson, normalizedLang)
         } catch (e: Throwable) {
             val arr = JSONArray()
-            lines.forEach { arr.put(it) }
+            boundedLines.forEach { arr.put(it) }
             val obj = JSONObject()
             obj.put("text", arr)
             obj.put("target_lang", normalizedLang)
@@ -219,15 +267,28 @@ object KuroNativeCore {
     }
 
     fun parseDeepLResponseTranslations(responseJson: String): List<String> {
+        /* Finding 41: depth + node budget before either parser
+           materializes the response; an over-budget body is a failed
+           translation (caller falls through to Google), not a crash. */
+        if (JsonGuard.depthExceeds(responseJson, MAX_JSON_DEPTH) ||
+            JsonGuard.nodeCountExceeds(responseJson, MAX_DEEPL_JSON_NODES)
+        ) {
+            return emptyList()
+        }
         if (!isLoaded) {
             return fallbackParseDeepL(responseJson)
         }
         return try {
             val parsed = parseDeepLTranslations(responseJson)
+            if (JsonGuard.depthExceeds(parsed, MAX_JSON_DEPTH) ||
+                JsonGuard.nodeCountExceeds(parsed, MAX_DEEPL_JSON_NODES)
+            ) {
+                return fallbackParseDeepL(responseJson)
+            }
             val arr = JSONArray(parsed)
             val list = mutableListOf<String>()
-            for (i in 0 until arr.length()) {
-                list.add(arr.getString(i))
+            for (i in 0 until minOf(arr.length(), LrcParser.MAX_LYRIC_LINES)) {
+                list.add(arr.getString(i).take(LrcParser.MAX_LYRIC_TEXT_LENGTH))
             }
             list
         } catch (e: Throwable) {
@@ -236,16 +297,27 @@ object KuroNativeCore {
     }
 
     private fun fallbackParseDeepL(responseJson: String): List<String> {
+        if (JsonGuard.depthExceeds(responseJson, MAX_JSON_DEPTH) ||
+            JsonGuard.nodeCountExceeds(responseJson, MAX_DEEPL_JSON_NODES)
+        ) return emptyList()
         return try {
             val root = JSONObject(responseJson)
             val transArr = root.optJSONArray("translations") ?: return emptyList()
             val list = mutableListOf<String>()
-            for (i in 0 until transArr.length()) {
+            /* Finding 41: at most one translation per lyric line. */
+            for (i in 0 until minOf(transArr.length(), LrcParser.MAX_LYRIC_LINES)) {
                 val item = transArr.optJSONObject(i)
-                list.add(item?.optString("text").orEmpty())
+                list.add(
+                    item?.optString("text").orEmpty()
+                        .take(LrcParser.MAX_LYRIC_TEXT_LENGTH)
+                )
             }
             list
         } catch (_: Exception) {
+            emptyList()
+        } catch (_: StackOverflowError) {
+            /* Defense in depth behind the depth scan: a parse failure,
+               never a process crash. */
             emptyList()
         }
     }
@@ -269,6 +341,9 @@ object KuroNativeCore {
         artist: String
     ): com.ayashii.kuro.data.lyrics.LyricsData? {
         if (rawJson.isBlank()) return null
+        /* Finding 12-class: over-nested provider JSON never reaches
+           either the native or the Kotlin parser. */
+        if (JsonGuard.depthExceeds(rawJson, MAX_JSON_DEPTH)) return null
 
         if (isLoaded) {
             try {
@@ -279,14 +354,18 @@ object KuroNativeCore {
                         val header = seq.next().split(UNIT_SEP)
                         val isSynced = header.firstOrNull() != "0"
                         val lines = ArrayList<com.ayashii.kuro.data.lyrics.LyricLine>(64)
+                        var examinedRows = 0
                         while (seq.hasNext()) {
+                            if (lines.size >= LrcParser.MAX_LYRIC_LINES) break
+                            if (++examinedRows > MAX_LIRIQO_ENTRIES_EXAMINED) break
                             val row = seq.next()
                             if (row.isBlank()) continue
-                            val cols = row.split(UNIT_SEP)
+                            val cols = row.split(UNIT_SEP, limit = 4)
                             if (cols.size < 3) continue
-                            val timeMs = cols[0].toLongOrNull() ?: 0L
-                            val endMs = cols[1].takeIf { it.isNotEmpty() }?.toLongOrNull()
+                            val timeMs = cols[0].take(16).toLongOrNull() ?: 0L
+                            val endMs = cols[1].take(16).takeIf { it.isNotEmpty() }?.toLongOrNull()
                             val text = cols[2].trim()
+                                .take(LrcParser.MAX_LYRIC_TEXT_LENGTH)
                             if (text.isNotEmpty()) {
                                 lines.add(com.ayashii.kuro.data.lyrics.LyricLine(timeMs, text, endTimeMs = endMs))
                             }
@@ -317,15 +396,18 @@ object KuroNativeCore {
            still gets a chance (#2). */
         val jsonResult = fallbackParseLiriqo(rawJson, durationMs)
         if (jsonResult.isBlank()) return null
+        if (JsonGuard.depthExceeds(jsonResult, MAX_JSON_DEPTH) ||
+            JsonGuard.nodeCountExceeds(jsonResult, MAX_LIRIQO_JSON_NODES)
+        ) return null
         return try {
             val root = JSONObject(jsonResult)
             val isSynced = root.optBoolean("is_synced", true)
             val linesArr = root.optJSONArray("lines") ?: return null
             val rawLines = mutableListOf<com.ayashii.kuro.data.lyrics.LyricLine>()
-            for (i in 0 until linesArr.length()) {
+            for (i in 0 until minOf(linesArr.length(), LrcParser.MAX_LYRIC_LINES)) {
                 val obj = linesArr.getJSONObject(i)
                 val timeMs = obj.getLong("time_ms")
-                val text = obj.getString("text")
+                val text = obj.getString("text").take(LrcParser.MAX_LYRIC_TEXT_LENGTH)
                 val endMs = if (obj.has("end_time_ms") && !obj.isNull("end_time_ms")) obj.getLong("end_time_ms") else null
                 rawLines.add(com.ayashii.kuro.data.lyrics.LyricLine(timeMs, text, endTimeMs = endMs))
             }
@@ -338,12 +420,17 @@ object KuroNativeCore {
                 lines = lines,
                 isSynced = isSynced
             )
+        } catch (_: StackOverflowError) {
+            null
         } catch (_: Exception) {
             null
         }
     }
 
     private fun fallbackParseLiriqo(rawJson: String, durationMs: Long): String {
+        if (JsonGuard.depthExceeds(rawJson, MAX_JSON_DEPTH) ||
+            JsonGuard.nodeCountExceeds(rawJson, MAX_LIRIQO_JSON_NODES)
+        ) return ""
         return try {
             val root = JSONObject(rawJson)
             val tracks = root.optJSONArray("tracks") ?: return ""
@@ -365,17 +452,19 @@ object KuroNativeCore {
             var bestScore = -1
             var bestItems: List<JSONObject> = emptyList()
 
-            for (i in 0 until tracks.length()) {
+            /* Finding 40: examine at most the Rust parser's 32 tracks. */
+            for (i in 0 until minOf(tracks.length(), MAX_LIRIQO_TRACKS_EXAMINED)) {
                 val t = tracks.optJSONObject(i) ?: continue
-                val provider = t.optString("provider", "liriqo")
+                val provider = t.optString("provider", "liriqo").take(64)
                 val pRank = ranks.indexOf(provider).let { if (it >= 0) it else 99 }
-                val syncLevel = t.optString("syncLevel", "")
+                val syncLevel = t.optString("syncLevel", "").take(32)
                 val isWordOrSyllable = syncLevel == "syllable" || syncLevel == "word"
 
                 val timed = t.optJSONArray("timed")
                 if (timed != null && timed.length() > 0) {
                     val items = mutableListOf<JSONObject>()
-                    for (j in 0 until timed.length()) {
+                    for (j in 0 until minOf(timed.length(), MAX_LIRIQO_ENTRIES_EXAMINED)) {
+                        if (items.size >= LrcParser.MAX_LYRIC_LINES) break
                         val line = timed.optJSONObject(j) ?: continue
                         if (line.optBoolean("isInstrumental", false) || line.optBoolean("isCue", false)) continue
                         val rawText = line.optString("text", "").trim()
@@ -408,7 +497,10 @@ object KuroNativeCore {
                 val lrc = t.optString("lrc", "")
                 if (lrc.isNotBlank()) {
                     val items = mutableListOf<JSONObject>()
-                    for (rawLine in lrc.lines()) {
+                    var examinedLrcLines = 0
+                    for (rawLine in lrc.lineSequence()) {
+                        if (items.size >= LrcParser.MAX_LYRIC_LINES) break
+                        if (++examinedLrcLines > MAX_LIRIQO_ENTRIES_EXAMINED) break
                         val trimmed = rawLine.trim()
                         if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
                             val unwrapped = LrcParser.unwrapNetEaseJsonText(trimmed)
@@ -450,7 +542,10 @@ object KuroNativeCore {
                 val plain = t.optString("plain", "")
                 if (plain.isNotBlank()) {
                     val items = mutableListOf<JSONObject>()
-                    for (line in plain.lines()) {
+                    var examinedPlainLines = 0
+                    for (line in plain.lineSequence()) {
+                        if (items.size >= LrcParser.MAX_LYRIC_LINES) break
+                        if (++examinedPlainLines > MAX_LIRIQO_ENTRIES_EXAMINED) break
                         val cleanText = LrcParser.sanitizeLyricText(line) ?: continue
                         val item = JSONObject()
                         item.put("time_ms", 0L)
@@ -478,6 +573,10 @@ object KuroNativeCore {
             resultObj.put("lines", linesArr)
             resultObj.toString()
         } catch (_: Exception) {
+            ""
+        } catch (_: StackOverflowError) {
+            /* Defense in depth behind the depth scan: a parse failure,
+               never a process crash. */
             ""
         }
     }

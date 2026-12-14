@@ -19,12 +19,12 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.FileProvider
 import com.ayashii.kuro.BuildConfig
 import com.ayashii.kuro.R
+import com.ayashii.kuro.data.JsonGuard
 import com.ayashii.kuro.data.remote.readStringCapped
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.TimeUnit
 
@@ -64,6 +64,22 @@ class UpdateManager private constructor(private val context: Context) {
         private const val NOTIFICATION_ID_UPDATE = 2002
         private const val GITHUB_RELEASES_API_URL = "https://api.github.com/repos/ayashiiiyo/kuro/releases/latest"
         private const val MAX_RELEASE_JSON_BYTES = 2L * 1024L * 1024L
+        /* JsonGuard node budget for the release JSON, checked before
+           org.json materializes the DOM: the 2MB byte cap alone still
+           allows ~650k empty objects (tens of MB of JSONObject/HashMap).
+           Half the old { [ , : structural-token budget (nodes run at
+           roughly half the token count, and an empty-object flood
+           costs 2 of those tokens per node, so the flood bound is
+           unchanged); a real latest-release payload is a few hundred
+           nodes. */
+        private const val MAX_RELEASE_JSON_NODES = 10_000
+        /* Asset scan cap: a release ships a handful of APKs. */
+        private const val MAX_RELEASE_ASSETS = 64
+        /* Private dir (filesDir) holding the verified APK until install. */
+        private const val PRIVATE_UPDATE_DIR = "updates"
+        /* Kuro APKs are ~5MB; this only stops a swapped/compromised
+           download from filling internal storage during the copy. */
+        private const val MAX_UPDATE_APK_BYTES = 128L * 1024L * 1024L
 
         @Volatile
         private var instance: UpdateManager? = null
@@ -138,7 +154,17 @@ class UpdateManager private constructor(private val context: Context) {
                 recordCheckFailure(prefs, now)
                 return@withContext null
             }
-            val json = JSONObject(bodyString)
+            /* Node cap first, then JsonGuard's depth scan + parse (which
+               also absorbs StackOverflowError): neither a deeply nested
+               nor a node-flooded body may reach the org.json DOM. */
+            val json = if (JsonGuard.nodeCountExceeds(bodyString, MAX_RELEASE_JSON_NODES)) {
+                null
+            } else {
+                JsonGuard.parseObjectOrNull(bodyString)
+            } ?: run {
+                recordCheckFailure(prefs, now)
+                return@withContext null
+            }
             val tagName = json.optString("tag_name", "").trim().removePrefix("v").removePrefix("V").trim()
             val releaseNotes = json.optString("body", "").trim()
 
@@ -156,13 +182,14 @@ class UpdateManager private constructor(private val context: Context) {
             val currentVersion = BuildConfig.VERSION_NAME
             if (isNewerVersion(currentVersion, tagName)) {
                 val assets = json.optJSONArray("assets") ?: return@withContext null
+                val assetCount = minOf(assets.length(), MAX_RELEASE_ASSETS)
                 val supportedAbis = resolveDeviceSupportedAbis()
                 var downloadUrl: String? = null
                 var fileName: String? = null
 
                 for (abi in supportedAbis) {
-                    for (i in 0 until assets.length()) {
-                        val asset = assets.getJSONObject(i)
+                    for (i in 0 until assetCount) {
+                        val asset = assets.optJSONObject(i) ?: continue
                         val name = asset.optString("name", "")
                         if (name.endsWith(".apk", ignoreCase = true) &&
                             !name.contains("debug", ignoreCase = true) &&
@@ -177,8 +204,8 @@ class UpdateManager private constructor(private val context: Context) {
                 }
 
                 if (downloadUrl == null) {
-                    for (i in 0 until assets.length()) {
-                        val asset = assets.getJSONObject(i)
+                    for (i in 0 until assetCount) {
+                        val asset = assets.optJSONObject(i) ?: continue
                         val name = asset.optString("name", "")
                         if (name.endsWith(".apk", ignoreCase = true) &&
                             !name.contains("debug", ignoreCase = true) &&
@@ -214,6 +241,11 @@ class UpdateManager private constructor(private val context: Context) {
                 clearCachedUpdate(prefs)
             }
         } catch (e: Exception) {
+            Log.e(TAG, "Error checking for update: ${e.message}")
+            recordCheckFailure(prefs, now)
+        } catch (e: StackOverflowError) {
+            /* Defense in depth; JsonGuard should reject deep nesting
+               before the parser ever recurses. */
             Log.e(TAG, "Error checking for update: ${e.message}")
             recordCheckFailure(prefs, now)
         }
@@ -354,11 +386,25 @@ class UpdateManager private constructor(private val context: Context) {
                         showDownloadFailedNotification()
                         return
                     }
+                    /* DownloadManager can only write external storage,
+                       where another app with legacy/all-files access
+                       could swap the verified APK before the install
+                       notification is tapped. Move it into private
+                       app storage and re-verify the copy there: a swap
+                       before/during the copy fails that re-check, and
+                       afterwards only this app's UID can write the
+                       file the notification points at. */
+                    val privateFile = moveVerifiedApkToPrivateStorage(destinationFile)
+                    if (privateFile == null) {
+                        Log.e(TAG, "Could not stage verified APK in private storage; discarding")
+                        showDownloadFailedNotification()
+                        return
+                    }
                     if (hasInstallPermission()) {
-                        showInstallNotification(updateInfo, destinationFile)
-                        if (isAppForeground()) installApk(destinationFile)
+                        showInstallNotification(updateInfo, privateFile)
+                        if (isAppForeground()) installApk(privateFile)
                     } else {
-                        showInstallPermissionNotification(destinationFile)
+                        showInstallPermissionNotification()
                     }
                 } catch (e: Exception) {
                     Log.e(TAG, "Failed to launch installer/notification: ${e.message}")
@@ -434,13 +480,72 @@ class UpdateManager private constructor(private val context: Context) {
             name.none { it == '/' || it == '\\' || it < ' ' } &&
             !name.contains("..")
 
+    /* Copies the verified download into filesDir/updates (private to
+       this app), re-verifies package/signer/versionCode on the copy,
+       and deletes the external original. Returns the private file, or
+       null after discarding both copies on any failure. The dedicated
+       dir is cleared first so a superseded pending APK cannot linger. */
+    private fun moveVerifiedApkToPrivateStorage(source: File): File? {
+        val dir = File(context.filesDir, PRIVATE_UPDATE_DIR)
+        val staged = File(dir, source.name + ".part")
+        val target = File(dir, source.name)
+        return try {
+            if (source.length() > MAX_UPDATE_APK_BYTES) return null
+            if (!dir.exists() && !dir.mkdirs()) return null
+            dir.listFiles()?.forEach { runCatching { it.delete() } }
+            var copied = 0L
+            source.inputStream().use { input ->
+                staged.outputStream().use { output ->
+                    val buffer = ByteArray(64 * 1024)
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read < 0) break
+                        copied += read
+                        if (copied > MAX_UPDATE_APK_BYTES) {
+                            throw java.io.IOException("Update APK exceeds size cap")
+                        }
+                        output.write(buffer, 0, read)
+                    }
+                }
+            }
+            if (copied <= 0L || !staged.renameTo(target)) {
+                runCatching { staged.delete() }
+                return null
+            }
+            if (!isVerifiedUpdateApk(target)) {
+                Log.e(TAG, "Staged APK failed package/signer verification; discarding")
+                runCatching { target.delete() }
+                return null
+            }
+            target
+        } catch (e: Exception) {
+            Log.e(TAG, "Staging update APK failed: ${e.message}")
+            runCatching { staged.delete() }
+            runCatching { target.delete() }
+            null
+        } finally {
+            /* The external copy must not remain as a swappable twin,
+               whether staging succeeded or not. */
+            runCatching { source.delete() }
+        }
+    }
+
+    private fun isInPrivateUpdateDir(file: File): Boolean = try {
+        val dir = File(context.filesDir, PRIVATE_UPDATE_DIR).canonicalPath
+        file.canonicalPath.startsWith(dir + File.separator)
+    } catch (_: Exception) {
+        false
+    }
+
     /* A downloaded APK is only offered for install when it is this app,
        signed with exactly the installed app's certificate(s), and not a
-       downgrade. This runs before the install prompt/notification and
-       again in installApk, so a swapped or compromised release asset
-       cannot ride the update flow into the installer. Note debug builds
-       (applicationId suffix + debug signer) will reject release APKs,
-       which is the intended behavior. */
+       downgrade. This runs after download, again on the private-storage
+       copy, and again in createInstallIntent before any install intent
+       (direct or notification PendingIntent) is built, so a swapped or
+       compromised release asset cannot ride the update flow into the
+       installer. Note debug builds (applicationId suffix + debug
+       signer) will reject release APKs, which is the intended
+       behavior. */
     private fun isVerifiedUpdateApk(file: File): Boolean {
         return try {
             val pm = context.packageManager
@@ -528,10 +633,17 @@ class UpdateManager private constructor(private val context: Context) {
 
     private fun showInstallNotification(updateInfo: UpdateInfo, file: File) {
         val notificationManager = ensureChannel() ?: return
+        /* createInstallIntent re-verifies the private APK; the file
+           then sits in app-private storage, so it cannot be swapped
+           between this check and the notification tap. */
+        val installIntent = createInstallIntent(file) ?: run {
+            showDownloadFailedNotification()
+            return
+        }
         val pendingIntent = PendingIntent.getActivity(
             context,
             NOTIFICATION_ID_UPDATE,
-            createInstallIntent(file),
+            installIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
@@ -554,14 +666,11 @@ class UpdateManager private constructor(private val context: Context) {
     }
 
     /** Android 8+ requires per-app permission before the package installer can be launched. */
-    private fun showInstallPermissionNotification(file: File) {
+    private fun showInstallPermissionNotification() {
         val notificationManager = ensureChannel() ?: return
-        val installPendingIntent = PendingIntent.getActivity(
-            context,
-            NOTIFICATION_ID_UPDATE,
-            createInstallIntent(file),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
+        /* No install PendingIntent is built here: without the install
+           permission it could not run, and the verified APK waits in
+           private storage (see moveVerifiedApkToPrivateStorage). */
         val settingsIntent = Intent(
             Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
             Uri.parse("package:${context.packageName}")
@@ -606,9 +715,21 @@ class UpdateManager private constructor(private val context: Context) {
         notificationManager.notify(NOTIFICATION_ID_UPDATE, notification)
     }
 
-    private fun createInstallIntent(file: File): Intent {
-        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
-
+    /* The only place an install intent is built. Re-verifies package,
+       signer, and versionCode immediately beforehand and refuses any
+       file outside the private update dir, so no caller can hand the
+       installer an unverified or externally writable APK. */
+    private fun createInstallIntent(file: File): Intent? {
+        if (!file.exists() || !isInPrivateUpdateDir(file) || !isVerifiedUpdateApk(file)) {
+            Log.e(TAG, "Refusing install intent for unverified or non-private APK")
+            return null
+        }
+        val uri = try {
+            FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        } catch (e: Exception) {
+            Log.e(TAG, "No FileProvider path for staged APK: ${e.message}")
+            return null
+        }
         return Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(uri, "application/vnd.android.package-archive")
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
@@ -617,9 +738,9 @@ class UpdateManager private constructor(private val context: Context) {
     }
 
     private fun installApk(file: File) {
-        if (!file.exists() || !isVerifiedUpdateApk(file)) return
+        val intent = createInstallIntent(file) ?: return
         try {
-            context.startActivity(createInstallIntent(file))
+            context.startActivity(intent)
         } catch (e: Exception) {
             Log.w(TAG, "Direct install prompt unavailable: ${e.message}")
         }

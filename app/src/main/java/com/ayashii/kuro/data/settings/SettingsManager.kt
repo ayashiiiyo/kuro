@@ -379,7 +379,7 @@ class SettingsManager private constructor(private val context: Context) {
     /* Efficiency #10: every cache directory the app creates, in one
        place so size and clear can never drift apart again. This now
        includes exo_stream_cache (the largest, up to 128 MB) and the
-       current lyrics_cache_v9 plus all older lyrics versions, which
+       current lyrics_cache_v10 plus all older lyrics versions, which
        the old lists missed. http_cache/image_cache are owned by
        OkHttp/Coil: they count toward size, but clearing goes through
        their own APIs below instead of deleting files under an open
@@ -387,6 +387,7 @@ class SettingsManager private constructor(private val context: Context) {
     private fun cacheDirs(includeManaged: Boolean): List<File> {
         val names = mutableListOf(
             "exo_stream_cache",
+            "lyrics_cache_v10",
             "lyrics_cache_v9",
             "lyrics_cache_v8",
             "lyrics_cache_v7",

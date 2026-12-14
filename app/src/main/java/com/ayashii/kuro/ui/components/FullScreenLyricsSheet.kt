@@ -8,6 +8,8 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateDpAsState
@@ -20,7 +22,9 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.animation.core.AnimationSpec
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
@@ -112,7 +116,9 @@ import com.ayashii.kuro.data.lyrics.LrcParser
 import com.ayashii.kuro.data.lyrics.LyricsData
 import com.ayashii.kuro.data.model.Track
 import com.ayashii.kuro.data.settings.SettingsManager
+import com.ayashii.kuro.ui.motion.KuroMotion
 import com.ayashii.kuro.ui.motion.rememberKuroHaptics
+import com.ayashii.kuro.ui.motion.rememberReduceMotion
 import com.ayashii.kuro.ui.theme.Typography
 import com.ayashii.kuro.ui.theme.ArtworkBucket
 import com.ayashii.kuro.ui.theme.artworkUrl
@@ -134,14 +140,18 @@ private const val TRANSLATION_FONT_SP = 16f
 
 private val APPROX_LINE_BLOCK = 72.dp
 
-/* Opacity ladder (Spotify style): everything stays readable, the line being sung pops.*/
+/* Opacity ladder (Spotify style): everything stays readable, the line being sung pops.
+   Tangga bertingkat per jarak supaya fokus terasa bergeser pelan mengikuti
+   lagu, bukan lompat biner aktif/nonaktif. Hanya baris yang tangganya
+   berubah (aktif lama/baru + tetangganya) yang beranimasi. */
 private const val ALPHA_ACTIVE = 1f
+private const val ALPHA_NEXT = 0.62f
 private const val ALPHA_UPCOMING = 0.5f
+private const val ALPHA_PREVIOUS = 0.42f
 private const val ALPHA_SUNG = 0.3f
-private const val SCALE_INACTIVE = 0.94f
+private const val SCALE_NEAR = 0.97f
+private const val SCALE_FAR = 0.94f
 private const val ALPHA_UNSYNCED = 0.95f
-
-private const val LINE_FADE_MS = 300
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -158,6 +168,9 @@ fun FullScreenLyricsSheet(
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
     val haptics = rememberKuroHaptics()
+    /* Sekali di level sheet (helper mendaftarkan ContentObserver),
+       lalu dioper sebagai Boolean ke tiap baris lirik. */
+    val reduceMotion = rememberReduceMotion()
     /* Solid, saturated album colour with white text on top (like Spotify's lyrics view).
        Light covers are darkened so white lyrics always have enough contrast.
        Satu animasi saja: rememberDynamicDominantColor sudah men-tween
@@ -167,7 +180,10 @@ fun FullScreenLyricsSheet(
        seluruh sheet per frame (audit efisiensi #2). Animatable 700ms
        kedua yang mengejar tiap frame tween pertama (tween berlapis,
        warna terasa lambat/berhenti dua kali) sudah dihilangkan. */
-    val dominantColorState = rememberDynamicDominantColor(track.artworkUrl(ArtworkBucket.SMALL))
+    val dominantColorState = rememberDynamicDominantColor(
+        track.artworkUrl(ArtworkBucket.SMALL),
+        reduceMotion = reduceMotion
+    )
     val screenColorState = remember(dominantColorState) {
         derivedStateOf {
             val dominantColor = dominantColorState.value
@@ -213,12 +229,19 @@ fun FullScreenLyricsSheet(
     var isDismissRequested by remember { mutableStateOf(false) }
     val latestOnDismiss by rememberUpdatedState(onDismiss)
 
-    val settledDragY by animateFloatAsState(
-        targetValue = dragOffsetY,
-        animationSpec = spring(
+    /* Drag sheet mengikuti jari 1:1; hanya spring settle setelah lepas
+       yang digate reduce motion. */
+    val settledDragSpec: AnimationSpec<Float> = if (reduceMotion) {
+        snap()
+    } else {
+        spring(
             dampingRatio = Spring.DampingRatioNoBouncy,
             stiffness = Spring.StiffnessMedium
-        ),
+        )
+    }
+    val settledDragY by animateFloatAsState(
+        targetValue = dragOffsetY,
+        animationSpec = settledDragSpec,
         label = "lyrics_drag_offset"
     )
     val animatedDragY = if (isDraggingSheet || isDismissingSheet) dragOffsetY else settledDragY
@@ -287,7 +310,13 @@ fun FullScreenLyricsSheet(
     var sheetTopPx by remember { mutableFloatStateOf(0f) }
     var viewportTopPx by remember { mutableFloatStateOf(0f) }
 
-    LaunchedEffect(activeIndex, autoScrollResumeTick, isDismissRequested, lyricsViewportPx) {
+    LaunchedEffect(
+        activeIndex,
+        autoScrollResumeTick,
+        isDismissRequested,
+        lyricsViewportPx,
+        reduceMotion
+    ) {
         if (activeIndex < 0 || isDismissRequested || lyricsViewportPx <= 0) return@LaunchedEffect
         val userPaused = lastUserScrollAtMs != 0L &&
             SystemClock.elapsedRealtime() - lastUserScrollAtMs < MANUAL_SCROLL_PAUSE_MS
@@ -300,6 +329,13 @@ fun FullScreenLyricsSheet(
         try {
             /* +1: item 0 of the list is the intro-dots spacer, lyric lines start at 1.*/
             val itemIndex = activeIndex + 1
+            if (reduceMotion) {
+                /* Reduce motion: baris aktif langsung diposisikan di
+                   titik landing yang sama, tanpa auto-scroll beranimasi.
+                   Scroll manual tetap mengikuti jari. */
+                listState.scrollToItem(itemIndex, -centerOffset)
+                return@LaunchedEffect
+            }
             val distance = itemIndex - listState.firstVisibleItemIndex
             if (distance > 12 || distance < -4) {
                 listState.scrollToItem((itemIndex - 4).coerceAtLeast(0))
@@ -542,7 +578,8 @@ fun FullScreenLyricsSheet(
                         ) {
                             item(key = "intro_dots") {
                                 IntroDots(
-                                    visible = sanitizedLyrics.isSynced && activeIndex < 0
+                                    visible = sanitizedLyrics.isSynced && activeIndex < 0,
+                                    reduceMotion = reduceMotion
                                 )
                             }
                             itemsIndexed(
@@ -554,6 +591,7 @@ fun FullScreenLyricsSheet(
                                     distance = if (activeIndex < 0) Int.MAX_VALUE else index - activeIndex,
                                     isSynced = sanitizedLyrics.isSynced,
                                     showTranslation = showTranslation,
+                                    reduceMotion = reduceMotion,
                                     onClick = {
                                         haptics.tick()
                                         viewModel.seekTo(line.timeMs)
@@ -624,6 +662,7 @@ fun FullScreenLyricsSheet(
                         )
                     },
                     isActive = false,
+                    reduceMotion = reduceMotion,
                     onClick = {
                         try {
                             val shareText = if (sanitizedLyrics != null && sanitizedLyrics.lines.isNotEmpty()) {
@@ -654,6 +693,7 @@ fun FullScreenLyricsSheet(
                         )
                     },
                     isActive = showTranslation,
+                    reduceMotion = reduceMotion,
                     onClick = {
                         showTranslation = !showTranslation
                         settingsManager.setAutoTranslate(showTranslation)
@@ -670,13 +710,22 @@ fun FullScreenLyricsSheet(
                 )
                 AnimatedVisibility(
                     visible = showTranslation,
-                    enter = fadeIn(tween(200)) + expandHorizontally(tween(300)),
-                    exit = fadeOut(tween(150)) + shrinkHorizontally(tween(200))
+                    enter = if (reduceMotion) {
+                        EnterTransition.None
+                    } else {
+                        fadeIn(tween(200)) + expandHorizontally(tween(300))
+                    },
+                    exit = if (reduceMotion) {
+                        ExitTransition.None
+                    } else {
+                        fadeOut(tween(150)) + shrinkHorizontally(tween(200))
+                    }
                 ) {
                     ActionChip(
                         label = currentLyricsLanguage.displayName.substringBefore(" ("),
                         icon = null,
                         isActive = false,
+                        reduceMotion = reduceMotion,
                         onClick = { showLangPickerDialog = true }
                     )
                 }
@@ -689,7 +738,8 @@ fun FullScreenLyricsSheet(
                 isLoadingTrack = isLoadingTrack,
                 onPlayPauseClick = onPlayPauseClick,
                 onPreviousClick = { viewModel.skipPrevious() },
-                onNextClick = { viewModel.skipNext() }
+                onNextClick = { viewModel.skipNext() },
+                reduceMotion = reduceMotion
             )
         }
     }
@@ -782,28 +832,46 @@ private fun LyricRow(
     distance: Int,
     isSynced: Boolean,
     showTranslation: Boolean,
+    reduceMotion: Boolean,
     onClick: () -> Unit
 ) {
     val isActive = isSynced && distance == 0
 
-    /* distance == Int.MAX_VALUE means "nothing sung yet" (intro / instrumental gap):*/
-    /* treat every line as upcoming so the screen never goes dark.*/
+    /* distance == Int.MAX_VALUE means "nothing sung yet" (intro / instrumental gap):
+       treat every line as upcoming so the screen never goes dark. */
     val targetAlpha = when {
         !isSynced -> ALPHA_UNSYNCED
         isActive -> ALPHA_ACTIVE
-        distance > 0 -> ALPHA_UPCOMING
+        distance == Int.MAX_VALUE -> ALPHA_NEXT
+        distance == 1 -> ALPHA_NEXT
+        distance > 1 -> ALPHA_UPCOMING
+        distance == -1 -> ALPHA_PREVIOUS
         else -> ALPHA_SUNG
     }
+    /* Scale lewat graphicsLayer saja (bukan fontSize): tidak ada relayout
+       baris lain saat baris aktif membesar. */
+    val targetScale = when {
+        !isSynced || isActive -> 1f
+        distance == Int.MAX_VALUE || distance == 1 || distance == -1 -> SCALE_NEAR
+        else -> SCALE_FAR
+    }
 
-    val lineAlpha by animateFloatAsState(
+    /* Reduce motion: snap ke target, tanpa fade/scale bertahap.
+       State dibaca hanya di fase layer di bawah, jadi animasi baris ini
+       tidak me-recompose teksnya per frame; baris yang targetnya tidak
+       berubah tidak beranimasi sama sekali. */
+    val alphaSpec: AnimationSpec<Float> =
+        if (reduceMotion) snap() else KuroMotion.slowEffects()
+    val scaleSpec: AnimationSpec<Float> =
+        if (reduceMotion) snap() else KuroMotion.spatialSpring()
+    val lineAlphaState = animateFloatAsState(
         targetValue = targetAlpha,
-        animationSpec = tween(LINE_FADE_MS, easing = FastOutSlowInEasing),
+        animationSpec = alphaSpec,
         label = "lyrics_line_alpha"
     )
-
-    val lineScale by animateFloatAsState(
-        targetValue = if (isActive || !isSynced) 1f else SCALE_INACTIVE,
-        animationSpec = spring(dampingRatio = 0.78f, stiffness = 260f),
+    val lineScaleState = animateFloatAsState(
+        targetValue = targetScale,
+        animationSpec = scaleSpec,
         label = "lyrics_line_scale"
     )
 
@@ -817,6 +885,7 @@ private fun LyricRow(
         ) { onClick() }
         .padding(horizontal = 16.dp, vertical = 9.dp)
         .graphicsLayer {
+            val lineScale = lineScaleState.value
             scaleX = lineScale
             scaleY = lineScale
             transformOrigin = TransformOrigin(0f, 0.5f)
@@ -835,7 +904,7 @@ private fun LyricRow(
             textAlign = TextAlign.Start,
             modifier = Modifier
                 .fillMaxWidth()
-                .graphicsLayer { alpha = lineAlpha }
+                .graphicsLayer { alpha = lineAlphaState.value }
         )
         if (showTranslation && !line.translation.isNullOrBlank()) {
             Text(
@@ -848,7 +917,9 @@ private fun LyricRow(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(top = 4.dp)
-                    .graphicsLayer { alpha = (lineAlpha * 0.85f).coerceAtLeast(0.3f) }
+                    .graphicsLayer {
+                        alpha = (lineAlphaState.value * 0.85f).coerceAtLeast(0.3f)
+                    }
             )
         }
     }
@@ -859,16 +930,19 @@ private fun ActionChip(
     label: String,
     icon: (@Composable () -> Unit)?,
     isActive: Boolean,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    reduceMotion: Boolean = false
 ) {
+    val chipColorSpec: AnimationSpec<Color> =
+        if (reduceMotion) snap() else tween(200)
     val bg by animateColorAsState(
         targetValue = if (isActive) Color.White else Color.White.copy(alpha = 0.16f),
-        animationSpec = tween(200),
+        animationSpec = chipColorSpec,
         label = "chip_bg"
     )
     val fg by animateColorAsState(
         targetValue = if (isActive) Color.Black else Color.White,
-        animationSpec = tween(200),
+        animationSpec = chipColorSpec,
         label = "chip_fg"
     )
     Row(
@@ -903,7 +977,8 @@ private fun LyricsSeekBar(
     progress: Float,
     onScrub: (Float?) -> Unit,
     onSeek: (Float) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    reduceMotion: Boolean = false
 ) {
     val density = LocalDensity.current
     val latestOnScrub by rememberUpdatedState(onScrub)
@@ -912,9 +987,12 @@ private fun LyricsSeekBar(
     var scrub by remember { mutableStateOf<Float?>(null) }
 
     val shown = (scrub ?: progress).coerceIn(0f, 1f)
+    /* Scrub mengikuti jari; hanya tumbuhnya thumb yang digate. */
+    val thumbSizeSpec: AnimationSpec<androidx.compose.ui.unit.Dp> =
+        if (reduceMotion) snap() else tween(150)
     val thumbSize by animateDpAsState(
         targetValue = if (scrub != null) 16.dp else 12.dp,
-        animationSpec = tween(150),
+        animationSpec = thumbSizeSpec,
         label = "seek_thumb"
     )
     val thumbPx = with(density) { thumbSize.toPx() }
@@ -989,7 +1067,8 @@ private fun LyricsBottomControls(
     isLoadingTrack: Boolean,
     onPlayPauseClick: () -> Unit,
     onPreviousClick: () -> Unit,
-    onNextClick: () -> Unit
+    onNextClick: () -> Unit,
+    reduceMotion: Boolean = false
 ) {
     val currentPositionMs by viewModel.playbackPosition.collectAsState()
     val durationMs by viewModel.duration.collectAsState()
@@ -1009,7 +1088,8 @@ private fun LyricsBottomControls(
         LyricsSeekBar(
             progress = progress,
             onScrub = { scrubProgress = it },
-            onSeek = { f -> viewModel.seekTo((f * effectiveDuration).toLong()) }
+            onSeek = { f -> viewModel.seekTo((f * effectiveDuration).toLong()) },
+            reduceMotion = reduceMotion
         )
 
         Row(
@@ -1100,10 +1180,12 @@ private fun formatMs(ms: Long): String {
  * the list never jumps when the dots appear or disappear.
  */
 @Composable
-private fun IntroDots(visible: Boolean) {
+private fun IntroDots(visible: Boolean, reduceMotion: Boolean) {
+    val dotsAlphaSpec: AnimationSpec<Float> =
+        if (reduceMotion) snap() else KuroMotion.slowEffects()
     val dotsAlpha by animateFloatAsState(
         targetValue = if (visible) 1f else 0f,
-        animationSpec = tween(300),
+        animationSpec = dotsAlphaSpec,
         label = "intro_dots_alpha"
     )
     /* Transisi tak hingga hanya hidup selagi titik terlihat (atau sedang
@@ -1115,6 +1197,28 @@ private fun IntroDots(visible: Boolean) {
                 .fillMaxWidth()
                 .height(40.dp)
         )
+        return
+    }
+    /* Reduce motion: titik statis, tanpa denyut tak hingga. */
+    if (reduceMotion) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(40.dp)
+                .padding(horizontal = 16.dp)
+                .graphicsLayer { alpha = dotsAlpha * 0.8f },
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            repeat(3) {
+                Box(
+                    modifier = Modifier
+                        .size(10.dp)
+                        .clip(CircleShape)
+                        .background(Color.White)
+                )
+            }
+        }
         return
     }
     val transition = rememberInfiniteTransition(label = "intro_dots")

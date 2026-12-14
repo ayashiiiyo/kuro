@@ -1,11 +1,17 @@
 package com.ayashii.kuro.ui.motion
 
 import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import android.os.Build
 import androidx.compose.animation.core.SpringSpec
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.interaction.InteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.composed
+import androidx.compose.ui.graphics.graphicsLayer
 import com.ayashii.kuro.ui.motion.KuroFlowEngine.kuroCascadeSection
 import com.ayashii.kuro.ui.motion.KuroFlowEngine.kuroFlowPagerTransition
 
@@ -51,6 +57,14 @@ object KuroMotion {
     /** Warna/alpha lambat: background ambien, gradient fullscreen. */
     fun <T> slowEffects(): androidx.compose.animation.core.TweenSpec<T> = tween(300)
 
+    /** Crossfade artwork FullPlayer saat ganti lagu (250-300 ms). */
+    fun <T> artworkCrossfade(): androidx.compose.animation.core.TweenSpec<T> =
+        tween(280, easing = emphasized)
+
+    /** Judul/artis geser naik tipis + fade saat ganti lagu (200-250 ms). */
+    fun <T> trackTitleEffects(): androidx.compose.animation.core.TweenSpec<T> =
+        tween(240, easing = emphasized)
+
     /* ---------- Easing ----------*/
 
     /** Emphasized easing M3: masuk decelerate tajam, keluar accelerate halus. */
@@ -86,4 +100,33 @@ object KuroMotion {
         stage: Int,
         pageOffsetProvider: () -> Float
     ): Modifier = this.kuroCascadeSection(stage = stage, pageOffsetProvider = pageOffsetProvider)
+}
+
+/**
+ * Press-scale membal kecil untuk tombol play/pause (FullPlayer & MiniPlayer).
+ *
+ * State pressed dibaca di scope [composed] dan nilai animasi dibaca di dalam
+ * lambda [graphicsLayer] (fase draw), jadi animasi per-frame tidak
+ * me-recompose layar induk — hanya layer tombolnya yang berubah.
+ * [reduceMotion] true -> modifier dikembalikan apa adanya, tanpa scale.
+ */
+fun Modifier.kuroPressScale(
+    interactionSource: InteractionSource,
+    pressedScale: Float = 0.94f,
+    reduceMotion: Boolean = false
+): Modifier {
+    if (reduceMotion) return this
+    return composed {
+        val isPressed by interactionSource.collectIsPressedAsState()
+        val scaleState = animateFloatAsState(
+            targetValue = if (isPressed) pressedScale else 1f,
+            animationSpec = KuroMotion.fastSpring(),
+            label = "kuro_press_scale"
+        )
+        graphicsLayer {
+            val pressScale = scaleState.value
+            scaleX = pressScale
+            scaleY = pressScale
+        }
+    }
 }

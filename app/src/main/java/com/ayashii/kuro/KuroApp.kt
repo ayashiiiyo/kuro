@@ -15,9 +15,62 @@ import coil.request.CachePolicy
 import com.ayashii.kuro.data.auth.AuthManager
 import com.ayashii.kuro.data.model.ArtworkUrls
 import com.ayashii.kuro.data.remote.KuroDownloader
+import okhttp3.MediaType
+import okhttp3.ResponseBody
+import okio.Buffer
+import okio.BufferedSource
+import okio.ForwardingSource
+import okio.buffer
 import org.schabi.newpipe.extractor.NewPipe
 import java.io.IOException
 import java.util.Locale
+import java.util.concurrent.TimeUnit
+
+/* Run-2 findings 31/58: batas total satu fetch artwork (termasuk
+   redirect dan slow-drip yang tidak pernah memicu read timeout) dan
+   batas byte body respons. 4 MiB jauh di atas artwork normal terbesar
+   yang dimuat loader ini (varian 640-1080px / maxresdefault umumnya
+   ratusan KB), tapi respons raksasa dari host allowlist tidak lagi
+   diunduh tanpa batas hanya untuk probe warna 32x32 atau tile. */
+private const val ARTWORK_CALL_TIMEOUT_SECONDS = 30L
+private const val MAX_ARTWORK_RESPONSE_BYTES = 4L * 1024L * 1024L
+
+/* Body respons dengan cap byte keras saat dibaca: Content-Length
+   yang berbohong / chunked tanpa panjang tetap berhenti di cap,
+   bukan hanya yang mengaku besar di header. Dipasang di application
+   interceptor, jadi byte yang dihitung adalah byte setelah
+   dekompresi gzip OkHttp. */
+private class CappedResponseBody(
+    private val delegate: ResponseBody,
+    private val maxBytes: Long
+) : ResponseBody() {
+    private val cappedSource: BufferedSource = object : ForwardingSource(delegate.source()) {
+        var total = 0L
+
+        override fun read(sink: Buffer, byteCount: Long): Long {
+            if (total > maxBytes) {
+                throw IOException("Artwork response exceeds $maxBytes bytes")
+            }
+            /* Baca paling banyak satu byte melewati cap supaya
+               kelebihan terdeteksi tanpa menampung chunk raksasa. */
+            val allowed = minOf(byteCount, maxBytes - total + 1)
+            val read = super.read(sink, allowed)
+            if (read != -1L) {
+                total += read
+                if (total > maxBytes) {
+                    throw IOException("Artwork response exceeds $maxBytes bytes")
+                }
+            }
+            return read
+        }
+    }.buffer()
+
+    override fun contentType(): MediaType? = delegate.contentType()
+
+    override fun contentLength(): Long = delegate.contentLength()
+
+    override fun source(): BufferedSource = cappedSource
+}
 
 class KuroApp : Application(), ImageLoaderFactory {
 
@@ -82,14 +135,28 @@ class KuroApp : Application(), ImageLoaderFactory {
         }
         val allowHardwareBitmaps = is64BitRuntime && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
         val imageHttpClient = com.ayashii.kuro.data.remote.HttpClientProvider.baseClient.newBuilder()
+            /* Run-2 finding 31: slow-drip yang terus mengirim byte di
+               dalam read timeout tidak lagi menahan koneksi/permit
+               ekstraksi selamanya; seluruh call (termasuk redirect)
+               punya tenggat total. */
+            .callTimeout(ARTWORK_CALL_TIMEOUT_SECONDS, TimeUnit.SECONDS)
             /* Findings 38/42/43/45/48: this loader only ever fetches
                artwork/avatars. A network interceptor runs again for every
                redirect hop, so an allowlisted host cannot bounce Coil to
                an arbitrary, private or loopback destination. Local
-               offline-thumbnail files never reach OkHttp. */
+               offline-thumbnail files never reach OkHttp.
+               Run-2 primitive F-097668f57c: redirect juga wajib lolos
+               validasi port/userinfo yang sama seperti URL awal di
+               ArtworkUrls (https, port 443, tanpa userinfo), bukan
+               hanya scheme/host. */
             .addNetworkInterceptor { chain ->
                 val url = chain.request().url
-                if (url.scheme != "https" || !ArtworkUrls.isAllowedRemoteArtworkHost(url.host)) {
+                if (url.scheme != "https" ||
+                    !ArtworkUrls.isAllowedRemoteArtworkHost(url.host) ||
+                    url.port != 443 ||
+                    url.username.isNotEmpty() ||
+                    url.password.isNotEmpty()
+                ) {
                     throw IOException("Blocked non-allowlisted artwork URL host: ${url.host}")
                 }
                 chain.proceed(chain.request())
@@ -101,7 +168,25 @@ class KuroApp : Application(), ImageLoaderFactory {
                         "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Mobile Safari/537.36"
                     )
                     .build()
-                chain.proceed(req)
+                val response = chain.proceed(req)
+                /* Run-2 findings 31/58: cap byte body final (setelah
+                   redirect + dekompresi). Header yang mengaku lebih
+                   besar dari cap langsung ditolak; body chunked /
+                   Content-Length bohong dihentikan CappedResponseBody
+                   saat dibaca Coil. */
+                val body = response.body
+                if (body == null) {
+                    response
+                } else if (body.contentLength() > MAX_ARTWORK_RESPONSE_BYTES) {
+                    response.close()
+                    throw IOException(
+                        "Artwork response exceeds $MAX_ARTWORK_RESPONSE_BYTES bytes"
+                    )
+                } else {
+                    response.newBuilder()
+                        .body(CappedResponseBody(body, MAX_ARTWORK_RESPONSE_BYTES))
+                        .build()
+                }
             }
             .build()
 

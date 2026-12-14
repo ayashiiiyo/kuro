@@ -6,6 +6,7 @@ import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.Call
 import okhttp3.ConnectionPool
+import okhttp3.HttpUrl
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.ResponseBody
@@ -80,31 +81,52 @@ suspend fun Call.executeCancellable(): okhttp3.Response =
         }
     }
 
+/* Strict URL shape shared by every per-hop allowlist check in this batch
+   (run-2 findings 16/42/45, thumbnail primitive): https on the standard
+   port with no userinfo. Host allowlists alone would still let a redirect
+   probe arbitrary ports on an allowlisted host or smuggle credentials in
+   the userinfo. OkHttp reports the default 443 for https URLs without an
+   explicit port, so legitimate URLs pass unchanged. */
+internal fun HttpUrl.hasStrictHttpsShape(): Boolean =
+    scheme == "https" && port == 443 && username.isEmpty() && password.isEmpty()
+
 object HttpClientProvider {
 
     /* Network interceptor (runs on every redirect hop, unlike an
        application interceptor) enforcing two credential rules:
-       1. A manually set Cookie header is not stripped by OkHttp on
-          cross-host redirects the way Authorization is, so strip Cookie /
-          Authorization / X-Goog-* whenever a hop leaves the https
-          youtube.com/google.com allowlist (including https->http
-          downgrades on a trusted host).
+       1. Run-2 finding 16: a request carrying credentials or account
+          identifiers (Cookie, Authorization, any X-Goog-* header such as
+          X-Goog-Visitor-Id / X-Goog-AuthUser / X-Goog-PageId, or an
+          AuthGenerationTag) must never leave the strict https
+          youtube.com/google.com allowlist. The previous strip-and-proceed
+          behaviour still leaked X-Goog-Visitor-Id, Referer/Origin and, on
+          a 307/308, the resent JSON body (visitorData, query,
+          onBehalfOfUser pageId) to the redirect target, so the hop is now
+          aborted outright instead of sanitised. This also covers
+          https->http downgrades and non-443/userinfo hops on trusted
+          hosts. Requests without those markers (stream/artwork/update/
+          lyrics fetches, which carry at most Origin/Referer/User-Agent)
+          are unaffected, so googlevideo playback keeps working.
        2. Set-Cookie headers are merged back into the stored session only
           for hops that actually carried the cookie to a trusted host,
           tagged with the issuing account generation. */
     private val credentialInterceptor = Interceptor { chain ->
-        var request = chain.request()
+        val request = chain.request()
         val carriesCookie = !request.header("Cookie").isNullOrBlank()
-        if (carriesCookie && !TrustedHosts.isAuthUrl(request.url)) {
-            request = request.newBuilder()
-                .removeHeader("Cookie")
-                .removeHeader("Authorization")
-                .removeHeader("X-Goog-AuthUser")
-                .removeHeader("X-Goog-PageId")
-                .build()
+        val carriesCredentials = carriesCookie ||
+            !request.header("Authorization").isNullOrBlank() ||
+            request.headers.names().any { it.startsWith("X-Goog-", ignoreCase = true) } ||
+            request.tag(AuthGenerationTag::class.java) != null
+        val url = request.url
+        val isStrictAuthUrl = url.hasStrictHttpsShape() && TrustedHosts.isAuthHost(url.host)
+        if (carriesCredentials && !isStrictAuthUrl) {
+            /* Host only in the message: the full URL may carry tokens. */
+            throw IOException(
+                "Blocked credentialed request to non-allowlisted host: ${url.host}"
+            )
         }
         val response = chain.proceed(request)
-        if (carriesCookie && TrustedHosts.isAuthUrl(request.url)) {
+        if (carriesCookie && isStrictAuthUrl) {
             val generation = request.tag(AuthGenerationTag::class.java)?.generation
             val setCookies = response.headers("Set-Cookie")
             if (generation != null && setCookies.isNotEmpty()) {
@@ -132,7 +154,8 @@ object HttpClientProvider {
 
     /* Authenticated InnerTube traffic. The credential rules live on
        baseClient so every derived client (extractor downloader, image
-       loader, playback, update check) inherits the redirect stripping;
+       loader, playback, update check) inherits the per-hop credential
+       abort;
        this alias stays for existing call sites. */
     val client: OkHttpClient by lazy { baseClient }
 }

@@ -4,7 +4,9 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.AnimationSpec
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -119,6 +121,7 @@ import com.ayashii.kuro.ui.theme.KuroSpacing
 import com.ayashii.kuro.ui.motion.KuroFlowEngine.kuroElasticPress
 import com.ayashii.kuro.ui.motion.KuroMotion as MotionTokens
 import com.ayashii.kuro.ui.motion.KuroMotion
+import com.ayashii.kuro.ui.motion.rememberReduceMotion
 import com.ayashii.kuro.ui.theme.PureBlack
 import com.ayashii.kuro.ui.theme.PureWhite
 import com.ayashii.kuro.ui.theme.Typography
@@ -197,6 +200,8 @@ fun HomeScreen(
     /* Hoisted once per screen: TrackItem rows receive this instead of each row*/
     /* re-reading two Settings.Global animation scales (see rememberReducedMotion).*/
     val reducedMotion = rememberReducedMotion()
+    /* Helper batch C untuk motion chip; sekali di level layar. */
+    val reduceMotion = rememberReduceMotion()
 
     var showProfileMenu by rememberSaveable { mutableStateOf(false) }
     var showLoginWebView by rememberSaveable { mutableStateOf(false) }
@@ -207,6 +212,12 @@ fun HomeScreen(
     var trackForOptions by remember { mutableStateOf<Track?>(null) }
 
     val haptic = LocalHapticFeedback.current
+    /* Flag stagger Home dihoist ke sini, di LUAR cabang kondisional
+       Loading/Sections/Tracks di bawah: rememberSaveable di dalam cabang
+       Sections hilang setiap kali cabang berganti (Loading saat ganti
+       genre), sehingga stagger replay. Di level layar flag tahan
+       Loading, ganti genre/tab, dan rotasi. */
+    var homeStaggerPlayed by rememberSaveable { mutableStateOf(false) }
     var selectedGenre by rememberSaveable { mutableStateOf("Semua") }
     /* Stable chip list: genre keys are static, only labels resolve from resources.*/
     /* remember() avoids building a new List (and invalidating remember(visibleMoodChips))*/
@@ -245,7 +256,8 @@ fun HomeScreen(
        per frame (audit efisiensi #2). */
     val dominantAmbientState = rememberDynamicDominantColor(
         imageUrl = ambientImageUrl,
-        defaultColor = colors.card
+        defaultColor = colors.card,
+        reduceMotion = reduceMotion
     )
 
     val onSmartItemTap: (Track, List<Track>) -> Unit = { item, sectionTracks ->
@@ -302,10 +314,17 @@ fun HomeScreen(
                 }
             }
 
-            LaunchedEffect(selectedGenre, visibleMoodChips) {
+            LaunchedEffect(selectedGenre, visibleMoodChips, reduceMotion) {
                 val selectedIndex = visibleMoodChips.indexOfFirst { it.first == selectedGenre }
                 if (selectedIndex >= 0) {
-                    genreRowState.animateScrollToItem(selectedIndex)
+                    /* Reduce motion: chip terpilih langsung terlihat,
+                       tanpa auto-scroll beranimasi. Scroll manual tetap
+                       mengikuti jari. */
+                    if (reduceMotion) {
+                        genreRowState.scrollToItem(selectedIndex)
+                    } else {
+                        genreRowState.animateScrollToItem(selectedIndex)
+                    }
                 }
             }
 
@@ -321,13 +340,25 @@ fun HomeScreen(
                     val genreLabel = stringResource(genreLabelRes)
                     val isResetChip = genreKey == "Semua"
                     val isSelected = !isResetChip && selectedGenre == genreKey
+                    /* Warna effects 150ms + skala spring tipis saat
+                       terpilih; skala di graphicsLayer (tanpa relayout
+                       LazyRow). Reduce motion: snap, skala tetap 1. */
+                    val chipColorSpec: AnimationSpec<Color> =
+                        if (reduceMotion) snap() else MotionTokens.fastEffects()
+                    val chipScaleSpec: AnimationSpec<Float> =
+                        if (reduceMotion) snap() else MotionTokens.fastSpring()
+                    val chipScaleState = animateFloatAsState(
+                        targetValue = if (isSelected && !reduceMotion) 1.05f else 1f,
+                        animationSpec = chipScaleSpec,
+                        label = "home_chip_scale"
+                    )
                     val chipBg by animateColorAsState(
                         targetValue = when {
                             isSelected -> colors.accent
                             colors.isDark -> PureWhite.copy(alpha = 0.14f)
                             else -> colors.card.copy(alpha = 0.9f)
                         },
-                        animationSpec = MotionTokens.fastEffects(),
+                        animationSpec = chipColorSpec,
                         label = "home_chip_bg"
                     )
                     val chipBorder by animateColorAsState(
@@ -336,12 +367,12 @@ fun HomeScreen(
                             colors.isDark -> PureWhite.copy(alpha = 0.14f)
                             else -> colors.border.copy(alpha = 0.6f)
                         },
-                        animationSpec = MotionTokens.fastEffects(),
+                        animationSpec = chipColorSpec,
                         label = "home_chip_border"
                     )
                     val chipContent by animateColorAsState(
                         targetValue = if (isSelected) colors.background else colors.textPrimary,
-                        animationSpec = MotionTokens.fastEffects(),
+                        animationSpec = chipColorSpec,
                         label = "home_chip_content"
                     )
                     Box(
@@ -365,6 +396,11 @@ fun HomeScreen(
                         Box(
                             modifier = Modifier
                                 .height(36.dp)
+                                .graphicsLayer {
+                                    val chipScale = chipScaleState.value
+                                    scaleX = chipScale
+                                    scaleY = chipScale
+                                }
                                 .clip(RoundedCornerShape(KuroRadius.full))
                                 .background(chipBg)
                                 .border(1.dp, chipBorder, RoundedCornerShape(KuroRadius.full))
@@ -469,7 +505,9 @@ fun HomeScreen(
                         onSelectExplore = { browseKey ->
                             selectedGenre = browseKey
                             viewModel.loadGenreTracks(browseKey)
-                        }
+                        },
+                        staggerAlreadyPlayed = homeStaggerPlayed,
+                        onStaggerPlayed = { homeStaggerPlayed = true }
                     )
                     is HomeUiState.Tracks -> {
                         val genreTrackList = contentState.tracks
@@ -517,14 +555,22 @@ fun HomeScreen(
 
         AnimatedVisibility(
             visible = activeBrowseDetails != null,
-            enter = slideInVertically(
-                animationSpec = tween(260, easing = KuroMotion.EmphasizedDecelerate),
-                initialOffsetY = { it }
-            ) + fadeIn(tween(200)),
-            exit = slideOutVertically(
-                animationSpec = tween(220, easing = KuroMotion.EmphasizedAccelerate),
-                targetOffsetY = { it }
-            ) + fadeOut(tween(160))
+            enter = if (reduceMotion) {
+                androidx.compose.animation.EnterTransition.None
+            } else {
+                slideInVertically(
+                    animationSpec = tween(260, easing = KuroMotion.EmphasizedDecelerate),
+                    initialOffsetY = { it }
+                ) + fadeIn(tween(200))
+            },
+            exit = if (reduceMotion) {
+                androidx.compose.animation.ExitTransition.None
+            } else {
+                slideOutVertically(
+                    animationSpec = tween(220, easing = KuroMotion.EmphasizedAccelerate),
+                    targetOffsetY = { it }
+                ) + fadeOut(tween(160))
+            }
         ) {
             activeBrowseDetails?.let { details ->
                 PlaylistDetailSheet(

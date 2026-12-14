@@ -1,7 +1,7 @@
 package com.ayashii.kuro.data.lyrics
 
+import com.ayashii.kuro.data.JsonGuard
 import com.ayashii.kuro.data.remote.HttpClientProvider
-import com.ayashii.kuro.data.remote.executeCancellable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -38,6 +38,28 @@ object YtmLyricsSource {
        nests a few dozen levels, far below the depth cap. */
     private const val MAX_RESPONSE_BYTES = 8L * 1024L * 1024L
     private const val MAX_JSON_DEPTH = 128
+    /* Finding 39: node budget before JSONObject(raw). InnerTube /next
+       is the largest legitimate payload here (queue + menus for tens
+       of tracks), hence a generous budget; it still rejects the
+       ~2.6M-empty-object body an 8 MB cap alone would admit. */
+    private const val MAX_JSON_NODES = 200_000
+    /* Finding 38: real VISITOR_DATA is a short opaque token. */
+    private const val MAX_VISITOR_DATA_LENGTH = 2_048
+    private const val MAX_BROWSE_ID_LENGTH = 256
+    /* Walk budgets so a crafted DOM cannot make the targeted/fallback
+       scans quadratic (collect-per-matching-object). */
+    private const val MAX_WALK_VISITED_OBJECTS = 200_000
+    private const val MAX_COLLECT_VISITED_NODES = 20_000
+
+    /* Primitive F-2a7bd83d67: never let OkHttp follow redirects with
+       the visitor id / videoId payload; hops go through
+       executeSameHostHttpsRedirects (https, music.youtube.com only). */
+    private val httpClient by lazy {
+        HttpClientProvider.client.newBuilder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .build()
+    }
 
     private val VISITOR_DATA_REGEX = Regex("\"VISITOR_DATA\"\\s*:\\s*\"([^\"]+)\"")
 
@@ -148,82 +170,72 @@ object YtmLyricsSource {
             is JSONObject -> {
                 val runs = textNode.optJSONArray("runs")
                 if (runs != null) {
-                    for (i in 0 until runs.length()) {
+                    for (i in 0 until minOf(runs.length(), 10_000)) {
                         if (sb.length >= 512 * 1024) break
-                        sb.append(runs.optJSONObject(i)?.optString("text", "") ?: "")
+                        val runText = runs.optJSONObject(i)?.optString("text", "") ?: ""
+                        sb.append(runText.take(512 * 1024 - sb.length))
                     }
                 } else {
-                    sb.append(textNode.optString("text", ""))
+                    sb.append(textNode.optString("text", "").take(512 * 1024))
                 }
             }
-            is String -> sb.append(textNode)
+            is String -> sb.append(textNode.take(512 * 1024))
         }
         val result = sb.toString().trim()
         return result.ifEmpty { null }
     }
 
-    private fun collectMplytBrowseIds(node: Any?, out: MutableList<String>, depth: Int = 0) {
+    private fun collectMplytBrowseIds(
+        node: Any?,
+        out: MutableList<String>,
+        depth: Int = 0,
+        visited: IntArray = intArrayOf(0)
+    ) {
         if (depth > MAX_JSON_DEPTH || out.size >= 64) return
+        if (++visited[0] > MAX_COLLECT_VISITED_NODES) return
         when (node) {
             is JSONObject -> {
                 val browseId = node.optString("browseId", "")
-                if (browseId.startsWith(MPLYT_PREFIX) && !out.contains(browseId)) {
+                if (browseId.length <= MAX_BROWSE_ID_LENGTH &&
+                    browseId.startsWith(MPLYT_PREFIX) && !out.contains(browseId)
+                ) {
                     out.add(browseId)
                 }
                 val keys = node.keys()
                 while (keys.hasNext()) {
-                    collectMplytBrowseIds(node.opt(keys.next()), out, depth + 1)
+                    collectMplytBrowseIds(node.opt(keys.next()), out, depth + 1, visited)
                 }
             }
             is JSONArray -> {
                 for (i in 0 until node.length()) {
-                    collectMplytBrowseIds(node.opt(i), out, depth + 1)
+                    collectMplytBrowseIds(node.opt(i), out, depth + 1, visited)
                 }
             }
         }
     }
 
-    private fun walkJsonObjects(node: Any?, depth: Int = 0, visit: (JSONObject) -> Unit) {
+    private fun walkJsonObjects(
+        node: Any?,
+        depth: Int = 0,
+        visited: IntArray = intArrayOf(0),
+        visit: (JSONObject) -> Unit
+    ) {
         if (depth > MAX_JSON_DEPTH) return
+        if (++visited[0] > MAX_WALK_VISITED_OBJECTS) return
         when (node) {
             is JSONObject -> {
                 visit(node)
                 val keys = node.keys()
                 while (keys.hasNext()) {
-                    walkJsonObjects(node.opt(keys.next()), depth + 1, visit)
+                    walkJsonObjects(node.opt(keys.next()), depth + 1, visited, visit)
                 }
             }
             is JSONArray -> {
                 for (i in 0 until node.length()) {
-                    walkJsonObjects(node.opt(i), depth + 1, visit)
+                    walkJsonObjects(node.opt(i), depth + 1, visited, visit)
                 }
             }
         }
-    }
-
-    /* org.json parses recursively, so reject over-nested bodies before
-       handing them to JSONObject (primitive 10). String contents and
-       escapes are skipped so brackets inside lyric text don't count. */
-    private fun jsonDepthExceeds(text: String, maxDepth: Int): Boolean {
-        var depth = 0
-        var inString = false
-        var escaped = false
-        for (c in text) {
-            if (inString) {
-                when {
-                    escaped -> escaped = false
-                    c == '\\' -> escaped = true
-                    c == '"' -> inString = false
-                }
-            } else {
-                when (c) {
-                    '"' -> inString = true
-                    '{', '[' -> if (++depth > maxDepth) return true
-                    '}', ']' -> if (depth > 0) depth--
-                }
-            }
-        }
-        return false
     }
 
     private fun readBodyCapped(body: okhttp3.ResponseBody?): String {
@@ -249,6 +261,21 @@ object YtmLyricsSource {
         return String(out.toByteArray(), charset)
     }
 
+    /* Finding 38: header-safe, bounded visitorData only. Printable
+       ASCII without whitespace/control characters is exactly what an
+       X-Goog-Visitor-Id header value may contain; anything else is
+       rejected instead of being cached and breaking every later
+       request (OkHttp throws on illegal header values). */
+    private fun isValidVisitorData(value: String?): Boolean =
+        !value.isNullOrEmpty() && value.length <= MAX_VISITOR_DATA_LENGTH &&
+            value.all { it.code in 0x21..0x7E && it != '"' && it != '\\' }
+
+    private fun invalidateVisitorDataIfMatches(value: String) {
+        if (value.isNotEmpty() && cachedVisitorData == value) {
+            cachedVisitorData = null
+        }
+    }
+
     private suspend fun buildPayload(videoId: String? = null, browseId: String? = null): JSONObject {
         val visitorData = ensureVisitorData()
         val (hlCode, glCode) = resolveHlGl()
@@ -259,7 +286,7 @@ object YtmLyricsSource {
                     put("clientVersion", YTM_CLIENT_VERSION)
                     put("hl", hlCode)
                     put("gl", glCode)
-                    if (!visitorData.isNullOrBlank()) {
+                    if (isValidVisitorData(visitorData)) {
                         put("visitorData", visitorData)
                     }
                 })
@@ -285,41 +312,59 @@ object YtmLyricsSource {
                 .header("X-YouTube-Client-Name", "67")
                 .header("X-YouTube-Client-Version", YTM_CLIENT_VERSION)
                 .post(payload.toString().toRequestBody("application/json".toMediaType()))
-            if (visitorData.isNotBlank()) {
+            if (isValidVisitorData(visitorData)) {
                 reqBuilder.header("X-Goog-Visitor-Id", visitorData)
             }
-            HttpClientProvider.client.newCall(reqBuilder.build()).executeCancellable().use { resp ->
+            executeSameHostHttpsRedirects(httpClient, reqBuilder.build()).use { resp ->
                 if (!resp.isSuccessful) {
+                    /* A rejected visitor id must not poison the rest
+                       of the process (finding 38): drop it so the next
+                       attempt refetches sw.js_data. */
+                    if (resp.code == 400 || resp.code == 401 || resp.code == 403) {
+                        invalidateVisitorDataIfMatches(visitorData)
+                    }
                     null
                 } else {
                     val raw = readBodyCapped(resp.body)
-                    if (jsonDepthExceeds(raw, MAX_JSON_DEPTH)) null else JSONObject(raw)
+                    if (JsonGuard.depthExceeds(raw, MAX_JSON_DEPTH) ||
+                        JsonGuard.nodeCountExceeds(raw, MAX_JSON_NODES)
+                    ) {
+                        null
+                    } else {
+                        JSONObject(raw)
+                    }
                 }
             }
         } catch (e: CancellationException) {
             throw e
+        } catch (_: StackOverflowError) {
+            null
         } catch (_: Exception) {
             null
         }
     }
 
     private suspend fun ensureVisitorData(): String? {
-        cachedVisitorData?.let { return it }
+        cachedVisitorData?.takeIf { isValidVisitorData(it) }?.let { return it }
+        cachedVisitorData = null
         return try {
             val req = Request.Builder()
                 .url("$YTM_ORIGIN/sw.js_data")
                 .header("User-Agent", YTM_USER_AGENT)
                 .header("Referer", "$YTM_ORIGIN/")
                 .build()
-            HttpClientProvider.baseClient.newCall(req).executeCancellable().use { resp ->
+            executeSameHostHttpsRedirects(httpClient, req).use { resp ->
                 if (!resp.isSuccessful) return null
                 val raw = readBodyCapped(resp.body)
                 val match = VISITOR_DATA_REGEX.find(raw)?.groupValues?.getOrNull(1)
                     ?: Regex("\"visitorData\"\\s*:\\s*\"([^\"]+)\"").find(raw)?.groupValues?.getOrNull(1)
-                if (!match.isNullOrBlank()) {
+                /* Finding 38: validate before caching; an invalid
+                   value is treated as absent (requests proceed
+                   without visitorData) and never retained. */
+                if (isValidVisitorData(match)) {
                     cachedVisitorData = match
                 }
-                cachedVisitorData
+                cachedVisitorData?.takeIf { isValidVisitorData(it) }
             }
         } catch (e: CancellationException) {
             throw e

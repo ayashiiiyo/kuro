@@ -19,6 +19,8 @@ import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionCommand
 import androidx.media3.session.SessionToken
+import com.ayashii.kuro.data.FavoritesStoreLock
+import com.ayashii.kuro.data.JsonGuard
 import com.ayashii.kuro.data.player.PlayerQueueManager
 import coil.Coil
 import coil.request.ImageRequest
@@ -37,6 +39,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 private const val COMMAND_ACTION = "com.ayashii.kuro.widget.COMMAND"
 const val WIDGET_SOURCE_URL_KEY = "kuro_source_url"
@@ -48,6 +51,1022 @@ private const val KEY_POSITION = "position"
 private const val KEY_DURATION = "duration"
 private const val KEY_REPEAT_MODE = "repeat_mode"
 private const val KEY_ACCOUNT_FP = "account_fp"
+
+/* Source watch URL for a mediaId, or empty when the id is not a plain
+   video id. This is the only URL fallback that may be persisted (into
+   fav_list or the widget snapshot) when the source-URL metadata extra
+   is absent: MediaItem.localConfiguration.uri is the resolved signed
+   stream URL and must never be stored. Mirrors the playback service's
+   notification toggle, which likewise never persists it. */
+internal fun watchUrlForMediaId(mediaId: String): String =
+    if (mediaId.matches(Regex("[A-Za-z0-9_-]{1,64}"))) {
+        "https://www.youtube.com/watch?v=$mediaId"
+    } else {
+        ""
+    }
+
+/* Reviewer B2 L7: fav_list / persisted-queue prefs are parsed raw at
+   startup and on toggles. org.json recurses per nesting level, so a
+   corrupt or crafted value (bad restore, hand-edited prefs) could
+   overflow the stack -- StackOverflowError is an Error the usual
+   catch (Exception) misses, crash-looping service start -- or
+   materialize millions of DOM nodes from a flat flood. JsonGuard
+   bounds depth and node count before parsing. Legitimate values are
+   depth 2 (array of flat track objects, ~13 nodes per entry), so
+   depth 16 and 262144 nodes (~20k tracks) are far above any real
+   favorites list or queue. Returns an empty array for absent/blank
+   input and null for corrupt/over-budget input, so callers can fail
+   closed (empty/drop) without mistaking corruption for a deliberate
+   empty list. Shared by the ViewModel, playback service and widget
+   favorite/queue readers so the budgets cannot drift apart. */
+internal const val MAX_PERSISTED_TRACK_ARRAY_NODES = 262_144
+private const val MAX_PERSISTED_TRACK_JSON_DEPTH = 16
+
+internal fun parsePersistedTrackArray(
+    raw: String?,
+    maxNodes: Int = MAX_PERSISTED_TRACK_ARRAY_NODES
+): org.json.JSONArray? {
+    if (raw.isNullOrBlank()) return org.json.JSONArray()
+    if (JsonGuard.depthExceeds(raw, MAX_PERSISTED_TRACK_JSON_DEPTH) ||
+        JsonGuard.nodeCountExceeds(raw, maxNodes)
+    ) {
+        return null
+    }
+    return try {
+        org.json.JSONArray(raw)
+    } catch (_: Exception) {
+        null
+    } catch (_: StackOverflowError) {
+        /* Defense in depth: the depth scan above should already have
+           rejected anything deep enough to overflow. */
+        null
+    }
+}
+
+/* Reviewer B2 L2: snapshots/favorites persisted by older builds can
+   still hold a resolved signed googlevideo stream URL (expiring, and
+   a credential-bearing URL that must not sit in prefs or be copied
+   into fav_list). Drop any googlevideo-host URL at load/copy time,
+   replacing it with the watch URL for the mediaId (or empty). Only
+   the authority is inspected, so a googlevideo mention in a path or
+   query of another host is untouched; userinfo/port tricks resolve
+   to the real host.
+
+   Reviewer B4 L1: the host must be decided by a real URL parser, not
+   string slicing. A backslash terminates the authority for OkHttp /
+   WHATWG parsers, so https://rr1.googlevideo.com\@evil.example/ has
+   host rr1.googlevideo.com even though the text after the last '@'
+   is evil.example; likewise https:\\host, https:/host, embedded
+   tabs, percent-encoded dots and unicode dots all resolve to a
+   googlevideo host downstream while evading a naive authority
+   slice. OkHttp's HttpUrl is therefore the authority on the host
+   (as in TrustedHosts), with a normalized fallback below for the
+   scheme-relative / schemeless / malformed-separator forms OkHttp
+   rejects but other parsers (WebView, android.net.Uri) accept. */
+internal fun sanitizedPersistedTrackUrl(url: String?, mediaId: String): String {
+    val candidate = url?.takeIf { it.isNotBlank() } ?: return watchUrlForMediaId(mediaId)
+    return if (isGoogleVideoHostUrl(candidate)) watchUrlForMediaId(mediaId) else candidate
+}
+
+private fun isGoogleVideoHost(host: String): Boolean {
+    val normalized = host.lowercase().trimEnd('.')
+    return normalized == "googlevideo.com" || normalized.endsWith(".googlevideo.com")
+}
+
+private fun isGoogleVideoHostUrl(url: String): Boolean {
+    /* WHATWG parsers trim leading/trailing C0 controls and spaces. */
+    val trimmed = url.trim { it <= ' ' }
+    if (trimmed.isEmpty()) return false
+    trimmed.toHttpUrlOrNull()?.let { return isGoogleVideoHost(it.host) }
+
+    /* WHATWG parsers also remove tab/CR/LF anywhere in the URL, so
+       ht<TAB>tps://rr1.googlevideo<TAB>.com/ is a googlevideo URL to
+       them. If that reading parses, it decides the host. */
+    val tabStripped = trimmed.filterNot { it == '\t' || it == '\r' || it == '\n' }
+    if (tabStripped != trimmed) {
+        tabStripped.toHttpUrlOrNull()?.let { return isGoogleVideoHost(it.host) }
+    }
+
+    /* Remaining forms OkHttp rejects: scheme-relative, schemeless,
+       single/backslash separators after the scheme, other C0
+       controls or spaces inside the authority, invalid ports,
+       percent/unicode-dot hosts it could not canonicalize. Parsers
+       disagree on spaces/controls in an authority (terminator vs
+       removed), so check every reading and fail closed if any of
+       them puts a googlevideo host in the authority. A normal
+       watch/non-googlevideo URL reads as non-googlevideo under all
+       of them and is kept verbatim. */
+    val controlStripped = tabStripped.filterNot { it < ' ' || it == '\u007F' }
+    val spaceStripped = controlStripped.filterNot { it == ' ' }
+    return listOf(tabStripped, controlStripped, spaceStripped)
+        .distinct()
+        .any { isGoogleVideoHostUrlFallback(it) }
+}
+
+/* Rewrite a scheme-relative / schemeless / malformed-separator URL
+   into an https URL with the same authority, or null when the text
+   has no authority at all (relative path, opaque scheme such as
+   mailto:/data:). Backslashes count as separators exactly as they
+   do for special schemes in WHATWG parsing. */
+private fun googleVideoAuthorityCandidate(url: String): String? {
+    if (url.isEmpty()) return null
+    val colon = url.indexOf(':')
+    val firstSeparator = url.indexOfFirst { it == '/' || it == '\\' || it == '?' || it == '#' }
+    if (colon > 0 && (firstSeparator < 0 || colon < firstSeparator)) {
+        val prefix = url.substring(0, colon)
+        val rest = url.substring(colon + 1)
+        val separators = rest.takeWhile { it == '/' || it == '\\' }.length
+        /* Any scheme with a // (or \\, /\, \/) authority, even a
+           malformed scheme name: the authority is what matters. */
+        if (separators >= 2 && !prefix.contains('@')) {
+            return "https://" + rest.drop(separators)
+        }
+        val cleanedPrefix = prefix.filterNot { it <= ' ' }
+        val schemeLike = cleanedPrefix.isNotEmpty() &&
+            cleanedPrefix.first().isLetter() &&
+            cleanedPrefix.all { it.isLetterOrDigit() || it == '+' || it == '-' || it == '.' } &&
+            !cleanedPrefix.contains('.')
+        if (schemeLike) {
+            val scheme = cleanedPrefix.lowercase()
+            return when {
+                /* Special schemes accept zero, one or many
+                   separators: https:host, https:/host, https:\\host
+                   and https:///host all have host as authority. */
+                scheme in setOf("http", "https", "ws", "wss", "ftp") ->
+                    "https://" + rest.drop(separators)
+                /* user:pass@host with no scheme reads as scheme
+                   "user" here; an '@' in the first segment means
+                   authority form, so fail closed on its real host. */
+                rest.takeWhile { it != '/' && it != '\\' && it != '?' && it != '#' }
+                    .contains('@') -> "https://$url"
+                else -> null
+            }
+        }
+        /* Prefix contains a dot or '@': schemeless host:port or
+           user@host:port, handled by the schemeless path below. */
+    }
+    if (url.length >= 2 && url[0] in "/\\" && url[1] in "/\\") {
+        return "https://" + url.trimStart('/', '\\')
+    }
+    if (url[0] in "/\\?#") return null
+    return "https://$url"
+}
+
+private fun isGoogleVideoHostUrlFallback(url: String): Boolean {
+    val candidate = googleVideoAuthorityCandidate(url) ?: return false
+    candidate.toHttpUrlOrNull()?.let { return isGoogleVideoHost(it.host) }
+    /* The normalized form still does not parse (invalid port,
+       percent/control/unicode tricks in the authority, ...). Slice
+       the authority the way a parser would: it ends at the first
+       '/', '\', '?', '#', space or control -- crucially a backslash
+       ends it before any '@', so googlevideo.com\@evil resolves to
+       the googlevideo host -- and the host is after the last '@'. */
+    val authority = candidate.substringAfter("://")
+        .takeWhile { it != '/' && it != '\\' && it != '?' && it != '#' && it > ' ' && it != '\u007F' }
+    if (authority.isEmpty()) return false
+    val hostPort = authority.substringAfterLast('@')
+    if (hostPort.startsWith("[")) return false
+    return isGoogleVideoHost(normalizeHostForDetection(hostPort.substringBefore(':')))
+}
+
+/* Canonicalize a raw authority host for comparison only: repeatedly
+   percent-decode (so %2e, %252e and %09 cannot hide a dot or a
+   control), decode \uXXXX / %uXXXX escapes, map unicode and
+   fullwidth dots/letters to ASCII, cut at any decoded separator,
+   and drop controls / zero-width characters. Only an exact
+   googlevideo.com suffix after all of that counts, so a decoded
+   googlevideo.com.evil.example still does not match. */
+private fun normalizeHostForDetection(rawHost: String): String {
+    var host = rawHost
+    repeat(3) {
+        host = percentDecodeHost(host)
+    }
+    host = host.map { ch ->
+        when {
+            ch == '。' || ch == '．' || ch == '｡' -> '.'
+            ch in '\uFF01'..'\uFF5E' -> (ch.code - 0xFEE0).toChar()
+            else -> ch
+        }
+    }.joinToString("")
+    host = host.takeWhile { it != '/' && it != '\\' && it != '@' && it != '?' && it != '#' && it != ':' }
+    host = host.filterNot {
+        it <= ' ' || it == '\u007F' || it == '\u00AD' ||
+            it in '\u200B'..'\u200D' || it == '\uFEFF'
+    }
+    return host.lowercase().trim('.')
+}
+
+private fun percentDecodeHost(host: String): String {
+    if (!host.contains('%') && !host.contains('\\')) return host
+    val out = StringBuilder(host.length)
+    var i = 0
+    while (i < host.length) {
+        val unicodeDot = when {
+            host.startsWith("%e3%80%82", i, ignoreCase = true) -> '。'
+            host.startsWith("%ef%bc%8e", i, ignoreCase = true) -> '．'
+            host.startsWith("%ef%bd%a1", i, ignoreCase = true) -> '｡'
+            else -> null
+        }
+        val percentByte = if (host[i] == '%' && i + 2 < host.length) {
+            val hi = host[i + 1].digitToIntOrNull(16)
+            val lo = host[i + 2].digitToIntOrNull(16)
+            if (hi != null && lo != null) hi * 16 + lo else null
+        } else {
+            null
+        }
+        val escapedChar = if (i + 5 < host.length &&
+            ((host[i] == '\\' && host[i + 1] == 'u') ||
+                (host[i] == '%' && (host[i + 1] == 'u' || host[i + 1] == 'U')))
+        ) {
+            host.substring(i + 2, i + 6).toIntOrNull(16)?.toChar()
+        } else {
+            null
+        }
+        when {
+            unicodeDot != null -> {
+                out.append(unicodeDot)
+                i += 9
+            }
+            escapedChar != null -> {
+                out.append(escapedChar)
+                i += 6
+            }
+            percentByte != null -> {
+                out.append(percentByte.toChar())
+                i += 3
+            }
+            else -> {
+                out.append(host[i])
+                i++
+            }
+        }
+    }
+    return out.toString()
+}
+
+/* Reviewer B4 L2: corrupt-store quarantine copies the raw value into
+   a permanent backup key. A legacy value can still contain a signed
+   googlevideo URL, which must not be persisted a second time just
+   because the store around it broke. Scrub every googlevideo-host
+   URL out of the raw text before it is backed up, replacing just
+   the URL token with a watch-URL placeholder so the surrounding
+   (corrupt) structure -- ids, titles, playlist shape -- stays
+   recoverable; the real watch URL can be rebuilt from the track id.
+   Only authority-position googlevideo hosts are scrubbed: a
+   googlevideo mention in a title, a path segment or a query value
+   of another host, and a googlevideo.com.evil.example host, are
+   left alone, as is a googlevideo userinfo in front of another
+   host. Scheme, scheme-relative, schemeless, userinfo, backslash,
+   JSON-escaped (\/, \u002f), percent-encoded and percent/unicode-
+   dot forms are all recognized, matching isGoogleVideoHostUrl.
+   Reviewer B5: the host labels themselves may be encoded, so there
+   is no literal-"googlevideo" substring gate any more. Candidates
+   are found by decoding host-label units (see decodeHostUnitAt):
+   goog\u006cevideo, google%76ideo, fullwidth letters, a literal
+   ℊ (U+210A, normalized to g), zero-width or tab escapes between
+   letters, and googlevideo.c\u006fm all match, while the
+   authority checks in googleVideoUrlSpanInText
+   still keep encoded mentions and encoded other-host forms
+   (evilgoog\u006cevideo.com, goog\u006cevideo.com.evil.example,
+   goog\u006cevideo.com@evil.example) untouched. The scan only
+   attempts a label match at characters that can start an encoded
+   'g', so a backup with no candidate costs one linear pass. */
+internal fun scrubGoogleVideoUrlsForBackup(raw: String): String {
+    val out = StringBuilder(raw.length)
+    var copiedUpTo = 0
+    var searchFrom = 0
+    while (searchFrom < raw.length) {
+        var candidate = -1
+        var labelEnd = -1
+        var i = searchFrom
+        while (i < raw.length) {
+            val ch = raw[i]
+            if (ch == 'g' || ch == 'G' || ch == 'ｇ' || ch == 'Ｇ' ||
+                ch == '\u210A' ||
+                ch == '\\' || ch == '%' || ch == '&' ||
+                ch in '\u24B6'..'\u24E9'
+            ) {
+                val end = matchEncodedHostLabel(raw, i, "googlevideo")
+                if (end != null) {
+                    candidate = i
+                    labelEnd = end
+                    break
+                }
+            }
+            i++
+        }
+        if (candidate < 0) break
+        val span = googleVideoUrlSpanInText(raw, candidate, labelEnd)
+        if (span == null || span.first < copiedUpTo) {
+            searchFrom = candidate + 1
+            continue
+        }
+        out.append(raw, copiedUpTo, span.first)
+        out.append("https://www.youtube.com/watch?v=REDACTED")
+        copiedUpTo = span.second
+        searchFrom = span.second
+    }
+    if (copiedUpTo == 0) return raw
+    out.append(raw, copiedUpTo, raw.length)
+    return out.toString()
+}
+
+/* Match [label] at [start] in raw text, where each letter may be
+   spelled literally, fullwidth, or as a \uXXXX / %XX / %uXXXX /
+   entity / double-encoded unit, and ignored host characters
+   (zero-width, tab escapes, ...) may sit between letters.
+   Returns the raw index just past the label, or null. */
+private fun matchEncodedHostLabel(raw: String, start: Int, label: String): Int? {
+    var pos = start
+    for (index in label.indices) {
+        if (index > 0) pos = skipIgnoredHostChars(raw, pos)
+        val unit = decodeHostUnitAt(raw, pos) ?: return null
+        if (unit.second.lowercaseChar() != label[index]) return null
+        pos += unit.first
+    }
+    return pos
+}
+
+private fun normalizeDecodedHostChar(ch: Char): Char = when {
+    ch == '。' || ch == '．' || ch == '｡' -> '.'
+    ch in '\uFF01'..'\uFF5E' -> (ch.code - 0xFEE0).toChar()
+    ch in '\u24B6'..'\u24CF' -> ('A'.code + (ch.code - 0x24B6)).toChar()
+    ch in '\u24D0'..'\u24E9' -> ('a'.code + (ch.code - 0x24D0)).toChar()
+    ch == '\u210A' -> 'g'
+    else -> ch
+}
+
+private fun percentByteAt(raw: String, pos: Int): Int? {
+    if (pos + 2 >= raw.length || raw[pos] != '%') return null
+    val hi = raw[pos + 1].digitToIntOrNull(16) ?: return null
+    val lo = raw[pos + 2].digitToIntOrNull(16) ?: return null
+    return hi * 16 + lo
+}
+
+private fun hex4At(raw: String, pos: Int): Int? {
+    if (pos + 3 >= raw.length) return null
+    var value = 0
+    for (i in pos until pos + 4) {
+        val digit = raw[i].digitToIntOrNull(16) ?: return null
+        value = value * 16 + digit
+    }
+    return value
+}
+
+/* The escape body after an encoded backslash (the uXXXX of
+   %5cu006c / \u005cu006c, or the t of %5ct), as
+   (extra raw length, decoded char), or null. */
+private fun escapeAfterEncodedBackslash(raw: String, pos: Int): Pair<Int, Char>? {
+    if (pos >= raw.length) return null
+    if (raw[pos] == 'u' || raw[pos] == 'U') {
+        hex4At(raw, pos + 1)?.let {
+            return 5 to normalizeDecodedHostChar(it.toChar())
+        }
+    }
+    val escaped = when (raw[pos]) {
+        't' -> '\t'
+        'r' -> '\r'
+        'n' -> '\n'
+        '/' -> '/'
+        '\\' -> '\\'
+        '.' -> '.'
+        'b' -> '\b'
+        'f' -> '\u000C'
+        '"' -> '"'
+        '\'' -> '\''
+        else -> null
+    } ?: return null
+    return 1 to escaped
+}
+
+private fun namedEntityChar(body: String): Char? = when (body) {
+    "period" -> '.'
+    "sol" -> '/'
+    "bsol" -> '\\'
+    "colon" -> ':'
+    "commat" -> '@'
+    "quest" -> '?'
+    "num" -> '#'
+    "semi" -> ';'
+    "Tab" -> '\t'
+    "NewLine" -> '\n'
+    "quot" -> '"'
+    "apos" -> '\''
+    "lt" -> '<'
+    "gt" -> '>'
+    "amp" -> '&'
+    "percnt" -> '%'
+    "equals" -> '='
+    "comma" -> ','
+    "lpar" -> '('
+    "rpar" -> ')'
+    "lsqb" -> '['
+    "rsqb" -> ']'
+    "lcub" -> '{'
+    "rcub" -> '}'
+    "verbar" -> '|'
+    "Hat" -> '^'
+    "grave" -> '`'
+    "lowbar" -> '_'
+    "hyphen" -> '-'
+    "ZeroWidthSpace" -> '\u200B'
+    else -> null
+}
+
+/* One host-text unit at [pos] as (raw length, decoded char), where
+   the decoded char is normalized (fullwidth/circled letters and
+   unicode dots mapped to ASCII). Recognizes literal characters,
+   JSON escapes (\uXXXX, \t, \/, \\, \.), percent encodings (%XX,
+   %uXXXX, percent-encoded UTF-8 such as %ef%bd%87 for a fullwidth
+   letter or %e2%80%8b for a zero-width space), HTML entities
+   (&#108;, &#x6c;, &period;), and one extra layer of encoding of
+   the introducer itself (%2576, \\u006c, %5cu006c, %26#108;),
+   mirroring the repeated decoding in normalizeHostForDetection.
+   This is a detection-only decoding: it decides whether a host
+   label spells googlevideo/com and where its boundaries are; the
+   raw text outside a scrubbed span is never rewritten. */
+private fun decodeHostUnitAt(raw: String, pos: Int, depth: Int = 0): Pair<Int, Char>? {
+    if (pos >= raw.length) return null
+    when (raw[pos]) {
+        '%' -> {
+            if (depth < 3 && raw.startsWith("%25", pos, ignoreCase = true)) {
+                val synthetic = "%" + raw.substring(pos + 3, minOf(raw.length, pos + 18))
+                val decoded = decodeHostUnitAt(synthetic, 0, depth + 1)
+                if (decoded != null && decoded.first > 1) {
+                    return (decoded.first + 2) to decoded.second
+                }
+            }
+            if (pos + 1 < raw.length && (raw[pos + 1] == 'u' || raw[pos + 1] == 'U')) {
+                hex4At(raw, pos + 2)?.let {
+                    return 6 to normalizeDecodedHostChar(it.toChar())
+                }
+            }
+            val byte = percentByteAt(raw, pos) ?: return 1 to '%'
+            if (byte >= 0xC2) {
+                val needed = when {
+                    byte < 0xE0 -> 2
+                    byte < 0xF0 -> 3
+                    byte < 0xF5 -> 4
+                    else -> 0
+                }
+                if (needed > 0) {
+                    var codePoint = byte and when (needed) {
+                        2 -> 0x1F
+                        3 -> 0x0F
+                        else -> 0x07
+                    }
+                    var valid = true
+                    for (k in 1 until needed) {
+                        val continuation = percentByteAt(raw, pos + 3 * k)
+                        if (continuation == null || continuation !in 0x80..0xBF) {
+                            valid = false
+                            break
+                        }
+                        codePoint = (codePoint shl 6) or (continuation and 0x3F)
+                    }
+                    val minCodePoint = when (needed) {
+                        2 -> 0x80
+                        3 -> 0x800
+                        else -> 0x10000
+                    }
+                    if (valid && codePoint >= minCodePoint && codePoint <= 0xFFFF &&
+                        codePoint !in 0xD800..0xDFFF
+                    ) {
+                        return (3 * needed) to
+                            normalizeDecodedHostChar(codePoint.toChar())
+                    }
+                }
+            }
+            val decodedChar = byte.toChar()
+            if (decodedChar == '\\') {
+                escapeAfterEncodedBackslash(raw, pos + 3)?.let {
+                    return (3 + it.first) to it.second
+                }
+            }
+            if (decodedChar == '&' && depth < 3) {
+                val synthetic = "&" + raw.substring(pos + 3, minOf(raw.length, pos + 15))
+                val decoded = decodeHostUnitAt(synthetic, 0, depth + 1)
+                if (decoded != null && decoded.first > 1) {
+                    return (decoded.first + 2) to decoded.second
+                }
+            }
+            return 3 to normalizeDecodedHostChar(decodedChar)
+        }
+        '\\' -> {
+            if (depth < 3 && pos + 1 < raw.length && raw[pos + 1] == '\\') {
+                val decoded = decodeHostUnitAt(raw, pos + 1, depth + 1)
+                if (decoded != null && decoded.first > 1) {
+                    return (decoded.first + 1) to decoded.second
+                }
+            }
+            if (pos + 1 < raw.length && (raw[pos + 1] == 'u' || raw[pos + 1] == 'U')) {
+                hex4At(raw, pos + 2)?.let { value ->
+                    val decodedChar = value.toChar()
+                    if (decodedChar == '\\') {
+                        escapeAfterEncodedBackslash(raw, pos + 6)?.let {
+                            return (6 + it.first) to it.second
+                        }
+                    }
+                    return 6 to normalizeDecodedHostChar(decodedChar)
+                }
+            }
+            if (pos + 1 < raw.length) {
+                val escaped = when (raw[pos + 1]) {
+                    't' -> '\t'
+                    'r' -> '\r'
+                    'n' -> '\n'
+                    '/' -> '/'
+                    '\\' -> '\\'
+                    '.' -> '.'
+                    'b' -> '\b'
+                    'f' -> '\u000C'
+                    '"' -> '"'
+                    '\'' -> '\''
+                    else -> null
+                }
+                if (escaped != null) return 2 to escaped
+            }
+            return 1 to '\\'
+        }
+        '&' -> {
+            var end = pos + 1
+            while (end < raw.length && end < pos + 19 && raw[end] != ';') {
+                end++
+            }
+            if (end < raw.length && raw[end] == ';' && end > pos + 1) {
+                val body = raw.substring(pos + 1, end)
+                val decoded: Char? = when {
+                    body.startsWith("#x") || body.startsWith("#X") ->
+                        body.substring(2)
+                            .takeIf { digits ->
+                                digits.isNotEmpty() && digits.length <= 6 &&
+                                    digits.all { it.digitToIntOrNull(16) != null }
+                            }
+                            ?.toIntOrNull(16)
+                            ?.takeIf { it <= 0xFFFF }
+                            ?.toChar()
+                    body.startsWith("#") ->
+                        body.substring(1)
+                            .takeIf { digits ->
+                                digits.isNotEmpty() && digits.length <= 7 &&
+                                    digits.all { it.isDigit() }
+                            }
+                            ?.toIntOrNull()
+                            ?.takeIf { it <= 0xFFFF }
+                            ?.toChar()
+                    else -> namedEntityChar(body)
+                }
+                if (decoded != null) {
+                    return (end - pos + 1) to normalizeDecodedHostChar(decoded)
+                }
+            }
+            return 1 to '&'
+        }
+        else -> return 1 to normalizeDecodedHostChar(raw[pos])
+    }
+}
+
+/* The host-text unit ending at [end] (longest encoded form that
+   ends exactly there), or the literal character before it. */
+private fun decodeHostUnitEndingAt(raw: String, end: Int): Pair<Int, Char>? {
+    if (end <= 0) return null
+    /* Fast path: every encoded unit starts with %, \ or &, so with
+       no introducer in the window the unit is the literal last
+       character. This keeps the backward label/scheme/userinfo
+       scans over plain text allocation-light. */
+    var hasIntroducer = false
+    var i = maxOf(0, end - 16)
+    while (i < end - 1) {
+        if (raw[i] == '%' || raw[i] == '\\' || raw[i] == '&') {
+            hasIntroducer = true
+            break
+        }
+        i++
+    }
+    if (!hasIntroducer) return 1 to normalizeDecodedHostChar(raw[end - 1])
+    var length = minOf(16, end)
+    while (length > 1) {
+        val decoded = decodeHostUnitAt(raw, end - length)
+        if (decoded != null && decoded.first == length) return decoded
+        length--
+    }
+    return 1 to normalizeDecodedHostChar(raw[end - 1])
+}
+
+/* Length of a host-label dot at [pos] / ending at [end], in any of
+   the spellings a stored URL can carry, or 0. */
+private fun dotVariantLengthAt(raw: String, pos: Int): Int {
+    val unit = decodeHostUnitAt(raw, pos) ?: return 0
+    return if (unit.second == '.') unit.first else 0
+}
+
+private fun dotVariantLengthEndingAt(raw: String, end: Int): Int {
+    val unit = decodeHostUnitEndingAt(raw, end) ?: return 0
+    return if (unit.second == '.') unit.first else 0
+}
+
+/* Tab/CR/LF, other controls, zero-width characters and encoded
+   spaces inside a host: parsers strip or drop them (see
+   normalizeHostForDetection), so they cannot be allowed to split
+   the host for this scan. A literal space is not ignored: it ends
+   a mention in running text. */
+private fun isIgnoredHostUnit(unit: Pair<Int, Char>): Boolean {
+    val ch = unit.second
+    return ch < ' ' || ch == '\u007F' || ch == '\u00AD' ||
+        ch in '\u200B'..'\u200D' || ch == '\u2060' || ch == '\uFEFF' ||
+        (ch == ' ' && unit.first > 1)
+}
+
+private fun ignoredHostCharLengthAt(raw: String, pos: Int): Int {
+    val unit = decodeHostUnitAt(raw, pos) ?: return 0
+    return if (isIgnoredHostUnit(unit)) unit.first else 0
+}
+
+private fun ignoredHostCharLengthEndingAt(raw: String, end: Int): Int {
+    val unit = decodeHostUnitEndingAt(raw, end) ?: return 0
+    return if (isIgnoredHostUnit(unit)) unit.first else 0
+}
+
+private fun skipIgnoredHostChars(raw: String, pos: Int): Int {
+    var result = pos
+    while (true) {
+        val length = ignoredHostCharLengthAt(raw, result)
+        if (length == 0) return result
+        result += length
+    }
+}
+
+private fun skipIgnoredHostCharsBackward(raw: String, end: Int): Int {
+    var result = end
+    while (true) {
+        val length = ignoredHostCharLengthEndingAt(raw, result)
+        if (length == 0) return result
+        result -= length
+    }
+}
+
+/* One authority separator unit ending at [end] -- '/', '\', the
+   JSON-escaped '\/', or a percent/unicode/entity encoding of either
+   -- as (length, isBackslash), or (0, false). */
+private fun separatorUnitEndingAt(raw: String, end: Int): Pair<Int, Boolean> {
+    val unit = decodeHostUnitEndingAt(raw, end) ?: return 0 to false
+    return when (unit.second) {
+        '/' -> unit.first to false
+        '\\' -> unit.first to true
+        else -> 0 to false
+    }
+}
+
+private fun colonUnitLengthAt(raw: String, pos: Int): Int {
+    val unit = decodeHostUnitAt(raw, pos) ?: return 0
+    return if (unit.second == ':') unit.first else 0
+}
+
+private fun colonUnitLengthEndingAt(raw: String, end: Int): Int {
+    val unit = decodeHostUnitEndingAt(raw, end) ?: return 0
+    return if (unit.second == ':') unit.first else 0
+}
+
+private fun atUnitLengthEndingAt(raw: String, end: Int): Int {
+    val unit = decodeHostUnitEndingAt(raw, end) ?: return 0
+    return if (unit.second == '@') unit.first else 0
+}
+
+/* Span of the googlevideo-host URL whose (possibly encoded)
+   "googlevideo" label starts at [index] and ends at [labelEnd]
+   in raw (possibly corrupt) text, or null when that label is not
+   a googlevideo authority host in a URL. */
+private fun googleVideoUrlSpanInText(raw: String, index: Int, labelEnd: Int): Pair<Int, Int>? {
+    /* The label must start a host label: evilgooglevideo.com and
+       my-googlevideo.com are other hosts, in any encoding of the
+       preceding letter/hyphen/underscore (evil&#108;googlevideo,
+       my&#45;googlevideo). An encoded dot before it
+       (rr1%2egooglevideo, rr1.\tgooglevideo) still starts the
+       label; ignored characters alone do not, because they are
+       dropped inside a label (evil\u200bgooglevideo.com is the
+       single label evilgooglevideo). */
+    var before = index
+    while (true) {
+        val ignored = ignoredHostCharLengthEndingAt(raw, before)
+        if (ignored == 0) break
+        before -= ignored
+    }
+    if (before > 0 && dotVariantLengthEndingAt(raw, before) == 0) {
+        val previous = decodeHostUnitEndingAt(raw, before)
+        if (previous != null && (previous.second.isLetterOrDigit() ||
+                previous.second == '-' || previous.second == '_')
+        ) {
+            return null
+        }
+    }
+
+    /* ...googlevideo<dot>com, with a real host terminator after it:
+       googlevideo.com.evil.example and googlevideo.comx are other
+       hosts, in any encoding of the dot, the com label, or the
+       character after it (googlevideo.com\u0078, .com%78); a
+       trailing dot or a numeric port still counts. An encoded '@'
+       after com is userinfo in front of another host, exactly as
+       a literal one is. */
+    var pos = skipIgnoredHostChars(raw, labelEnd)
+    val dotLength = dotVariantLengthAt(raw, pos)
+    if (dotLength == 0) return null
+    pos = skipIgnoredHostChars(raw, pos + dotLength)
+    val comEnd = matchEncodedHostLabel(raw, pos, "com") ?: return null
+    pos = skipIgnoredHostChars(raw, comEnd)
+    var hostEnd = pos
+    if (pos < raw.length) {
+        val next = decodeHostUnitAt(raw, pos)
+        if (next != null && (next.second.isLetterOrDigit() ||
+                next.second == '-' || next.second == '_' || next.second == '@')
+        ) {
+            return null
+        }
+        val trailingDotLength = dotVariantLengthAt(raw, pos)
+        if (trailingDotLength > 0) {
+            val afterDot = skipIgnoredHostChars(raw, pos + trailingDotLength)
+            if (afterDot < raw.length) {
+                val after = decodeHostUnitAt(raw, afterDot)
+                if (after != null && (after.second.isLetterOrDigit() ||
+                        after.second == '-' || after.second == '_')
+                ) {
+                    return null
+                }
+            }
+            hostEnd = afterDot
+            pos = afterDot
+        }
+        val colonLength = colonUnitLengthAt(raw, pos)
+        if (colonLength > 0) {
+            var portEnd = skipIgnoredHostChars(raw, pos + colonLength)
+            var digits = 0
+            while (portEnd < raw.length) {
+                val digit = decodeHostUnitAt(raw, portEnd)
+                if (digit == null || !digit.second.isDigit()) break
+                digits++
+                portEnd = skipIgnoredHostChars(raw, portEnd + digit.first)
+            }
+            if (digits > 0) {
+                if (portEnd < raw.length) {
+                    val after = decodeHostUnitAt(raw, portEnd)
+                    if (after != null && (after.second.isLetterOrDigit() ||
+                            after.second == '-' || after.second == '_' ||
+                            after.second == '@')
+                    ) {
+                        return null
+                    }
+                }
+                hostEnd = portEnd
+                pos = portEnd
+            }
+        }
+    }
+
+    /* Expand left over subdomain labels (rr1---sn-....googlevideo),
+       whose letters, hyphens and dots may likewise be encoded. */
+    var hostStart = index
+    var labels = 0
+    while (labels < 16) {
+        /* A stripped tab escape may sit between the dot and the
+           label (rr1.\tgooglevideo.com). */
+        var dotEnd = hostStart
+        while (true) {
+            val ignored = ignoredHostCharLengthEndingAt(raw, dotEnd)
+            if (ignored == 0) break
+            dotEnd -= ignored
+        }
+        val labelDotLength = dotVariantLengthEndingAt(raw, dotEnd)
+        if (labelDotLength == 0) break
+        var labelEndBeforeDot = dotEnd - labelDotLength
+        while (true) {
+            val ignored = ignoredHostCharLengthEndingAt(raw, labelEndBeforeDot)
+            if (ignored == 0) break
+            labelEndBeforeDot -= ignored
+        }
+        var labelStart = labelEndBeforeDot
+        while (labelStart > 0) {
+            val ignored = ignoredHostCharLengthEndingAt(raw, labelStart)
+            if (ignored > 0) {
+                labelStart -= ignored
+                continue
+            }
+            if (separatorUnitEndingAt(raw, labelStart).first > 0) break
+            val unit = decodeHostUnitEndingAt(raw, labelStart) ?: break
+            if (unit.second.isLetterOrDigit() || unit.second == '-' ||
+                unit.second == '_'
+            ) {
+                labelStart -= unit.first
+            } else {
+                break
+            }
+        }
+        if (labelStart == labelEndBeforeDot) {
+            /* Leading-dot host (.googlevideo.com): keep the dot in
+               the span and let the context check look before it. */
+            hostStart = dotEnd - labelDotLength
+            break
+        }
+        hostStart = labelStart
+        labels++
+    }
+
+    /* URL token end: the signed query must go with the host, but
+       JSON structure around the value stays. Quotes, whitespace and
+       brackets end the token; a comma ends it only where JSON would
+       put a field separator, so a query comma cannot strand a
+       signature parameter after it. A backslash continues the token
+       (escaped slash, or a backslash path separator) except before
+       a quote, which is the string's own escape. */
+    var tokenEnd = hostEnd
+    while (tokenEnd < raw.length) {
+        val ch = raw[tokenEnd]
+        if (ch.isWhitespace() || ch == '"' || ch == '\'' || ch == '<' || ch == '>' ||
+            ch == '(' || ch == ')' || ch == '[' || ch == ']' || ch == '{' || ch == '}' ||
+            ch == '|' || ch == '^' || ch == '`' ||
+            ch == '＂' || ch == '＇' || ch == '＜' || ch == '＞' ||
+            ch == '（' || ch == '）' || ch == '［' || ch == '］' ||
+            ch == '｛' || ch == '｝' || ch == '｜' || ch == '＾' || ch == '｀'
+        ) {
+            break
+        }
+        if (ch == ',' || ch == '，') {
+            val following = raw.getOrNull(tokenEnd + 1)
+            if (following == null || following.isWhitespace() || following == '"' ||
+                following == '\'' || following == '}' || following == ']' ||
+                following == '＂' || following == '＇' ||
+                following == '｝' || following == '］'
+            ) {
+                break
+            }
+        }
+        if (ch == '\\') {
+            val following = raw.getOrNull(tokenEnd + 1)
+            if (following == null || following == '"' || following == '＂') break
+            tokenEnd += 2
+            continue
+        }
+        tokenEnd++
+    }
+
+    /* googlevideo.com:pass@evil.example / googlevideo.com%2f@evil:
+       an '@' (in any encoding) before the first path/query/fragment
+       delimiter (likewise encoded) means this was userinfo for
+       another host, not the authority. */
+    var scan = hostEnd
+    while (scan < tokenEnd) {
+        val unit = decodeHostUnitAt(raw, scan) ?: break
+        if (unit.second == '/' || unit.second == '\\' ||
+            unit.second == '?' || unit.second == '#'
+        ) {
+            break
+        }
+        if (unit.second == '@') return null
+        scan += unit.first
+    }
+
+    fun tokenTailContains(chars: String): Boolean {
+        var tail = hostEnd
+        while (tail < tokenEnd) {
+            val unit = decodeHostUnitAt(raw, tail) ?: break
+            if (unit.second in chars) return true
+            tail += unit.first
+        }
+        return false
+    }
+    val hasQuery = tokenTailContains("?#;")
+
+    /* Userinfo in front of the host belongs to the URL span.
+       Reviewer B6: ignored units directly before the host
+       (https://\u200bgooglevideo.com/...?sig, user@\u200bgooglevideo,
+       a literal/encoded tab or control there) are dropped inside a
+       host, so strip them at prefixEnd before looking for the '@',
+       the separators or the scheme colon; otherwise they break the
+       authority context and the signed URL escapes the scrub. This
+       cannot promote evil\u200bgooglevideo.com to a googlevideo
+       host: the label-start check above already rejected a letter,
+       hyphen or underscore in front of the ignored run. */
+    var prefixEnd = skipIgnoredHostCharsBackward(raw, hostStart)
+    val atLength = atUnitLengthEndingAt(raw, prefixEnd)
+    if (atLength > 0) {
+        var userinfoStart = prefixEnd - atLength
+        while (userinfoStart > 0) {
+            if (separatorUnitEndingAt(raw, userinfoStart).first > 0) break
+            val unit = decodeHostUnitEndingAt(raw, userinfoStart) ?: break
+            if (unit.second.isWhitespace() || unit.second == '"' ||
+                unit.second == '\'' || unit.second == '<' || unit.second == '>' ||
+                unit.second == '/' || unit.second == '\\' ||
+                unit.second == '?' || unit.second == '#' ||
+                unit.second == '[' || unit.second == ']' ||
+                unit.second == '{' || unit.second == '}' ||
+                unit.second == ',' || unit.second == ';' ||
+                unit.second == '(' || unit.second == ')'
+            ) {
+                break
+            }
+            userinfoStart -= unit.first
+        }
+        prefixEnd = userinfoStart
+    }
+
+    /* Authority context before the host (or its userinfo): count
+       separator units and an optional scheme colon. Ignored units
+       between separator units (https:/\u200b/googlevideo.com) are
+       stripped before each unit is read, for the same reason as at
+       prefixEnd above; a single path separator in front of them
+       (youtube.com/\u200bgooglevideo.com) still counts as one. */
+    var separatorStart = prefixEnd
+    var separatorCount = 0
+    var firstSeparatorIsBackslash = false
+    while (true) {
+        val stripped = skipIgnoredHostCharsBackward(raw, separatorStart)
+        val (unitLength, isBackslash) = separatorUnitEndingAt(raw, stripped)
+        if (unitLength == 0) break
+        if (separatorCount == 0) firstSeparatorIsBackslash = isBackslash
+        separatorCount++
+        separatorStart = stripped - unitLength
+    }
+    /* Ignored units between the scheme colon and the separators
+       (https:\u200b//googlevideo.com, https:\u200b/googlevideo.com)
+       must not hide the colon either, or the single-separator form
+       reads as a path segment of another host. */
+    val contextEnd = skipIgnoredHostCharsBackward(raw, separatorStart)
+
+    fun schemeStart(end: Int): Int {
+        var start = end
+        while (start > 0) {
+            val unit = decodeHostUnitEndingAt(raw, start) ?: break
+            if (unit.second.isLetterOrDigit() || unit.second == '+' ||
+                unit.second == '-' || unit.second == '.'
+            ) {
+                start -= unit.first
+            } else {
+                break
+            }
+        }
+        return start
+    }
+
+    if (separatorCount >= 2 || (separatorCount == 1 &&
+            colonUnitLengthEndingAt(raw, contextEnd) > 0)
+    ) {
+        /* scheme://host, //host, scheme:/host, https:\\host, and
+           their escaped/percent-encoded/fullwidth spellings. */
+        val colonLength = colonUnitLengthEndingAt(raw, contextEnd)
+        if (colonLength == 0) return separatorStart to tokenEnd
+        return schemeStart(contextEnd - colonLength) to tokenEnd
+    }
+    if (separatorCount == 1) {
+        /* A single '/' is a path segment of another host
+           (youtube.com/googlevideo.com/...): leave it. A single
+           backslash is not valid JSON string content, so a
+           backslash-led googlevideo URL in corrupt raw is treated
+           as a URL and scrubbed when it carries a query. */
+        return if (firstSeparatorIsBackslash && hasQuery) {
+            separatorStart to tokenEnd
+        } else {
+            null
+        }
+    }
+
+    /* No separators: scheme:host, or a schemeless host at a value
+       boundary. Both need a path/query tail so a bare host mention
+       in a title or an email-like value is preserved; the schemeless
+       form needs a query, which is where the signature lives. */
+    val colonLength = colonUnitLengthEndingAt(raw, prefixEnd)
+    if (colonLength > 0) {
+        if (!tokenTailContains("/\\?#;")) return null
+        return schemeStart(prefixEnd - colonLength) to tokenEnd
+    }
+    if (!hasQuery) return null
+    if (prefixEnd == 0) return prefixEnd to tokenEnd
+    val previous = decodeHostUnitEndingAt(raw, prefixEnd)?.second
+    val atValueBoundary = previous != null && (previous.isWhitespace() ||
+        previous == '"' || previous == '\'' || previous == '(' ||
+        previous == '[' || previous == '{' || previous == ',' ||
+        previous == ';' || previous == '=' || previous == '<' ||
+        previous == '>' || previous == '&' || previous == '?' ||
+        previous == '#' || previous == '|' || previous == '!' ||
+        previous == '.')
+    return if (atValueBoundary) prefixEnd to tokenEnd else null
+}
+
+/* Sanitize the url field of every entry copied verbatim from a stored
+   fav_list, so a legacy signed URL is not re-persisted by a toggle
+   that merely carries the other entries over. Non-object entries are
+   dropped instead of throwing on copy. */
+internal fun sanitizedFavoriteEntries(
+    array: org.json.JSONArray,
+    excludeIndex: Int = -1
+): org.json.JSONArray {
+    val next = org.json.JSONArray()
+    for (index in 0 until array.length()) {
+        if (index == excludeIndex) continue
+        val entry = array.optJSONObject(index) ?: continue
+        val id = entry.optString("id")
+        entry.put("url", sanitizedPersistedTrackUrl(entry.optString("url"), id))
+        next.put(entry)
+    }
+    return next
+}
 
 private object WidgetRenderer {
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -84,9 +1103,16 @@ private object WidgetRenderer {
     private const val FULL_UPDATE_MIN_INTERVAL_MS = 250L
     /* Efficiency #1: widget IDs are cached instead of two
        getAppWidgetIds IPCs per ticker second (four counting the service's
-       has-widgets check). Provider callbacks keep the cache current; the
-       TTL is a safety net for changes made while this process was dead. */
+       has-widgets check). IDs are derived only from AppWidgetManager
+       (run-2 #29): provider callbacks merely invalidate the cache, since
+       the providers are exported and callback IDs are attacker-supplied.
+       The TTL is a safety net for changes made while this process was
+       dead. */
     private const val WIDGET_IDS_TTL_MS = 60_000L
+    /* Bound on IDs rendered per provider, so even a manager list far
+       beyond any real home screen cannot make a render/tick loop over
+       unbounded IPCs. */
+    private const val MAX_WIDGET_IDS_PER_PROVIDER = 128
     private const val ARTWORK_RETRY_BASE_MS = 5_000L
     private const val ARTWORK_RETRY_MAX_MS = 300_000L
     @Volatile private var lastExternalUpdateMs = 0L
@@ -227,12 +1253,19 @@ private object WidgetRenderer {
             }
         }
         val manager = AppWidgetManager.getInstance(context)
+        /* The manager is the only source of truth for widget IDs
+           (run-2 #29); callback-supplied IDs never enter the cache. */
         val compact = manager.getAppWidgetIds(ComponentName(context, KuroCompactWidgetProvider::class.java))
+            .take(MAX_WIDGET_IDS_PER_PROVIDER).toIntArray()
         val square = manager.getAppWidgetIds(ComponentName(context, KuroSquareWidgetProvider::class.java))
+            .take(MAX_WIDGET_IDS_PER_PROVIDER).toIntArray()
         synchronized(stateLock) {
             cachedCompactIds = compact
             cachedSquareIds = square
             cachedWidgetIdsAtMs = now
+            /* Evict layout choices for widgets that no longer exist, so
+               the map stays bounded by the real square widgets. */
+            largeUsesCompactLayout.keys.retainAll(square.toSet())
         }
         return compact.copyOf() to square.copyOf()
     }
@@ -242,31 +1275,29 @@ private object WidgetRenderer {
         return compactIds.isNotEmpty() || squareIds.isNotEmpty()
     }
 
-    /* Provider callbacks keep the ID cache current between TTL refreshes.
-       onUpdate may carry only the newly placed widget, so merge instead of
-       replacing; removals arrive via onDeleted. */
-    fun onWidgetsUpdated(compact: Boolean, ids: IntArray) {
-        synchronized(stateLock) {
-            if (compact) {
-                cachedCompactIds = ((cachedCompactIds?.toList() ?: emptyList()) + ids.toList()).distinct().toIntArray()
-            } else {
-                cachedSquareIds = ((cachedSquareIds?.toList() ?: emptyList()) + ids.toList()).distinct().toIntArray()
-            }
-            /* Only stamp the TTL once both lists are known; otherwise the
-               next widgetIds() call fills in the missing provider. */
-            if (cachedCompactIds != null && cachedSquareIds != null) {
-                cachedWidgetIdsAtMs = android.os.SystemClock.elapsedRealtime()
-            }
-        }
+    /* Run-2 #29: the providers are exported, so any app can send
+       APPWIDGET_UPDATE / APPWIDGET_DELETED broadcasts with arbitrary
+       appWidgetIds. Callback IDs are therefore never merged into (or
+       removed from) the render cache and never re-stamp its TTL: a
+       callback only invalidates the cache, and the next widgetIds()
+       re-derives the real IDs from AppWidgetManager. That keeps the
+       cache bounded by actually-placed widgets no matter how many
+       fake IDs a broadcast carries, and a forged deletion cannot stop
+       real widgets updating. The coalesced render that follows a
+       callback pays the two manager IPCs at most once per interval. */
+    fun onWidgetsUpdated(@Suppress("UNUSED_PARAMETER") compact: Boolean, @Suppress("UNUSED_PARAMETER") ids: IntArray) {
+        invalidateWidgetIdsCache()
     }
 
-    fun onWidgetsDeleted(compact: Boolean, ids: IntArray) {
+    fun onWidgetsDeleted(@Suppress("UNUSED_PARAMETER") compact: Boolean, @Suppress("UNUSED_PARAMETER") ids: IntArray) {
+        invalidateWidgetIdsCache()
+    }
+
+    private fun invalidateWidgetIdsCache() {
         synchronized(stateLock) {
-            if (compact) {
-                cachedCompactIds = cachedCompactIds?.filterNot { it in ids }?.toIntArray()
-            } else {
-                cachedSquareIds = cachedSquareIds?.filterNot { it in ids }?.toIntArray()
-            }
+            cachedCompactIds = null
+            cachedSquareIds = null
+            cachedWidgetIdsAtMs = 0L
         }
     }
 
@@ -862,42 +1893,71 @@ class KuroWidgetActionReceiver : android.content.BroadcastReceiver() {
     }
 
     private fun toggleFavorite(context: Context, controller: MediaController) {
-        /* Bind the deferred remote write to the account that was current
-           when the user tapped, not whichever account is current when the
-           IO coroutine runs. */
+        /* Bind the whole toggle (local read/write and the deferred
+           remote write) to the account session that was current when
+           the user tapped, not whichever account is current later. */
         val generation = runCatching {
             com.ayashii.kuro.data.auth.AuthManager.getInstance().currentAccountGeneration()
         }.getOrNull()
+        val fingerprint = currentAccountFingerprint()
         val persisted = loadPersistedTrack(context)
         val metadata = controller.currentMediaItem?.mediaMetadata
         val id = controller.currentMediaItem?.mediaId?.takeIf { it.isNotBlank() } ?: persisted?.id ?: return
         val prefs = context.getSharedPreferences("kuro_favorites", Context.MODE_PRIVATE)
-        val array = try { org.json.JSONArray(prefs.getString("fav_list", "[]")) } catch (_: Exception) { org.json.JSONArray() }
-        val match = (0 until array.length()).firstOrNull { array.optJSONObject(it)?.optString("id") == id }
-        val isNowLiked = match == null
-        if (match != null) {
-            val next = org.json.JSONArray()
-            for (index in 0 until array.length()) if (index != match) next.put(array.getJSONObject(index))
-            prefs.edit().putString("fav_list", next.toString())
-                .putString("fav_account_fp", currentAccountFingerprint().orEmpty()).apply()
-        } else {
-            val newEntry = org.json.JSONObject().apply {
-                put("id", id)
-                put("url", metadata?.extras?.getString(WIDGET_SOURCE_URL_KEY)
-                    ?: controller.currentMediaItem?.localConfiguration?.uri?.toString()
-                    ?: persisted?.url.orEmpty())
-                put("title", metadata?.title?.toString() ?: persisted?.title.orEmpty())
-                put("artist", metadata?.artist?.toString() ?: persisted?.artist.orEmpty())
-                put("thumbnailUrl", metadata?.artworkUri?.toString() ?: persisted?.thumbnailUrl.orEmpty())
-                put("durationSeconds", (controller.duration.takeIf { it > 0 }?.div(1000L)) ?: persisted?.durationSeconds ?: 0L)
+        /* The whole read-modify-write runs under FavoritesStoreLock,
+           the lock the ViewModel's logout clear and favorites writer
+           also hold. The generation/fingerprint recheck inside the
+           lock is therefore atomic against that clear: this toggle
+           either lands before the clear (which removes it) or sees
+           the new session and writes nothing -- it can no longer
+           apply() the previous account's list after the clear. */
+        val isNowLiked = synchronized(FavoritesStoreLock.lock) {
+            if (!isToggleSessionCurrent(generation, fingerprint)) return
+            /* Run-2 #30: a stale fav_list tagged with a previous
+               account's fingerprint is deleted and treated as empty,
+               never imported into (and retagged as) this account's
+               favorites. */
+            val array = readFavoritesArray(prefs)
+            val match = (0 until array.length()).firstOrNull { array.optJSONObject(it)?.optString("id") == id }
+            val liked = match == null
+            val next = if (match != null) {
+                sanitizedFavoriteEntries(array, excludeIndex = match)
+            } else {
+                org.json.JSONArray().apply {
+                    put(org.json.JSONObject().apply {
+                        put("id", id)
+                        /* Never localConfiguration.uri: that is the
+                           resolved signed stream URL. Source extra,
+                           persisted source URL, else the watch URL
+                           derived from the mediaId (or empty). L2: a
+                           legacy snapshot's signed googlevideo URL is
+                           likewise dropped by the sanitizer. */
+                        put("url", sanitizedPersistedTrackUrl(
+                            metadata?.extras?.getString(WIDGET_SOURCE_URL_KEY)
+                                ?.takeIf { it.isNotBlank() }
+                                ?: persisted?.url?.takeIf { it.isNotBlank() },
+                            id
+                        ))
+                        put("title", metadata?.title?.toString() ?: persisted?.title.orEmpty())
+                        put("artist", metadata?.artist?.toString() ?: persisted?.artist.orEmpty())
+                        put("thumbnailUrl", metadata?.artworkUri?.toString() ?: persisted?.thumbnailUrl.orEmpty())
+                        put("durationSeconds", (controller.duration.takeIf { it > 0 }?.div(1000L)) ?: persisted?.durationSeconds ?: 0L)
+                    })
+                    val carried = sanitizedFavoriteEntries(array)
+                    for (index in 0 until carried.length()) {
+                        put(carried.getJSONObject(index))
+                    }
+                }
             }
-            val next = org.json.JSONArray()
-            next.put(newEntry)
-            for (index in 0 until array.length()) next.put(array.getJSONObject(index))
+            /* Recheck immediately before the write, still under the
+               lock, so a switch during preparation cannot land this
+               account's toggle (and fingerprint) in the next one. */
+            if (!isToggleSessionCurrent(generation, fingerprint)) return
             prefs.edit().putString("fav_list", next.toString())
-                .putString("fav_account_fp", currentAccountFingerprint().orEmpty()).apply()
+                .putString("fav_account_fp", fingerprint.orEmpty()).apply()
+            invalidateFavoriteIdsCache()
+            liked
         }
-        invalidateFavoriteIdsCache()
         if (persisted != null && persisted.id == id) {
             context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
                 .edit()
@@ -927,8 +1987,14 @@ internal fun persist(context: Context, controller: Player) {
     if (item != null && metadata != null) {
         val track = Track(
             id = item.mediaId,
-            url = metadata.extras?.getString(WIDGET_SOURCE_URL_KEY)
-                ?: item.localConfiguration?.uri?.toString().orEmpty(),
+            /* Never localConfiguration.uri (signed stream URL) in the
+               persisted widget snapshot; watch URL from the mediaId
+               instead when the source extra is absent. */
+            url = sanitizedPersistedTrackUrl(
+                metadata.extras?.getString(WIDGET_SOURCE_URL_KEY)
+                    ?.takeIf { it.isNotBlank() },
+                item.mediaId
+            ),
             title = metadata.title?.toString().orEmpty(),
             artist = metadata.artist?.toString().orEmpty(),
             thumbnailUrl = metadata.artworkUri?.toString().orEmpty(),
@@ -970,24 +2036,76 @@ internal fun invalidateFavoriteIdsCache() {
     }
 }
 
+/* Run-2 #30: favorites tagged with a different (or since logged-out)
+   account's fingerprint are not this session's to display, merge, or
+   retag, mirroring MusicViewModel.loadStoredFavorites. A mismatched
+   list is deleted before it can be read or rewritten; untagged rows
+   are anonymous/local favorites and stay. Returns true when a stale
+   list was dropped. */
+/* Whether the session a favorite toggle was bound to is still the
+   current one. Generation is authoritative; the fingerprint must
+   also still match (and is the only check when the generation could
+   not be captured). Callers recheck this under FavoritesStoreLock
+   immediately before writing. */
+private fun isToggleSessionCurrent(generation: Long?, fingerprint: String?): Boolean {
+    if (currentAccountFingerprint() != fingerprint) return false
+    if (generation == null) return true
+    return runCatching {
+        com.ayashii.kuro.data.auth.AuthManager.getInstance()
+            .isCurrentAccountGeneration(generation)
+    }.getOrDefault(false)
+}
+
+private fun dropStaleFavorites(
+    prefs: android.content.SharedPreferences
+): Boolean {
+    /* Under the shared favorites lock, comparing against the
+       fingerprint current at removal time -- never one captured
+       earlier. A caller bound to a previous account therefore
+       cannot delete the next account's freshly written list; it can
+       only drop a list that is stale for the session current now. */
+    return synchronized(FavoritesStoreLock.lock) {
+        val storedFp = prefs.getString("fav_account_fp", null)?.takeIf { it.isNotBlank() }
+        if (storedFp == null || storedFp == currentAccountFingerprint()) {
+            false
+        } else {
+            prefs.edit().remove("fav_list").remove("fav_account_fp").commit()
+            invalidateFavoriteIdsCache()
+            true
+        }
+    }
+}
+
+private fun readFavoritesArray(
+    prefs: android.content.SharedPreferences
+): org.json.JSONArray {
+    if (dropStaleFavorites(prefs)) return org.json.JSONArray()
+    /* L7: guarded parse; corrupt/over-budget fails closed to empty. */
+    return parsePersistedTrackArray(prefs.getString("fav_list", "[]"))
+        ?: org.json.JSONArray()
+}
+
 internal fun cachedFavoriteIds(context: Context): Set<String>? {
-    val raw = context.getSharedPreferences("kuro_favorites", Context.MODE_PRIVATE)
-        .getString("fav_list", null)
+    val prefs = context.getSharedPreferences("kuro_favorites", Context.MODE_PRIVATE)
+    /* Run-2 #30: never expose a previous account's favorite IDs (the
+       notification and widget star read through here). Empty set, not
+       null, so callers do not fall back to a stale track flag. */
+    if (dropStaleFavorites(prefs)) return emptySet()
+    val raw = prefs.getString("fav_list", null)
     synchronized(favoriteIdsLock) {
         if (favoriteIdsCached && (raw === cachedFavoriteRaw || raw == cachedFavoriteRaw)) {
             return cachedFavoriteIdSet
         }
     }
+    /* L7: guarded parse; corrupt/over-budget stays null so callers
+       fall back to the track's own flag, as before. */
     val parsed: Set<String>? = raw?.let {
-        try {
-            val array = org.json.JSONArray(it)
+        parsePersistedTrackArray(it)?.let { array ->
             val ids = HashSet<String>(array.length())
             for (index in 0 until array.length()) {
                 array.optJSONObject(index)?.optString("id")?.takeIf(String::isNotBlank)?.let(ids::add)
             }
             ids
-        } catch (_: Exception) {
-            null
         }
     }
     synchronized(favoriteIdsLock) {
@@ -1002,14 +2120,37 @@ private fun isFavorite(context: Context, id: String): Boolean =
     cachedFavoriteIds(context)?.contains(id) == true
 
 private fun encodeTrack(track: Track) = org.json.JSONObject().apply {
-    put("id", track.id); put("url", track.url); put("title", track.title); put("artist", track.artist)
+    /* L2: the snapshot never stores a signed googlevideo URL. */
+    put("id", track.id); put("url", sanitizedPersistedTrackUrl(track.url, track.id))
+    put("title", track.title); put("artist", track.artist)
     put("thumbnailUrl", track.thumbnailUrl); put("durationSeconds", track.durationSeconds); put("isFavorite", track.isFavorite)
 }.toString()
 
-private fun decodeTrack(raw: String): Track? = try {
-    val data = org.json.JSONObject(raw)
-    Track(data.getString("id"), data.optString("url"), data.optString("title"), data.optString("artist"), data.optString("thumbnailUrl"), data.optLong("durationSeconds"), isFavorite = data.optBoolean("isFavorite"))
-} catch (_: Exception) { null }
+/* L7: the persisted snapshot is parsed on widget render and service
+   start; guard depth/node count (a legitimate snapshot is one flat
+   object, ~15 nodes) and catch StackOverflowError so a corrupt value
+   drops to null instead of crash-looping. L2: a legacy snapshot's
+   signed googlevideo URL is replaced by the watch URL on load, so it
+   is never copied into fav_list or re-persisted. */
+private fun decodeTrack(raw: String): Track? {
+    if (raw.isBlank() ||
+        JsonGuard.depthExceeds(raw, MAX_PERSISTED_TRACK_JSON_DEPTH) ||
+        JsonGuard.nodeCountExceeds(raw, MAX_WIDGET_SNAPSHOT_JSON_NODES)
+    ) {
+        return null
+    }
+    return try {
+        val data = org.json.JSONObject(raw)
+        val id = data.getString("id")
+        Track(id, sanitizedPersistedTrackUrl(data.optString("url"), id), data.optString("title"), data.optString("artist"), data.optString("thumbnailUrl"), data.optLong("durationSeconds"), isFavorite = data.optBoolean("isFavorite"))
+    } catch (_: Exception) {
+        null
+    } catch (_: StackOverflowError) {
+        null
+    }
+}
+
+private const val MAX_WIDGET_SNAPSHOT_JSON_NODES = 1_024
 
 /* In-app updates (playback state, logout) render immediately; only the
    exported providers' broadcasts go through the coalescing update(). */

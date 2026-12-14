@@ -41,6 +41,16 @@ interface IPlayerQueueManager {
 
 object PlayerQueueManager : IPlayerQueueManager {
 
+    /* Hard queue bound (audit run-2 #43): a remote/synced playlist is
+       installed as a window of at most this many tracks around the track
+       being played, keeping up to QUEUE_HISTORY_KEEP tracks before it and
+       the upcoming side as far as the bound allows — the same window the
+       persisted-queue restore already applies, so playing and cold-start
+       restore behave identically. Queues at or under the bound (every
+       realistic user playlist) are installed whole, untouched. */
+    private const val MAX_QUEUE_SIZE = 1_000
+    private const val QUEUE_HISTORY_KEEP = 50
+
     private val lock = Any()
     private val queue = ArrayList<Track>()
     private val playbackHistory = ArrayDeque<Int>()
@@ -103,10 +113,61 @@ object PlayerQueueManager : IPlayerQueueManager {
         }
     }
 
+    /**
+     * Window [tracks] to at most [maxSize] entries around [anchorIndex]:
+     * history before the anchor is trimmed first (keeping up to
+     * [QUEUE_HISTORY_KEEP] previous tracks), the upcoming side is kept as
+     * far as the bound allows. Returns the window and the anchor's index
+     * inside it. Lists at or under the bound pass through whole.
+     */
+    private fun windowedQueue(
+        tracks: List<Track>,
+        anchorIndex: Int,
+        maxSize: Int = MAX_QUEUE_SIZE
+    ): Pair<List<Track>, Int> {
+        if (tracks.isEmpty()) return tracks to -1
+        val anchor = anchorIndex.coerceIn(0, tracks.size - 1)
+        if (tracks.size <= maxSize) return tracks to anchor
+        val windowStart = (anchor - QUEUE_HISTORY_KEEP)
+            .coerceIn(0, tracks.size - maxSize)
+        val window = tracks.subList(windowStart, windowStart + maxSize).toList()
+        return window to (anchor - windowStart)
+    }
+
+    /**
+     * Free one slot when the queue is at [MAX_QUEUE_SIZE] so a single
+     * user-added/inserted track still fits without growing past the bound.
+     * The oldest already-played track goes first; only when there is no
+     * played history (current is first) is the farthest upcoming track
+     * dropped instead. History/deck indices are remapped. Caller holds
+     * `lock` and has checked the queue is non-empty.
+     */
+    private fun makeRoomForOneLocked() {
+        if (queue.size < MAX_QUEUE_SIZE) return
+        val current = _currentIndex.value
+        val dropIndex = if (current > 0) 0 else queue.size - 1
+        if (dropIndex == current) return
+        queue.removeAt(dropIndex)
+        if (dropIndex < current) {
+            _currentIndex.value = current - 1
+        }
+        val remappedHistory = playbackHistory
+            .filter { it != dropIndex }
+            .map { if (it > dropIndex) it - 1 else it }
+        playbackHistory.clear()
+        playbackHistory.addAll(remappedHistory.compactValidIndices())
+        val remappedDeck = shuffleDeck
+            .filter { it != dropIndex }
+            .map { if (it > dropIndex) it - 1 else it }
+        shuffleDeck.clear()
+        shuffleDeck.addAll(remappedDeck.compactValidIndices())
+    }
+
     override fun setQueue(tracks: List<Track>, startIndex: Int) {
         synchronized(lock) {
+            val (window, validIndex) = windowedQueue(tracks, startIndex)
             queue.clear()
-            queue.addAll(tracks)
+            queue.addAll(window)
             playbackHistory.clear()
             _consecutiveErrors.value = 0
             if (queue.isEmpty()) {
@@ -114,7 +175,6 @@ object PlayerQueueManager : IPlayerQueueManager {
                 _currentTrack.value = null
                 shuffleDeck.clear()
             } else {
-                val validIndex = startIndex.coerceIn(0, queue.size - 1)
                 _currentIndex.value = validIndex
                 _currentTrack.value = queue[validIndex]
                 shuffleDeck.clear()
@@ -132,13 +192,22 @@ object PlayerQueueManager : IPlayerQueueManager {
             val isDifferentQueue = newQueue.size != queue.size ||
                 newQueue.indices.any { newQueue[it].id != queue[it].id }
             if (newQueue.isNotEmpty() && isDifferentQueue) {
+                /* Same bound as setQueue: an oversized remote/synced
+                   playlist installs as a window around the played track.
+                   If the track is not in the list it is appended after
+                   the window, so the window leaves one slot for it. */
+                val anchor = newQueue.indexOfFirst { it.id == track.id }
+                val (window, windowAnchor) = if (anchor != -1) {
+                    windowedQueue(newQueue, anchor)
+                } else {
+                    windowedQueue(newQueue, 0, MAX_QUEUE_SIZE - 1)
+                }
                 queue.clear()
-                queue.addAll(newQueue)
+                queue.addAll(window)
                 playbackHistory.clear()
-                val idx = queue.indexOfFirst { it.id == track.id }
-                if (idx != -1) {
-                    _currentIndex.value = idx
-                    _currentTrack.value = queue[idx]
+                if (anchor != -1) {
+                    _currentIndex.value = windowAnchor
+                    _currentTrack.value = queue[windowAnchor]
                 } else {
                     queue.add(track)
                     _currentIndex.value = queue.size - 1
@@ -164,6 +233,10 @@ object PlayerQueueManager : IPlayerQueueManager {
                     _currentTrack.value = track
                     shuffleDeck.clear()
                 } else {
+                    /* At the bound, free a slot first (oldest played
+                       track, else farthest upcoming) so repeated
+                       insert-plays cannot grow the queue past it. */
+                    makeRoomForOneLocked()
                     val insertIdx = (_currentIndex.value + 1).coerceIn(0, queue.size)
                     queue.add(insertIdx, track)
                     val remappedHistory = playbackHistory.map { if (it >= insertIdx) it + 1 else it }
@@ -201,6 +274,9 @@ object PlayerQueueManager : IPlayerQueueManager {
 
     override fun addToQueue(track: Track) {
         synchronized(lock) {
+            /* Same bound: at the cap the oldest played track (else the
+               farthest upcoming) makes room for the user's addition. */
+            makeRoomForOneLocked()
             queue.add(track)
             val newIndex = queue.size - 1
             if (_queueState.value.isEmpty() || _currentIndex.value == -1) {
@@ -247,6 +323,9 @@ object PlayerQueueManager : IPlayerQueueManager {
         minHistoryKeep: Int
     ): Int {
         if (tracks.isEmpty() || maxQueueSize <= 0) return 0
+        /* A caller-supplied cap can only tighten the hard queue bound,
+           never raise it. */
+        val effectiveMaxQueueSize = minOf(maxQueueSize, MAX_QUEUE_SIZE)
         synchronized(lock) {
             val current = _currentIndex.value
             if (queue.isEmpty() || current !in queue.indices) {
@@ -254,7 +333,7 @@ object PlayerQueueManager : IPlayerQueueManager {
                    and point at the first appended track, mirroring
                    addToQueue on an empty queue. Existing entries (a
                    stale queue with no current) are kept, not replaced. */
-                val room = (maxQueueSize - queue.size).coerceAtLeast(0)
+                val room = (effectiveMaxQueueSize - queue.size).coerceAtLeast(0)
                 val additions = tracks.take(room)
                 if (additions.isEmpty()) return 0
                 val firstNewIndex = queue.size
@@ -272,10 +351,10 @@ object PlayerQueueManager : IPlayerQueueManager {
             }
 
             val historyKeep = minHistoryKeep.coerceAtLeast(0)
-            val overflow = queue.size + tracks.size - maxQueueSize
+            val overflow = queue.size + tracks.size - effectiveMaxQueueSize
             val droppableHistory = (current - historyKeep).coerceAtLeast(0)
             val dropCount = if (overflow > 0) minOf(overflow, droppableHistory) else 0
-            val cappedRoom = (maxQueueSize - (queue.size - dropCount)).coerceAtLeast(0)
+            val cappedRoom = (effectiveMaxQueueSize - (queue.size - dropCount)).coerceAtLeast(0)
             /* No upcoming track (mirrors hasNext/getNextTrack): with
                shuffle the deck decides, not the index — a large user
                queue can be fully played with current near the front,
@@ -296,7 +375,7 @@ object PlayerQueueManager : IPlayerQueueManager {
             } else {
                 maxOf(
                     cappedRoom,
-                    (maxQueueSize - historyKeep - 1).coerceAtLeast(1)
+                    (effectiveMaxQueueSize - historyKeep - 1).coerceAtLeast(1)
                 )
             }
             val additions = tracks.take(room)

@@ -71,7 +71,6 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -112,7 +111,7 @@ import com.ayashii.kuro.ui.components.QueueBottomSheet
 import com.ayashii.kuro.ui.components.SettingsDialog
 import com.ayashii.kuro.ui.components.TrackItem
 import com.ayashii.kuro.ui.components.TrackOptionsBottomSheet
-import com.ayashii.kuro.ui.components.rememberReducedMotion
+import com.ayashii.kuro.ui.motion.rememberReduceMotion
 import com.ayashii.kuro.ui.theme.KuroAppTheme
 import com.ayashii.kuro.ui.theme.KuroRadius
 import com.ayashii.kuro.ui.theme.KuroSpacing
@@ -125,6 +124,7 @@ import com.ayashii.kuro.ui.theme.Typography
 import com.ayashii.kuro.ui.theme.ArtworkBucket
 import com.ayashii.kuro.ui.theme.artworkUrl
 import com.ayashii.kuro.viewmodel.MusicViewModel
+import kotlinx.coroutines.delay
 
 private fun resolveEffectiveLayout(section: HomeSection): HomeSectionType = section.layoutType
 
@@ -138,33 +138,42 @@ internal sealed interface HomeUiState {
 }
 
 /**
- * Entrance stagger untuk shelf Home: fade + slide 10dp, delay 24ms per urutan
- * shelf. HANYA dijalankan sekali per sesi proses (flag rememberSaveable
- * "animatedOnce"); setelah itu konten tampil langsung tanpa stagger sehingga
- * reorder/kembali navigasi tidak menganimasi ulang. Reduced motion: fade pendek
- * saja, tanpa slide.
+ * Entrance stagger per section Home: fade + naik 10dp, delay 45ms per
+ * urutan section, durasi 300ms (total maks 225+300=525ms < 600ms).
+ *
+ * [playEntrance] adalah state di [HomeShelvesColumn] yang hanya true
+ * selama jendela stagger pertama (~600 ms) lalu dimatikan permanen;
+ * flag "sudah main" dihoist ke HomeScreen (rememberSaveable di luar
+ * cabang Loading/Sections) supaya tidak hilang saat cabang berganti.
+ * Section yang baru ter-compose setelah jendela lewat (scroll ke
+ * bawah/atas, ganti genre, rotasi, kembali dari tab lain) tampil
+ * langsung tanpa stagger ulang. Reduce motion membuat [playEntrance]
+ * false sejak awal: langsung tampil, tanpa slide/fade.
+ *
+ * Progress dibaca hanya di graphicsLayer, jadi animasi tidak
+ * me-recompose isi section per frame.
  */
 @Composable
 private fun ShelfStaggerEntrance(
     order: Int,
+    playEntrance: Boolean,
     content: @Composable () -> Unit
 ) {
-    val reducedMotion = rememberReducedMotion()
-    var animatedOnce by rememberSaveable { mutableStateOf(false) }
-    val playEntrance = !animatedOnce && !reducedMotion
-
-    val progress = remember { Animatable(if (playEntrance) 0f else 1f) }
+    /* Tangkap keputusan sekali: flip playEntrance saat jendela stagger
+       ditutup hanya memengaruhi item yang baru ter-compose, tidak
+       memotong animasi item ini di tengah jalan. */
+    val shouldPlay = remember { playEntrance }
+    val progress = remember { Animatable(if (shouldPlay) 0f else 1f) }
     LaunchedEffect(Unit) {
-        if (playEntrance) {
+        if (shouldPlay) {
             progress.animateTo(
                 1f,
                 tween(
-                    durationMillis = 280,
-                    delayMillis = (order * 24).coerceAtMost(240),
+                    durationMillis = KuroMotion.DURATION_MEDIUM,
+                    delayMillis = (order * 45).coerceAtMost(225),
                     easing = KuroMotion.EmphasizedDecelerate
                 )
             )
-            animatedOnce = true
         } else if (progress.value < 1f) {
             progress.snapTo(1f)
         }
@@ -173,8 +182,8 @@ private fun ShelfStaggerEntrance(
     Box(
         modifier = Modifier.graphicsLayer {
             val p = progress.value
-            alpha = if (playEntrance || progress.value < 1f) p else 1f
-            translationX = if (playEntrance) (1f - p) * 10.dp.toPx() else 0f
+            alpha = p
+            translationY = (1f - p) * 10.dp.toPx()
         }
     ) {
         content()
@@ -193,9 +202,38 @@ internal fun HomeShelvesColumn(
     onMoreClick: (Track) -> Unit,
     onPlayNext: (Track) -> Unit = {},
     onAddQueue: (Track) -> Unit = {},
-    onSelectExplore: (String) -> Unit
+    onSelectExplore: (String) -> Unit,
+    /* Flag "stagger sudah main" milik HomeScreen (rememberSaveable di
+       luar cabang kondisional Loading/Sections): kolom ini bisa dibuang
+       dan di-compose lagi (Loading, ganti genre/tab, rotasi) tanpa flag
+       ikut hilang, jadi stagger benar-benar hanya sekali. */
+    staggerAlreadyPlayed: Boolean = false,
+    onStaggerPlayed: () -> Unit = {}
 ) {
     val haptic = LocalHapticFeedback.current
+    val reduceMotion = rememberReduceMotion()
+    /* playStagger adalah STATE yang dimatikan setelah jendela stagger
+       lewat, bukan remember konstan: item lazy yang baru ter-compose
+       sesudahnya (scroll bawah/atas, ganti genre) menerima
+       playEntrance=false dan tampil langsung, bukan fade ulang.
+       Keputusan awal ditangkap sekali dari flag hoisted; onStaggerPlayed
+       langsung mengunci flag di HomeScreen supaya komposisi kolom
+       berikutnya tidak memutar ulang, sementara jendela yang sedang
+       jalan di komposisi ini tetap selesai. */
+    var playStagger by remember {
+        mutableStateOf(!staggerAlreadyPlayed && !reduceMotion)
+    }
+    LaunchedEffect(Unit) {
+        onStaggerPlayed()
+        if (playStagger) {
+            /* Jendela stagger: delay maks 225 ms + durasi 300 ms = 525 ms;
+               600 ms memberi margin sebelum dimatikan. Item yang sudah
+               ter-compose saat itu progress-nya sudah 1, jadi mematikan
+               flag tidak menimbulkan lompatan visual. */
+            delay(600L)
+            playStagger = false
+        }
+    }
     LazyColumn(
         state = listState,
         modifier = Modifier.fillMaxSize(),
@@ -208,49 +246,53 @@ internal fun HomeShelvesColumn(
 
             item(key = "sec_header_${idx}_${section.title}") {
                 val playableSongs = section.tracks.filter { !it.isCollection && !it.isArtistProfile }
-                if (layoutType == HomeSectionType.SIMILAR_TO) {
-                    SimilarToSectionHeader(
-                        title = section.title,
-                        avatarUrl = section.headerAvatarUrl.artworkUrl(ArtworkBucket.SMALL)
-                            ?: section.tracks.firstOrNull()?.artworkUrl(ArtworkBucket.SMALL),
-                        onClick = {
-                            section.tracks.firstOrNull()?.let { first ->
-                                onItemTap(first, section.tracks)
-                            }
-                        }
-                    )
-                } else if (layoutType == HomeSectionType.SPEED_DIAL) {
-                    SpeedDialSectionHeader(
-                        title = section.title,
-                        onClick = {
-                            if (playableSongs.isNotEmpty()) {
-                                onPlayImmediately(playableSongs.first(), playableSongs)
-                            } else {
+                /* Header ikut stagger section yang sama (delay
+                   identik) supaya section muncul sebagai satu unit. */
+                ShelfStaggerEntrance(order = idx, playEntrance = playStagger) {
+                    if (layoutType == HomeSectionType.SIMILAR_TO) {
+                        SimilarToSectionHeader(
+                            title = section.title,
+                            avatarUrl = section.headerAvatarUrl.artworkUrl(ArtworkBucket.SMALL)
+                                ?: section.tracks.firstOrNull()?.artworkUrl(ArtworkBucket.SMALL),
+                            onClick = {
                                 section.tracks.firstOrNull()?.let { first ->
                                     onItemTap(first, section.tracks)
                                 }
                             }
-                        }
-                    )
-                } else {
-                    val isSongShelf = layoutType == HomeSectionType.COMPACT_COLUMNS || playableSongs.size == section.tracks.size
-                    val actionLabel = if (isSongShelf && playableSongs.isNotEmpty()) {
-                        stringResource(R.string.home_play_all)
-                    } else null
-                    HomeSectionHeader(
-                        title = section.title,
-                        actionText = actionLabel,
-                        showChevron = !isSongShelf && section.tracks.isNotEmpty(),
-                        onActionClick = {
-                            if (isSongShelf && playableSongs.isNotEmpty()) {
-                                onPlayImmediately(playableSongs.first(), playableSongs)
-                            } else {
-                                section.tracks.firstOrNull()?.let { first ->
-                                    onItemTap(first, section.tracks)
+                        )
+                    } else if (layoutType == HomeSectionType.SPEED_DIAL) {
+                        SpeedDialSectionHeader(
+                            title = section.title,
+                            onClick = {
+                                if (playableSongs.isNotEmpty()) {
+                                    onPlayImmediately(playableSongs.first(), playableSongs)
+                                } else {
+                                    section.tracks.firstOrNull()?.let { first ->
+                                        onItemTap(first, section.tracks)
+                                    }
                                 }
                             }
-                        }
-                    )
+                        )
+                    } else {
+                        val isSongShelf = layoutType == HomeSectionType.COMPACT_COLUMNS || playableSongs.size == section.tracks.size
+                        val actionLabel = if (isSongShelf && playableSongs.isNotEmpty()) {
+                            stringResource(R.string.home_play_all)
+                        } else null
+                        HomeSectionHeader(
+                            title = section.title,
+                            actionText = actionLabel,
+                            showChevron = !isSongShelf && section.tracks.isNotEmpty(),
+                            onActionClick = {
+                                if (isSongShelf && playableSongs.isNotEmpty()) {
+                                    onPlayImmediately(playableSongs.first(), playableSongs)
+                                } else {
+                                    section.tracks.firstOrNull()?.let { first ->
+                                        onItemTap(first, section.tracks)
+                                    }
+                                }
+                            }
+                        )
+                    }
                 }
             }
 
@@ -260,7 +302,7 @@ internal fun HomeShelvesColumn(
                         val cols = remember(section.tracks) { section.tracks.chunked(4) }
                         val rowState = rememberLazyListState()
                         val snapFling = rememberSnapFlingBehavior(lazyListState = rowState)
-                        ShelfStaggerEntrance(order = idx) {
+                        ShelfStaggerEntrance(order = idx, playEntrance = playStagger) {
                             LazyRow(
                                 state = rowState,
                                 flingBehavior = snapFling,
@@ -304,7 +346,7 @@ internal fun HomeShelvesColumn(
                         val activePageIdx by remember {
                             derivedStateOf { rowState.firstVisibleItemIndex.coerceIn(0, (pages.size - 1).coerceAtLeast(0)) }
                         }
-                        ShelfStaggerEntrance(order = idx) {
+                        ShelfStaggerEntrance(order = idx, playEntrance = playStagger) {
                             Column(modifier = Modifier.fillMaxWidth()) {
                                 LazyRow(
                                     state = rowState,
@@ -359,7 +401,7 @@ internal fun HomeShelvesColumn(
 
                 HomeSectionType.WIDE_CARDS -> {
                     item(key = "sec_wide_${idx}_${section.title}") {
-                        ShelfStaggerEntrance(order = idx) {
+                        ShelfStaggerEntrance(order = idx, playEntrance = playStagger) {
                             LazyRow(
                                 contentPadding = PaddingValues(horizontal = 16.dp),
                                 horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -387,7 +429,7 @@ internal fun HomeShelvesColumn(
 
                 else -> {
                     item(key = "sec_carousel_${idx}_${section.title}") {
-                        ShelfStaggerEntrance(order = idx) {
+                        ShelfStaggerEntrance(order = idx, playEntrance = playStagger) {
                             LazyRow(
                                 contentPadding = PaddingValues(horizontal = 16.dp),
                                 horizontalArrangement = Arrangement.spacedBy(KuroSpacing.md),
@@ -417,7 +459,7 @@ internal fun HomeShelvesColumn(
         }
 
         item(key = "home_explore_tiles") {
-            Box {
+            ShelfStaggerEntrance(order = MAX_HOME_SHELVES, playEntrance = playStagger) {
                 HomeExploreQuickRow(
                     onSelectGenre = onSelectExplore
                 )
@@ -433,16 +475,24 @@ internal fun HomeShelvesColumn(
 @Composable
 internal fun HomeMonochromeSkeleton() {
     val colors = KuroAppTheme.colors
-    val pulseTransition = rememberInfiniteTransition(label = "home_skeleton_pulse")
-    val pulseAlpha by pulseTransition.animateFloat(
-        initialValue = 0.28f,
-        targetValue = 0.62f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(900, easing = LinearEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "skeleton_alpha"
-    )
+    /* Reduce motion: skeleton statis di alpha tengah, transisi tak
+       hingga tidak dibuat sama sekali. */
+    val reduceMotion = rememberReduceMotion()
+    val pulseAlpha: Float = if (reduceMotion) {
+        0.45f
+    } else {
+        val pulseTransition = rememberInfiniteTransition(label = "home_skeleton_pulse")
+        val animatedPulseAlpha by pulseTransition.animateFloat(
+            initialValue = 0.28f,
+            targetValue = 0.62f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(900, easing = LinearEasing),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "skeleton_alpha"
+        )
+        animatedPulseAlpha
+    }
     val baseColor = colors.card
     Column(
         modifier = Modifier

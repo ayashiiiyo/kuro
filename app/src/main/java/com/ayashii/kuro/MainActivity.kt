@@ -18,11 +18,15 @@ import androidx.activity.viewModels
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.AnimatedVisibilityScope
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.ExperimentalSharedTransitionApi
 import androidx.compose.animation.SharedTransitionLayout
 import androidx.compose.animation.SharedTransitionScope
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.AnimationSpec
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -104,6 +108,7 @@ import com.ayashii.kuro.ui.components.rememberPlaybackProgressRatio
 import com.ayashii.kuro.ui.motion.KuroFlowEngine
 import com.ayashii.kuro.ui.motion.KuroFlowEngine.kuroFlowPagerTransition
 import com.ayashii.kuro.ui.motion.KuroMotion as FlowMotion
+import com.ayashii.kuro.ui.motion.rememberReduceMotion
 import com.ayashii.kuro.ui.navigation.Screen
 import com.ayashii.kuro.ui.screens.HomeScreen
 import com.ayashii.kuro.ui.screens.LibraryScreen
@@ -276,14 +281,25 @@ fun MainAppScreen(viewModel: MusicViewModel, onPageChanged: (Int) -> Unit = {}) 
      */
     var bottomBarHeightPx by remember { mutableIntStateOf(0) }
 
+    /* Sekali di level layar; dipakai navbar (pill/ikon/label) dan
+       navigasi tab di bawah. */
+    val reduceMotion = rememberReduceMotion()
+
     val navigateToPage: (Int) -> Unit = { targetPage ->
         val clamped = targetPage.coerceIn(0, navItems.lastIndex)
         if (pagerState.currentPage != clamped) {
             coroutineScope.launch {
-                pagerState.animateScrollToPage(
-                    page = clamped,
-                    animationSpec = KuroFlowEngine.fluidSpring()
-                )
+                if (reduceMotion) {
+                    /* Reduce motion: pindah tab langsung, pill ikut
+                       melompat (tidak meluncur). Swipe manual tetap
+                       mengikuti jari 1:1, itu manipulasi langsung. */
+                    pagerState.scrollToPage(clamped)
+                } else {
+                    pagerState.animateScrollToPage(
+                        page = clamped,
+                        animationSpec = KuroFlowEngine.fluidSpring()
+                    )
+                }
             }
         }
     }
@@ -383,9 +399,12 @@ fun MainAppScreen(viewModel: MusicViewModel, onPageChanged: (Int) -> Unit = {}) 
                         val tabWidthDp = maxWidth / navItems.size
                         val tabWidthPx = with(density) { tabWidthDp.toPx() }
                         /* Pill aktif: surface step + hairline, tenang tanpa glow. */
+                        val pillColorSpec: AnimationSpec<Color> =
+                            if (reduceMotion) snap()
+                            else tween(240, easing = KuroFlowEngine.EmphasizedDecelerate)
                         val pillColor by animateColorAsState(
                             targetValue = colors.card,
-                            animationSpec = tween(240, easing = KuroFlowEngine.EmphasizedDecelerate),
+                            animationSpec = pillColorSpec,
                             label = "nav_pill_color"
                         )
                         /* ColorOS 17-style Floating Island sliding active pill.
@@ -395,16 +414,44 @@ fun MainAppScreen(viewModel: MusicViewModel, onPageChanged: (Int) -> Unit = {}) 
                            me-recompose per frame selama swipe halaman
                            (audit efisiensi #18). Pill sekarang mengikuti
                            pager 1:1, termasuk animasi animateScrollToPage
-                           saat tab diketuk. */
+                           (spring) saat tab diketuk, jadi pill benar-benar
+                           meluncur antar tab tanpa animasi offset terpisah
+                           yang bisa desync dari halaman. Stretch tipis
+                           (maks +4% lebar) selagi di antara dua tab memberi
+                           rasa meluncur; semua di graphicsLayer. */
                         Box(
                             modifier = Modifier
                                 .width(tabWidthDp)
                                 .fillMaxHeight()
                                 .graphicsLayer {
+                                    val offsetFraction =
+                                        pagerState.currentPageOffsetFraction
                                     val livePage = (pagerState.currentPage +
-                                        pagerState.currentPageOffsetFraction)
+                                        offsetFraction)
                                         .coerceIn(0f, (navItems.size - 1).toFloat())
                                     translationX = livePage * tabWidthPx
+                                    /* Stretch hanya selagi benar-benar di
+                                       antara dua tab: overscroll di tepi
+                                       (halaman pertama ditarik ke kanan /
+                                       terakhir ke kiri) tidak meregangkan
+                                       pill, dan fraksi di-clamp 1 supaya
+                                       fling keras tidak melebihi +4%. */
+                                    val stretchFraction = when {
+                                        pagerState.currentPage == 0 &&
+                                            offsetFraction < 0f -> 0f
+                                        pagerState.currentPage ==
+                                            navItems.lastIndex &&
+                                            offsetFraction > 0f -> 0f
+                                        else -> kotlin.math.abs(offsetFraction)
+                                            .coerceAtMost(1f)
+                                    }
+                                    scaleX = if (reduceMotion) {
+                                        1f
+                                    } else {
+                                        /* offsetFraction rentangnya ±0.5,
+                                           jadi 0.08 = stretch maks +4%. */
+                                        1f + stretchFraction * 0.08f
+                                    }
                                 }
                                 .padding(horizontal = KuroSpacing.xs, vertical = KuroSpacing.xxs)
                                 .clip(RoundedCornerShape(KuroRadius.xxl))
@@ -423,19 +470,35 @@ fun MainAppScreen(viewModel: MusicViewModel, onPageChanged: (Int) -> Unit = {}) 
                         ) {
                             navItems.forEachIndexed { index, screen ->
                                 val isSelected = pagerState.currentPage == index
-                                val itemAlpha by animateFloatAsState(
-                                    targetValue = if (isSelected) 1f else 0.72f,
-                                    animationSpec = tween(240, easing = KuroFlowEngine.EmphasizedDecelerate),
+                                /* Ikon/label: alpha+warna effects tween,
+                                   skala spring kecil. State alpha/skala
+                                   dibaca di graphicsLayer saja; warna
+                                   dibaca leaf Icon/Text (3 tab, murah).
+                                   Reduce motion: semua snap, skala tetap 1. */
+                                val alphaSpec: AnimationSpec<Float> =
+                                    if (reduceMotion) snap() else FlowMotion.defaultEffects()
+                                val scaleSpec: AnimationSpec<Float> =
+                                    if (reduceMotion) snap() else FlowMotion.fastSpring()
+                                val colorSpec: AnimationSpec<Color> =
+                                    if (reduceMotion) snap() else FlowMotion.fastEffects()
+                                val itemAlphaState = animateFloatAsState(
+                                    targetValue = if (isSelected) 1f else 0.65f,
+                                    animationSpec = alphaSpec,
                                     label = "nav_item_alpha"
                                 )
-                                val iconScale by animateFloatAsState(
-                                    targetValue = if (isSelected) 1f else 0.98f,
-                                    animationSpec = tween(240, easing = KuroFlowEngine.EmphasizedDecelerate),
+                                val iconScaleState = animateFloatAsState(
+                                    targetValue = if (isSelected && !reduceMotion) 1.08f else 1f,
+                                    animationSpec = scaleSpec,
                                     label = "nav_item_scale"
+                                )
+                                val labelScaleState = animateFloatAsState(
+                                    targetValue = if (isSelected && !reduceMotion) 1.04f else 1f,
+                                    animationSpec = scaleSpec,
+                                    label = "nav_label_scale"
                                 )
                                 val itemColor by animateColorAsState(
                                     targetValue = if (isSelected) colors.textPrimary else colors.textMuted,
-                                    animationSpec = tween(200),
+                                    animationSpec = colorSpec,
                                     label = "nav_item_color"
                                 )
                                 val interactionSource = remember { MutableInteractionSource() }
@@ -464,7 +527,8 @@ fun MainAppScreen(viewModel: MusicViewModel, onPageChanged: (Int) -> Unit = {}) 
                                         modifier = Modifier
                                             .size(24.dp)
                                             .graphicsLayer {
-                                                alpha = itemAlpha
+                                                alpha = itemAlphaState.value
+                                                val iconScale = iconScaleState.value
                                                 scaleX = iconScale
                                                 scaleY = iconScale
                                             }
@@ -478,7 +542,10 @@ fun MainAppScreen(viewModel: MusicViewModel, onPageChanged: (Int) -> Unit = {}) 
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                         modifier = Modifier.graphicsLayer {
-                                            alpha = itemAlpha
+                                            alpha = itemAlphaState.value
+                                            val labelScale = labelScaleState.value
+                                            scaleX = labelScale
+                                            scaleY = labelScale
                                         }
                                     )
                                 }
@@ -567,6 +634,13 @@ fun MainAppScreen(viewModel: MusicViewModel, onPageChanged: (Int) -> Unit = {}) 
             AnimatedContent(
                 targetState = isExpanded,
                 transitionSpec = {
+                    /* Reduce motion: tanpa morph/fade/scale sama sekali;
+                       scope shared-transition di bawah juga dinull-kan
+                       supaya sharedBounds/sharedElement tidak menganimasi
+                       bounds artwork/surface di belakang transisi None. */
+                    if (reduceMotion) {
+                        EnterTransition.None togetherWith ExitTransition.None
+                    } else {
                     (fadeIn(animationSpec = tween(220, easing = FlowMotion.emphasized)) +
                         scaleIn(
                             initialScale = 0.94f,
@@ -587,6 +661,7 @@ fun MainAppScreen(viewModel: MusicViewModel, onPageChanged: (Int) -> Unit = {}) 
                                     )
                                 )
                         )
+                    }
                 },
                 label = "player_hero_morph"
             ) { expanded ->
@@ -599,8 +674,10 @@ fun MainAppScreen(viewModel: MusicViewModel, onPageChanged: (Int) -> Unit = {}) 
                             isLoading = isLoadingTrack,
                             isShuffle = isShuffle,
                             repeatMode = repeatMode,
-                            sharedTransitionScope = this@SharedTransitionLayout,
-                            animatedVisibilityScope = this@AnimatedContent,
+                            sharedTransitionScope =
+                                if (reduceMotion) null else this@SharedTransitionLayout,
+                            animatedVisibilityScope =
+                                if (reduceMotion) null else this@AnimatedContent,
                             onPlayPauseClick = { viewModel.togglePlayPause() },
                             onSkipNextClick = { viewModel.skipNext() },
                             onSkipPreviousClick = { viewModel.skipPrevious() },
@@ -626,14 +703,24 @@ fun MainAppScreen(viewModel: MusicViewModel, onPageChanged: (Int) -> Unit = {}) 
                     ) {
                         AnimatedVisibility(
                             visible = currentTrack != null,
-                            enter = slideInVertically(
-                                animationSpec = KuroFlowEngine.fluidSpring(),
-                                initialOffsetY = { it }
-                            ) + fadeIn(tween(200, easing = KuroFlowEngine.EmphasizedDecelerate)),
-                            exit = slideOutVertically(
-                                animationSpec = KuroFlowEngine.snappySpring(),
-                                targetOffsetY = { it }
-                            ) + fadeOut(tween(150, easing = KuroFlowEngine.EmphasizedAccelerate))
+                            /* Reduce motion: MiniPlayer muncul/hilang
+                               langsung, tanpa slide-in/out. */
+                            enter = if (reduceMotion) {
+                                EnterTransition.None
+                            } else {
+                                slideInVertically(
+                                    animationSpec = KuroFlowEngine.fluidSpring(),
+                                    initialOffsetY = { it }
+                                ) + fadeIn(tween(200, easing = KuroFlowEngine.EmphasizedDecelerate))
+                            },
+                            exit = if (reduceMotion) {
+                                ExitTransition.None
+                            } else {
+                                slideOutVertically(
+                                    animationSpec = KuroFlowEngine.snappySpring(),
+                                    targetOffsetY = { it }
+                                ) + fadeOut(tween(150, easing = KuroFlowEngine.EmphasizedAccelerate))
+                            }
                         ) {
                             currentTrack?.let { activeTrack ->
                                 Box(
@@ -645,8 +732,12 @@ fun MainAppScreen(viewModel: MusicViewModel, onPageChanged: (Int) -> Unit = {}) 
                                         track = activeTrack,
                                         isPlaying = isPlaying,
                                         isLoading = isLoadingTrack,
-                                        sharedTransitionScope = this@SharedTransitionLayout,
-                                        animatedVisibilityScope = this@AnimatedContent
+                                        sharedTransitionScope =
+                                            if (reduceMotion) null
+                                            else this@SharedTransitionLayout,
+                                        animatedVisibilityScope =
+                                            if (reduceMotion) null
+                                            else this@AnimatedContent
                                     )
                                 }
                             }
