@@ -579,30 +579,33 @@ class LyricsRepository(private val context: Context) {
             }
         }
 
-        if (lyrics != null) {
+        val foundLyrics = lyrics
+        if (foundLyrics != null) {
+            var currentLyrics = foundLyrics
             try {
                 pruneDiskCacheIfNeeded()
-                writeLyricsCache(baseDiskFile, lyrics)
+                writeLyricsCache(baseDiskFile, currentLyrics)
                 if (emptyMarker.exists()) emptyMarker.delete()
             } catch (_: Exception) {}
 
-            val rawLyrics = lyrics
+            val rawLyrics = currentLyrics
             var translatedReady = false
-            if (autoTranslate && lyrics.lines.isNotEmpty()) {
-                val translatedLines = hybridTranslateLines(lyrics.lines, targetLang, lyrics.title, lyrics.artist, lyrics.durationSeconds, lyrics.musixmatchId, lyrics.trackId, lyrics.musixmatchHasTranslations)
-                lyrics = lyrics.copy(lines = translatedLines)
+            if (autoTranslate && currentLyrics.lines.isNotEmpty()) {
+                val translatedLines = hybridTranslateLines(currentLyrics.lines, targetLang, currentLyrics.title, currentLyrics.artist, currentLyrics.durationSeconds, currentLyrics.musixmatchId, currentLyrics.trackId, currentLyrics.musixmatchHasTranslations)
+                currentLyrics = currentLyrics.copy(lines = translatedLines)
                 translatedReady = translatedLines.any { !it.translation.isNullOrBlank() }
                 if (translatedReady) {
                     try {
-                        writeLyricsCache(langDiskFile, lyrics)
+                        writeLyricsCache(langDiskFile, currentLyrics)
                     } catch (_: Exception) {}
                 }
             }
+            lyrics = currentLyrics
 
             synchronized(memCache) {
                 putMemCache(trackId, rawLyrics)
                 if (autoTranslate && translatedReady) {
-                    putMemCache(cacheKey, lyrics)
+                    putMemCache(cacheKey, currentLyrics)
                 }
             }
         } else {
@@ -1265,10 +1268,11 @@ class LyricsRepository(private val context: Context) {
                 val lineObj = JSONObject().apply {
                     put("timeMs", line.timeMs)
                     put("text", line.text.take(LrcParser.MAX_LYRIC_TEXT_LENGTH))
-                    if (line.translation != null) {
+                    val translation = line.translation
+                    if (translation != null) {
                         put(
                             "translation",
-                            line.translation.take(LrcParser.MAX_LYRIC_TEXT_LENGTH)
+                            translation.take(LrcParser.MAX_LYRIC_TEXT_LENGTH)
                         )
                     }
                     if (line.endTimeMs != null) put("endTimeMs", line.endTimeMs)
