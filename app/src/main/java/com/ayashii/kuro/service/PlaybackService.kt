@@ -7,6 +7,7 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
 import android.graphics.drawable.BitmapDrawable
 import android.net.Uri
 import android.os.Build
@@ -117,6 +118,19 @@ private class KuroNotificationBitmapLoader(
             bitmapCache.evictAll()
         }
     }
+
+    /* Bug 4.3.0: DefaultMediaNotificationProvider keeps the previous
+       track's bitmap on screen while a new artwork load is pending and
+       forever when that load fails (the future completes exceptionally,
+       so nothing replaces the old large icon). Returning a neutral
+       placeholder instead clears the stale artwork; it is deliberately
+       not put in bitmapCache, so a later load of the same URL retries
+       the network rather than serving the placeholder as artwork. */
+    private val placeholderBitmap: Bitmap by lazy {
+        Bitmap.createBitmap(128, 128, Bitmap.Config.ARGB_8888).apply {
+            Canvas(this).drawColor(0xFF181818.toInt())
+        }
+    }
     private val inFlightRequests = HashMap<String, ListenableFuture<Bitmap>>()
 
     private companion object {
@@ -168,17 +182,17 @@ private class KuroNotificationBitmapLoader(
                    to the 512px the notification actually uses so a
                    huge-dimension image cannot OOM the service. */
                 if (data.isEmpty() || data.size > MAX_EMBEDDED_ARTWORK_BYTES) {
-                    future.setException(IllegalArgumentException("Embedded artwork size out of bounds"))
+                    future.set(placeholderBitmap)
                     return@launch
                 }
                 val bmp = decodeSampledArtwork(data)
                 if (bmp != null) {
                     future.set(bmp)
                 } else {
-                    future.setException(IllegalArgumentException("Failed to decode bitmap bytes"))
+                    future.set(placeholderBitmap)
                 }
             } catch (t: Throwable) {
-                future.setException(t)
+                future.set(placeholderBitmap)
             }
         }
         return future
@@ -263,7 +277,7 @@ private class KuroNotificationBitmapLoader(
            are re-checked by the image loader in KuroApp. */
         val url = ArtworkUrls.sanitizedArtworkUrl(uri.toString(), context.filesDir)
         if (url.isNullOrBlank()) {
-            future.setException(IllegalArgumentException("Artwork URI not allowed"))
+            future.set(placeholderBitmap)
             return future
         }
         synchronized(bitmapCache) {
@@ -293,13 +307,13 @@ private class KuroNotificationBitmapLoader(
                     synchronized(bitmapCache) {
                         inFlightRequests.remove(url)
                     }
-                    future.setException(IllegalStateException("Artwork load returned null for $url"))
+                    future.set(placeholderBitmap)
                 }
             } catch (t: Throwable) {
                 synchronized(bitmapCache) {
                     inFlightRequests.remove(url)
                 }
-                future.setException(t)
+                future.set(placeholderBitmap)
             }
         }
         return future
@@ -332,7 +346,13 @@ private class KuroNotificationBitmapLoader(
                    offline thumbnail file, which involves no network. */
                 if (ArtworkUrls.sanitizedRemoteArtworkUrl(candidate) != null) {
                     fetchRemoteArtwork(candidate)?.let { return it }
-                    continue
+                    /* Fall through to Coil below instead of giving up:
+                       the in-app UI may already have this artwork in
+                       Coil's memory/disk cache (MiniPlayer showed the
+                       correct cover while the notification kept the
+                       previous track's), and KuroApp's image client is
+                       capped (4 MiB body, 30s call, per-hop allowlist)
+                       just like the bounded fetch above. */
                 }
                 val req = ImageRequest.Builder(context)
                     .data(candidate)
