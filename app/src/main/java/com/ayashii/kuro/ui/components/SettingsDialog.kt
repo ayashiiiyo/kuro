@@ -852,7 +852,6 @@ fun SettingsDialog(
             updateInfo = foundUpdateInfo!!,
             onDownloadClick = {
                 UpdateManager.getInstance(context).startDownloadAndInstall(foundUpdateInfo!!)
-                foundUpdateInfo = null
             },
             onDismiss = {
                 foundUpdateInfo = null

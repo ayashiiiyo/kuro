@@ -270,6 +270,11 @@ You</string>
     <string name="update_permission_title">Allow app installs</string>
     <string name="update_permission_text">Allow Kuro to install unknown apps, then tap the update notification again.</string>
     <string name="update_download_failed">Update download failed. Please try again.</string>
+    <string name="update_downloading_percent">Downloading… %1$d%%</string>
+    <string name="update_downloading">Downloading…</string>
+    <string name="update_verifying">Verifying update…</string>
+    <string name="update_ready_install">Downloaded and verified. Ready to install.</string>
+    <string name="update_retry">Retry</string>
     <string name="settings_section_audio_offline">Audio &amp; offline</string>
     <string name="settings_section_appearance_lang">Appearance &amp; language</string>
     <string name="settings_section_lyrics">Lyrics</string>

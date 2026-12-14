@@ -262,13 +262,18 @@ fun MainAppScreen(viewModel: MusicViewModel, onPageChanged: (Int) -> Unit = {}) 
     var savedUpdateNotes by rememberSaveable { mutableStateOf("") }
     var savedUpdateUrl by rememberSaveable { mutableStateOf("") }
     var savedUpdateApkName by rememberSaveable { mutableStateOf("") }
+    var savedUpdateApkSize by rememberSaveable { mutableStateOf(0L) }
     val availableUpdate = if (savedUpdateVersion.isNotBlank()) {
-        remember(savedUpdateVersion, savedUpdateNotes, savedUpdateUrl, savedUpdateApkName) {
+        remember(
+            savedUpdateVersion, savedUpdateNotes, savedUpdateUrl,
+            savedUpdateApkName, savedUpdateApkSize
+        ) {
             UpdateInfo(
                 versionName = savedUpdateVersion,
                 releaseNotes = savedUpdateNotes,
                 downloadUrl = savedUpdateUrl,
-                apkFileName = savedUpdateApkName
+                apkFileName = savedUpdateApkName,
+                apkSizeBytes = savedUpdateApkSize.takeIf { it > 0L }
             )
         }
     } else null
@@ -316,6 +321,7 @@ fun MainAppScreen(viewModel: MusicViewModel, onPageChanged: (Int) -> Unit = {}) 
                 savedUpdateNotes = update.releaseNotes
                 savedUpdateUrl = update.downloadUrl
                 savedUpdateApkName = update.apkFileName
+                savedUpdateApkSize = update.apkSizeBytes ?: 0L
             }
         }
     }
@@ -771,10 +777,8 @@ fun MainAppScreen(viewModel: MusicViewModel, onPageChanged: (Int) -> Unit = {}) 
             UpdateDialog(
                 updateInfo = updateInfo,
                 onDownloadClick = {
-                    savedUpdateVersion = ""
-                    savedUpdateNotes = ""
-                    savedUpdateUrl = ""
-                    savedUpdateApkName = ""
+                    /* Keep the dialog (and its saved state) alive so it
+                       can show download progress; dismiss clears it. */
                     UpdateManager.getInstance(context).startDownloadAndInstall(updateInfo)
                 },
                 onDismiss = {
@@ -783,6 +787,7 @@ fun MainAppScreen(viewModel: MusicViewModel, onPageChanged: (Int) -> Unit = {}) 
                     savedUpdateNotes = ""
                     savedUpdateUrl = ""
                     savedUpdateApkName = ""
+                    savedUpdateApkSize = 0L
                 }
             )
         }

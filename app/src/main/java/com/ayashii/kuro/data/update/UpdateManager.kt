@@ -1,17 +1,13 @@
 package com.ayashii.kuro.data.update
 
 import android.app.ActivityManager
-import android.app.DownloadManager
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
-import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.content.IntentFilter
 import android.net.Uri
 import android.os.Build
-import android.os.Environment
 import android.os.Process
 import android.provider.Settings
 import android.util.Log
@@ -21,7 +17,13 @@ import com.ayashii.kuro.BuildConfig
 import com.ayashii.kuro.R
 import com.ayashii.kuro.data.JsonGuard
 import com.ayashii.kuro.data.remote.readStringCapped
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -32,15 +34,31 @@ data class UpdateInfo(
     val versionName: String,
     val releaseNotes: String,
     val downloadUrl: String,
-    val apkFileName: String
+    val apkFileName: String,
+    /* Size of the selected APK asset in bytes, when GitHub reports it. */
+    val apkSizeBytes: Long? = null
+)
+
+enum class UpdateDownloadStatus { Idle, Downloading, Verifying, Ready, Failed }
+
+data class UpdateDownloadState(
+    val status: UpdateDownloadStatus = UpdateDownloadStatus.Idle,
+    val versionName: String? = null,
+    /* 0f..1f, null while the total size is unknown. */
+    val progress: Float? = null
 )
 
 class UpdateManager private constructor(private val context: Context) {
 
     private val httpClient = com.ayashii.kuro.data.remote.HttpClientProvider.baseClient
 
+    private val downloadScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val _downloadState = MutableStateFlow(UpdateDownloadState())
+    val downloadState: StateFlow<UpdateDownloadState> = _downloadState.asStateFlow()
+
     @Volatile
-    private var activeDownloadReceiver: BroadcastReceiver? = null
+    private var readyApkFile: File? = null
+
 
     companion object {
         private const val TAG = "KuroUpdateManager"
@@ -50,6 +68,7 @@ class UpdateManager private constructor(private val context: Context) {
         private const val KEY_CACHED_NOTES = "cached_update_notes"
         private const val KEY_CACHED_URL = "cached_update_url"
         private const val KEY_CACHED_APK_NAME = "cached_update_apk_name"
+        private const val KEY_CACHED_APK_SIZE = "cached_update_apk_size"
         private const val KEY_DISMISSED_VERSION = "dismissed_update_version"
         /* A failed fetch retries after this, not on every app open. */
         private const val FAILURE_BACKOFF_MS = 10 * 60 * 1000L
@@ -186,6 +205,7 @@ class UpdateManager private constructor(private val context: Context) {
                 val supportedAbis = resolveDeviceSupportedAbis()
                 var downloadUrl: String? = null
                 var fileName: String? = null
+                var apkSizeBytes: Long? = null
 
                 for (abi in supportedAbis) {
                     for (i in 0 until assetCount) {
@@ -197,6 +217,7 @@ class UpdateManager private constructor(private val context: Context) {
                         ) {
                             downloadUrl = asset.optString("browser_download_url")
                             fileName = name
+                            apkSizeBytes = asset.optLong("size", 0L).takeIf { it > 0L }
                             break
                         }
                     }
@@ -213,6 +234,7 @@ class UpdateManager private constructor(private val context: Context) {
                         ) {
                             downloadUrl = asset.optString("browser_download_url")
                             fileName = name
+                            apkSizeBytes = asset.optLong("size", 0L).takeIf { it > 0L }
                             break
                         }
                     }
@@ -226,7 +248,8 @@ class UpdateManager private constructor(private val context: Context) {
                         versionName = tagName,
                         releaseNotes = cleanReleaseNotes(releaseNotes),
                         downloadUrl = downloadUrl,
-                        apkFileName = fileName
+                        apkFileName = fileName,
+                        apkSizeBytes = apkSizeBytes
                     )
                     cacheUpdate(prefs, update)
                     /* Automatic checks do not re-prompt a version the
@@ -275,6 +298,7 @@ class UpdateManager private constructor(private val context: Context) {
             .putString(KEY_CACHED_NOTES, update.releaseNotes)
             .putString(KEY_CACHED_URL, update.downloadUrl)
             .putString(KEY_CACHED_APK_NAME, update.apkFileName)
+            .putLong(KEY_CACHED_APK_SIZE, update.apkSizeBytes ?: 0L)
             .apply()
     }
 
@@ -284,6 +308,7 @@ class UpdateManager private constructor(private val context: Context) {
             .remove(KEY_CACHED_NOTES)
             .remove(KEY_CACHED_URL)
             .remove(KEY_CACHED_APK_NAME)
+            .remove(KEY_CACHED_APK_SIZE)
             .apply()
     }
 
@@ -309,154 +334,180 @@ class UpdateManager private constructor(private val context: Context) {
             versionName = version,
             releaseNotes = prefs.getString(KEY_CACHED_NOTES, "") ?: "",
             downloadUrl = url,
-            apkFileName = apkName
+            apkFileName = apkName,
+            apkSizeBytes = prefs.getLong(KEY_CACHED_APK_SIZE, 0L).takeIf { it > 0L }
         )
     }
 
     private fun cleanReleaseNotes(raw: String): String {
         return raw.lines()
             .filterNot { it.contains("Published signed release", ignoreCase = true) }
-            .take(10)
+            .filterNot { it.contains("SHA-256", ignoreCase = true) || it.contains("SHA256SUMS", ignoreCase = true) }
+            .take(40)
             .joinToString("\n")
+            .take(4000)
             .trim()
     }
 
     /**
-     * Downloads the APK file using Android's native DownloadManager.
-     * When completed, verifies the download and prompts the package installer.
+     * Downloads the APK in-app (OkHttp) straight into private storage,
+     * reporting progress through [downloadState] so the update dialog
+     * can show it, then verifies package/signer/version and opens the
+     * system installer directly. DownloadManager is deliberately not
+     * used: it forced an external-storage staging copy plus a system
+     * "Download complete" notification the user had to tap, and its
+     * completion broadcast could arrive while the app was backgrounded,
+     * leaving only that notification. The private file is never
+     * externally writable, so no swap window exists at any point.
+     * If the app is backgrounded when the download finishes, Kuro's own
+     * install notification is the fallback instead.
      */
     fun startDownloadAndInstall(updateInfo: UpdateInfo) {
         if (!isTrustedUpdateDownloadUrl(updateInfo.downloadUrl) ||
             !isSafeApkFileName(updateInfo.apkFileName)
         ) {
             Log.e(TAG, "Refusing update with untrusted download URL or file name")
+            _downloadState.value = UpdateDownloadState(UpdateDownloadStatus.Failed, updateInfo.versionName)
             return
         }
-        val downloadManager = context.getSystemService(Context.DOWNLOAD_SERVICE) as? DownloadManager
-        if (downloadManager == null) {
-            Log.e(TAG, "DownloadManager unavailable")
-            return
+        if (_downloadState.value.status == UpdateDownloadStatus.Downloading ||
+            _downloadState.value.status == UpdateDownloadStatus.Verifying
+        ) return
+        _downloadState.value = UpdateDownloadState(UpdateDownloadStatus.Downloading, updateInfo.versionName, 0f)
+        downloadScope.launch {
+            val file = downloadUpdateApk(updateInfo)
+            if (file == null) {
+                _downloadState.value = UpdateDownloadState(UpdateDownloadStatus.Failed, updateInfo.versionName)
+                if (!isAppForeground()) showDownloadFailedNotification()
+                return@launch
+            }
+            readyApkFile = file
+            _downloadState.value = UpdateDownloadState(UpdateDownloadStatus.Ready, updateInfo.versionName, 1f)
+            if (!hasInstallPermission()) {
+                showInstallPermissionNotification()
+            } else if (isAppForeground()) {
+                installApk(file)
+            } else {
+                showInstallNotification(updateInfo, file)
+            }
         }
-        val uri = Uri.parse(updateInfo.downloadUrl)
+    }
 
-        val downloadDir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
-        if (downloadDir == null) {
-            Log.e(TAG, "External files dir unavailable; cannot download update")
+    /* Re-opens the installer for an already downloaded+verified APK,
+       e.g. after the user grants install permission or dismisses the
+       system prompt. createInstallIntent re-verifies before building. */
+    fun installReadyUpdate() {
+        val file = readyApkFile ?: return
+        if (!hasInstallPermission()) {
+            showInstallPermissionNotification()
             return
         }
-        val destinationFile = File(downloadDir, updateInfo.apkFileName)
-        if (destinationFile.exists()) {
-            destinationFile.delete()
-        }
+        installApk(file)
+    }
 
-        val request = try {
-            DownloadManager.Request(uri)
-                .setTitle(context.getString(R.string.update_download_title, updateInfo.versionName))
-                .setDescription(context.getString(R.string.update_download_desc))
-                .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-                .setDestinationInExternalFilesDir(context, Environment.DIRECTORY_DOWNLOADS, updateInfo.apkFileName)
-                .setMimeType("application/vnd.android.package-archive")
-        } catch (e: Exception) {
-            Log.e(TAG, "Invalid update download URL: ${e.message}")
-            openDownloadPage(updateInfo.downloadUrl)
-            return
-        }
-
-        val downloadIdRef = java.util.concurrent.atomic.AtomicLong(-1L)
-        /* Tracks whether onComplete is currently registered so every failure path*/
-        /* can unregister it exactly once in a guard block.*/
-        val receiverRegistered = java.util.concurrent.atomic.AtomicBoolean(false)
-        val onComplete = object : BroadcastReceiver() {
-            override fun onReceive(ctxt: Context, intent: Intent) {
-                val expectedId = downloadIdRef.get()
-                val id = intent.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1L)
-                if (expectedId <= 0L || id != expectedId) return
-                try {
-                    if (!isDownloadSuccessful(downloadManager, expectedId) ||
-                        !destinationFile.exists() ||
-                        destinationFile.length() <= 0L
-                    ) {
-                        Log.w(TAG, "Update download did not complete successfully")
-                        showDownloadFailedNotification()
-                        return
+    private fun downloadUpdateApk(updateInfo: UpdateInfo): File? {
+        val dir = File(context.filesDir, PRIVATE_UPDATE_DIR)
+        val staged = File(dir, updateInfo.apkFileName + ".part")
+        val target = File(dir, updateInfo.apkFileName)
+        return try {
+            if (!dir.exists() && !dir.mkdirs()) return null
+            dir.listFiles()?.forEach { runCatching { it.delete() } }
+            val client = httpClient.newBuilder()
+                .followRedirects(false)
+                .followSslRedirects(false)
+                .callTimeout(5, TimeUnit.MINUTES)
+                .build()
+            var url = updateInfo.downloadUrl
+            var hops = 0
+            while (true) {
+                val request = Request.Builder().url(url)
+                    .header("User-Agent", "Kuro-Android-App")
+                    .build()
+                client.newCall(request).execute().use { response ->
+                    if (response.code in 301..308 && response.header("Location") != null) {
+                        if (++hops > 5) return null
+                        val next = response.request.url.resolve(response.header("Location")!!)
+                            ?: return null
+                        if (!isTrustedUpdateRedirectUrl(next.toString())) {
+                            Log.e(TAG, "Refusing update redirect to untrusted host: ${next.host}")
+                            return null
+                        }
+                        url = next.toString()
+                        return@use
                     }
-                    if (!isVerifiedUpdateApk(destinationFile)) {
+                    if (!response.isSuccessful) {
+                        Log.w(TAG, "Update download HTTP ${response.code}")
+                        return null
+                    }
+                    val body = response.body ?: return null
+                    val total = body.contentLength()
+                    if (total > MAX_UPDATE_APK_BYTES) return null
+                    var copied = 0L
+                    var lastPercent = -1
+                    body.byteStream().use { input ->
+                        staged.outputStream().use { output ->
+                            val buffer = ByteArray(64 * 1024)
+                            while (true) {
+                                val read = input.read(buffer)
+                                if (read < 0) break
+                                copied += read
+                                if (copied > MAX_UPDATE_APK_BYTES) {
+                                    throw java.io.IOException("Update APK exceeds size cap")
+                                }
+                                output.write(buffer, 0, read)
+                                if (total > 0) {
+                                    val percent = (copied * 100 / total).toInt()
+                                    if (percent != lastPercent) {
+                                        lastPercent = percent
+                                        _downloadState.value = UpdateDownloadState(
+                                            UpdateDownloadStatus.Downloading,
+                                            updateInfo.versionName,
+                                            copied.toFloat() / total.toFloat()
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (copied <= 0L) return null
+                    _downloadState.value = UpdateDownloadState(
+                        UpdateDownloadStatus.Verifying, updateInfo.versionName, 1f
+                    )
+                    if (!staged.renameTo(target)) return null
+                    if (!isVerifiedUpdateApk(target)) {
                         Log.e(TAG, "Downloaded APK failed package/signer verification; discarding")
-                        runCatching { destinationFile.delete() }
-                        showDownloadFailedNotification()
-                        return
+                        runCatching { target.delete() }
+                        return null
                     }
-                    /* DownloadManager can only write external storage,
-                       where another app with legacy/all-files access
-                       could swap the verified APK before the install
-                       notification is tapped. Move it into private
-                       app storage and re-verify the copy there: a swap
-                       before/during the copy fails that re-check, and
-                       afterwards only this app's UID can write the
-                       file the notification points at. */
-                    val privateFile = moveVerifiedApkToPrivateStorage(destinationFile)
-                    if (privateFile == null) {
-                        Log.e(TAG, "Could not stage verified APK in private storage; discarding")
-                        showDownloadFailedNotification()
-                        return
-                    }
-                    if (hasInstallPermission()) {
-                        showInstallNotification(updateInfo, privateFile)
-                        if (isAppForeground()) installApk(privateFile)
-                    } else {
-                        showInstallPermissionNotification()
-                    }
-                } catch (e: Exception) {
-                    Log.e(TAG, "Failed to launch installer/notification: ${e.message}")
-                } finally {
-                    try {
-                        context.unregisterReceiver(this)
-                    } catch (_: Exception) {}
-                    receiverRegistered.set(false)
-                    if (activeDownloadReceiver === this) {
-                        activeDownloadReceiver = null
-                    }
+                    return target
                 }
+                /* Only reached after a redirect hop. */
             }
-        }
-
-        activeDownloadReceiver?.let { prev ->
-            try {
-                context.unregisterReceiver(prev)
-            } catch (_: Exception) {}
-        }
-        activeDownloadReceiver = onComplete
-
-        try {
-            androidx.core.content.ContextCompat.registerReceiver(
-                context,
-                onComplete,
-                IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE),
-                androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED
-            )
-            receiverRegistered.set(true)
         } catch (e: Exception) {
-            Log.e(TAG, "Unable to register download receiver: ${e.message}")
-            receiverRegistered.set(false)
+            Log.e(TAG, "Update download failed: ${e.message}")
+            runCatching { staged.delete() }
+            null
         }
+    }
 
-        val downloadId = try {
-            downloadManager.enqueue(request)
-        } catch (e: Exception) {
-            Log.e(TAG, "Unable to enqueue update download: ${e.message}")
-            /* Failure path: the receiver will never fire, release it now.*/
-            if (receiverRegistered.getAndSet(false)) {
-                try {
-                    context.unregisterReceiver(onComplete)
-                } catch (_: Exception) {}
-            }
-            if (activeDownloadReceiver === onComplete) {
-                activeDownloadReceiver = null
-            }
-            openDownloadPage(updateInfo.downloadUrl)
-            return
+    /* GitHub release downloads redirect github.com -> a signed asset
+       host. Every hop must stay https on 443 with no userinfo and land
+       on one of GitHub's own asset hosts; the APK is additionally
+       package/signer/version verified before install regardless. */
+    private fun isTrustedUpdateRedirectUrl(url: String): Boolean {
+        return try {
+            val uri = Uri.parse(url)
+            uri.scheme?.lowercase() == "https" &&
+                uri.port == -1 &&
+                uri.userInfo.isNullOrEmpty() &&
+                uri.host?.lowercase() in setOf(
+                    "github.com",
+                    "objects.githubusercontent.com",
+                    "release-assets.githubusercontent.com"
+                )
+        } catch (_: Exception) {
+            false
         }
-        downloadIdRef.set(downloadId)
     }
 
     /* The download URL comes from the GitHub API response; only the
@@ -479,56 +530,6 @@ class UpdateManager private constructor(private val context: Context) {
             name.endsWith(".apk", ignoreCase = true) &&
             name.none { it == '/' || it == '\\' || it < ' ' } &&
             !name.contains("..")
-
-    /* Copies the verified download into filesDir/updates (private to
-       this app), re-verifies package/signer/versionCode on the copy,
-       and deletes the external original. Returns the private file, or
-       null after discarding both copies on any failure. The dedicated
-       dir is cleared first so a superseded pending APK cannot linger. */
-    private fun moveVerifiedApkToPrivateStorage(source: File): File? {
-        val dir = File(context.filesDir, PRIVATE_UPDATE_DIR)
-        val staged = File(dir, source.name + ".part")
-        val target = File(dir, source.name)
-        return try {
-            if (source.length() > MAX_UPDATE_APK_BYTES) return null
-            if (!dir.exists() && !dir.mkdirs()) return null
-            dir.listFiles()?.forEach { runCatching { it.delete() } }
-            var copied = 0L
-            source.inputStream().use { input ->
-                staged.outputStream().use { output ->
-                    val buffer = ByteArray(64 * 1024)
-                    while (true) {
-                        val read = input.read(buffer)
-                        if (read < 0) break
-                        copied += read
-                        if (copied > MAX_UPDATE_APK_BYTES) {
-                            throw java.io.IOException("Update APK exceeds size cap")
-                        }
-                        output.write(buffer, 0, read)
-                    }
-                }
-            }
-            if (copied <= 0L || !staged.renameTo(target)) {
-                runCatching { staged.delete() }
-                return null
-            }
-            if (!isVerifiedUpdateApk(target)) {
-                Log.e(TAG, "Staged APK failed package/signer verification; discarding")
-                runCatching { target.delete() }
-                return null
-            }
-            target
-        } catch (e: Exception) {
-            Log.e(TAG, "Staging update APK failed: ${e.message}")
-            runCatching { staged.delete() }
-            runCatching { target.delete() }
-            null
-        } finally {
-            /* The external copy must not remain as a swappable twin,
-               whether staging succeeded or not. */
-            runCatching { source.delete() }
-        }
-    }
 
     private fun isInPrivateUpdateDir(file: File): Boolean = try {
         val dir = File(context.filesDir, PRIVATE_UPDATE_DIR).canonicalPath
@@ -591,29 +592,6 @@ class UpdateManager private constructor(private val context: Context) {
             info.versionCode.toLong()
         }
 
-    private fun isDownloadSuccessful(downloadManager: DownloadManager, downloadId: Long): Boolean {
-        return try {
-            downloadManager.query(DownloadManager.Query().setFilterById(downloadId))?.use { cursor ->
-                cursor.moveToFirst() &&
-                    cursor.getInt(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS)) ==
-                    DownloadManager.STATUS_SUCCESSFUL
-            } ?: false
-        } catch (e: Exception) {
-            Log.e(TAG, "Unable to query download status: ${e.message}")
-            false
-        }
-    }
-
-    private fun openDownloadPage(url: String) {
-        try {
-            context.startActivity(
-                Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            )
-        } catch (e: Exception) {
-            Log.e(TAG, "Unable to open download page: ${e.message}")
-        }
-    }
-
     private fun ensureChannel(): NotificationManager? {
         val notificationManager =
             context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return null
@@ -670,7 +648,7 @@ class UpdateManager private constructor(private val context: Context) {
         val notificationManager = ensureChannel() ?: return
         /* No install PendingIntent is built here: without the install
            permission it could not run, and the verified APK waits in
-           private storage (see moveVerifiedApkToPrivateStorage). */
+           private storage (see downloadUpdateApk). */
         val settingsIntent = Intent(
             Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
             Uri.parse("package:${context.packageName}")
