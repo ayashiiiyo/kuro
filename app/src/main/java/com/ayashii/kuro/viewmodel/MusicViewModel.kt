@@ -34,6 +34,7 @@ import com.ayashii.kuro.data.remote.MusicRepository
 import com.ayashii.kuro.service.PlaybackService
 import com.ayashii.kuro.widget.WIDGET_FAVORITES_CHANGED
 import com.ayashii.kuro.widget.WIDGET_SOURCE_URL_KEY
+import com.ayashii.kuro.widget.WidgetStateStoreLock
 import com.ayashii.kuro.widget.clearKuroWidgetState
 import com.ayashii.kuro.widget.updateKuroWidgets
 import com.ayashii.kuro.widget.parsePersistedTrackArray
@@ -718,15 +719,58 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     private var playlistSyncJob: Job? = null
     private var playHomeItemJob: Job? = null
     private var playHomeItemGeneration = 0L
-    /* Controller-sync guard (finding 60): set by clearAccountScopedState
-       to the post-switch generation. While it matches the current
-       generation and no new queue/track has been established, the media
-       controller may still hold the previous account's item (the service
-       clears it on its own async auth collector), so syncing from it --
-       or persisting it to widget state -- would resurrect that track
-       under the new account. Playing anything new populates the queue
-       and lifts the guard. */
+    /* Controller-sync guard (finding 60, run-3 #47): set by
+       clearAccountScopedState to the post-switch generation, together
+       with the pre-switch mediaIds (controller item, current track and
+       queue). The media controller may still hold the previous
+       account's item until the service's own async auth collector
+       clears it, so syncing from it -- or persisting it to widget
+       state -- would resurrect that track under the new account.
+       A blocked mediaId stays blocked even after the new account
+       queues/plays something else: a non-empty queue alone never
+       lifts the guard. It lifts only when the controller reports a
+       non-blocked item that is the track established in the current
+       session (proof the service swapped to the new queue), or when
+       the blocked item itself is the track the user has since chosen
+       to play in this session (same song, established after the
+       clear, so syncing it resurrects nothing). The blocked set is
+       kept across generation bumps (e.g. logout then login) until
+       that confirmation, and a further clear unions into it. */
     private var controllerSyncBlockedForGeneration: Long? = null
+    private var blockedControllerMediaIds: Set<String> = emptySet()
+
+    /* True when [mediaId] (a non-null controller item's id, possibly
+       blank) must not be synced/persisted as current-session state.
+       Also performs the guard lift described above when the item
+       confirms the controller now holds a current-session track. */
+    private fun shouldIgnoreControllerItem(mediaId: String): Boolean {
+        val blockedIds = blockedControllerMediaIds
+        val currentId = _currentTrack.value?.id
+            ?: queueManager.currentTrack.value?.id
+        if (blockedIds.isNotEmpty()) {
+            if (mediaId.isNotBlank() && mediaId !in blockedIds &&
+                mediaId == currentId
+            ) {
+                /* Current-generation item confirmed: the service has
+                   swapped away from the pre-switch queue. */
+                blockedControllerMediaIds = emptySet()
+                controllerSyncBlockedForGeneration = null
+                return false
+            }
+            if (mediaId in blockedIds && mediaId != currentId) return true
+            /* A blocked id that is also the track established after
+               the clear falls through and syncs normally, but the
+               rest of the blocked set stays up: a stale callback for
+               another pre-switch item may still be in flight. */
+        }
+        /* Original finding-60 rule, kept for items that were not
+           recorded (or when nothing was playing at clear time):
+           while the guard generation is current and nothing new is
+           established, any controller item is presumed pre-switch. */
+        return controllerSyncBlockedForGeneration == currentAccountGeneration() &&
+            _currentTrack.value == null &&
+            queueManager.queueState.value.isEmpty()
+    }
     private var lastCommentsVideoId: String? = null
     private var hasPendingServicePlay = false
     private var lastLyricsLoadedForId: String? = null
@@ -838,19 +882,19 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     private fun syncWidgetState() {
         val controller = mediaController ?: return
         if (!hasActiveWidgets()) return
-        /* Finding 60: do not persist the previous account's controller
-           item into widget state (tagged with the new generation) while
-           the post-switch guard is up and nothing new is queued. */
-        if (controllerSyncBlockedForGeneration == currentAccountGeneration() &&
-            _currentTrack.value == null &&
-            queueManager.queueState.value.isEmpty() &&
-            controller.currentMediaItem != null
+        /* Finding 60 / run-3 #47: do not persist the previous
+           account's controller item into widget state (tagged with
+           the new account) while it is a blocked pre-switch item --
+           a new queue alone does not lift that block. */
+        val controllerItem = controller.currentMediaItem
+        if (controllerItem != null &&
+            shouldIgnoreControllerItem(controllerItem.mediaId)
         ) return
         /* Snapshot player state on the main thread (media3 objects are main-only),*/
         /* then serialize + write prefs off the main thread. Throttled so overlapping*/
         /* player callbacks don't queue duplicate JSON parse/persist work.*/
         if (!widgetPersistInFlight.compareAndSet(false, true)) return
-        val item = controller.currentMediaItem
+        val item = controllerItem
         val metadata = item?.mediaMetadata
         val track = if (item != null && metadata != null) {
             Track(
@@ -879,30 +923,49 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         val appContext = getApplication<Application>().applicationContext
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                /* Do not write the previous account's track back into widget
-                   state after logout/switch cleared it. */
-                if (!isCurrentAccountGeneration(generation)) return@launch
-                val prefs = appContext.getSharedPreferences("kuro_widget_state", Context.MODE_PRIVATE)
-                if (track != null) {
-                    val obj = JSONObject().apply {
-                        put("id", track.id)
-                        put("url", sanitizedPersistedTrackUrl(track.url, track.id))
-                        put("title", track.title)
-                        put("artist", track.artist)
-                        put("thumbnailUrl", track.thumbnailUrl)
-                        put("durationSeconds", track.durationSeconds)
-                        put("isFavorite", track.isFavorite)
-                    }
-                    prefs.edit().putString("track", obj.toString())
-                        .putString("account_fp", fingerprint.orEmpty())
-                        .apply()
+                val trackJson = track?.let {
+                    JSONObject().apply {
+                        put("id", it.id)
+                        put("url", sanitizedPersistedTrackUrl(it.url, it.id))
+                        put("title", it.title)
+                        put("artist", it.artist)
+                        put("thumbnailUrl", it.thumbnailUrl)
+                        put("durationSeconds", it.durationSeconds)
+                        put("isFavorite", it.isFavorite)
+                    }.toString()
                 }
-                prefs.edit().putBoolean("playing", playing)
-                    .putLong("position", position)
-                    .putLong("duration", duration)
-                    .putInt("repeat_mode", repeatMode)
-                    .apply()
-                updateKuroWidgets(appContext)
+                /* Run-3 #46: generation recheck + prefs write under
+                   WidgetStateStoreLock, the same lock
+                   clearKuroWidgetState holds across its clear, so
+                   check-and-write is atomic against the account
+                   clear. This snapshot either lands before the clear
+                   (which then wipes it) or observes the new
+                   generation inside the lock and writes nothing --
+                   it can no longer resurrect the previous account's
+                   widget track after the clear. One editor, so the
+                   track/fingerprint and playback fields land
+                   together. */
+                val wrote = synchronized(WidgetStateStoreLock.lock) {
+                    if (!isCurrentAccountGeneration(generation)) {
+                        false
+                    } else {
+                        val prefs = appContext.getSharedPreferences(
+                            "kuro_widget_state", Context.MODE_PRIVATE
+                        )
+                        val editor = prefs.edit()
+                        if (trackJson != null) {
+                            editor.putString("track", trackJson)
+                                .putString("account_fp", fingerprint.orEmpty())
+                        }
+                        editor.putBoolean("playing", playing)
+                            .putLong("position", position)
+                            .putLong("duration", duration)
+                            .putInt("repeat_mode", repeatMode)
+                            .apply()
+                        true
+                    }
+                }
+                if (wrote) updateKuroWidgets(appContext)
             } catch (e: Exception) {
                 Log.e("KuroVM", "Widget persist error: ${e.message}")
             } finally {
@@ -1143,10 +1206,19 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         val initGeneration = currentAccountGeneration()
         viewModelScope.launch(Dispatchers.IO) {
             val storedFavs = loadStoredFavorites()
-            if (storedFavs.isNotEmpty() && _favorites.value.isEmpty() &&
-                isCurrentAccountGeneration(initGeneration)
-            ) {
-                _favorites.value = storedFavs
+            if (storedFavs.isEmpty()) return@launch
+            /* Run-3 #46: publish on Main.immediate with the
+               generation recheck inside that block, serialized
+               against clearAccountScopedState on the main thread.
+               Checking on IO and assigning there could interleave
+               with the clear and resurrect the previous account's
+               favorites into the next session. */
+            withContext(Dispatchers.Main.immediate) {
+                if (_favorites.value.isEmpty() &&
+                    isCurrentAccountGeneration(initGeneration)
+                ) {
+                    _favorites.value = storedFavs
+                }
             }
         }
         try {
@@ -1208,6 +1280,19 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 favPrefs.edit().remove("fav_list").remove("fav_account_fp").commit()
             }
         }
+        /* Run-3 #47: record every pre-switch mediaId before the
+           queue/current track/controller are cleared below, so a
+           stale controller callback for any of them is ignored even
+           after the new account establishes its own queue. Union
+           with any still-unconfirmed blocked ids from an earlier
+           switch: the controller may still hold those too. */
+        blockedControllerMediaIds = (
+            blockedControllerMediaIds + listOfNotNull(
+                mediaController?.currentMediaItem?.mediaId,
+                _currentTrack.value?.id,
+                queueManager.currentTrack.value?.id
+            ) + queueManager.queueState.value.map { it.id }
+            ).filter { it.isNotBlank() }.toSet()
         controllerSyncBlockedForGeneration = currentAccountGeneration()
         _sleepTimerMinutes.value = null
         queueManager.sleepTimerEndOfTrack = false
@@ -1430,17 +1515,17 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     private fun syncCurrentTrackFromController() {
         val controller = mediaController ?: return
         val item = controller.currentMediaItem ?: return
-        /* Finding 60: after a logout/account switch the controller can
-           still hold the previous account's item until the service's
-           own auth collector clears the player. Until a new queue is
-           established in this session, that item must not become the
-           current track, join the queue, or trigger lyrics/radio.
-           Login from anonymous and same-account re-auth never set the
-           guard, so their queue keeps syncing as before. */
-        if (controllerSyncBlockedForGeneration == currentAccountGeneration() &&
-            _currentTrack.value == null &&
-            queueManager.queueState.value.isEmpty()
-        ) return
+        /* Finding 60 / run-3 #47: after a logout/account switch the
+           controller can still hold the previous account's item
+           until the service's own auth collector clears the player.
+           A recorded pre-switch mediaId must not become the current
+           track, join the queue, or trigger lyrics/radio -- even
+           after the new account queues something else; only a
+           confirmed current-session item lifts the block (see
+           shouldIgnoreControllerItem). Login from anonymous and
+           same-account re-auth never set the guard, so their queue
+           keeps syncing as before. */
+        if (shouldIgnoreControllerItem(item.mediaId)) return
         val metadata = item.mediaMetadata
         val favorite = _favorites.value.any { it.id == item.mediaId }
         val existing = _currentTrack.value
@@ -2953,15 +3038,23 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         val accountGeneration = currentAccountGeneration()
         viewModelScope.launch(Dispatchers.IO) {
             val snapshot = UiStateCache.loadSnapshot(getApplication())
-            if (snapshot != null && isCurrentAccountGeneration(accountGeneration)) {
-                if (_homeSections.value.isEmpty() && snapshot.homeSections.isNotEmpty()) {
-                    _homeSections.value = snapshot.homeSections
+            /* Run-3 #46: publish the snapshot on Main.immediate with
+               the generation recheck inside that block, serialized
+               against clearAccountScopedState on the main thread.
+               Checking/assigning on IO could interleave with the
+               clear and resurrect the previous account's home
+               shelves into the next session. */
+            withContext(Dispatchers.Main.immediate) {
+                if (snapshot != null &&
+                    isCurrentAccountGeneration(accountGeneration)
+                ) {
+                    if (_homeSections.value.isEmpty() && snapshot.homeSections.isNotEmpty()) {
+                        _homeSections.value = snapshot.homeSections
+                    }
+                    if (_trendingTracks.value.isEmpty() && snapshot.trendingTracks.isNotEmpty()) {
+                        _trendingTracks.value = snapshot.trendingTracks
+                    }
                 }
-                if (_trendingTracks.value.isEmpty() && snapshot.trendingTracks.isNotEmpty()) {
-                    _trendingTracks.value = snapshot.trendingTracks
-                }
-            }
-            withContext(Dispatchers.Main) {
                 if (_isPlaying.value) {
                     startProgressTracking()
                 }

@@ -193,11 +193,24 @@ class HistoryStore private constructor(context: Context) {
        even one interrupted by process death -- drops it as that account's
        data instead of carrying it to the next user. Pending coalesced
        writes are cancelled and the full current lists committed under
-       the new tag, so no anonymous-tagged snapshot can land afterwards. */
+       the new tag, so no anonymous-tagged snapshot can land afterwards.
+       Run-3 #30: re-tagging is only allowed from an anonymous owner
+       (null/empty) or the same account. A bind queued for one login can
+       run after a switch to a different account (the caller's generation
+       check does not make this atomic); if the lists still belong to
+       that other account they are dropped, never committed under the
+       new account's tag, mirroring UiStateCache's snapshot bind. */
     @Synchronized
     fun bindToCurrentAccount() {
         val fingerprint = currentAccountFingerprint() ?: return
-        if (ownerFingerprint == fingerprint) return
+        val owner = ownerFingerprint
+        if (owner == fingerprint) return
+        if (!owner.isNullOrEmpty()) {
+            _recentlyPlayed.value = emptyList()
+            _searchRecents.value = emptyList()
+            lastRecordedId = null
+            lastRecordedAt = 0L
+        }
         ownerFingerprint = fingerprint
         recentsEpoch += 1
         searchEpoch += 1

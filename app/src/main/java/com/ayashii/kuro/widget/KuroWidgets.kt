@@ -52,6 +52,27 @@ private const val KEY_DURATION = "duration"
 private const val KEY_REPEAT_MODE = "repeat_mode"
 private const val KEY_ACCOUNT_FP = "account_fp"
 
+/**
+ * The one lock serializing writers of the `kuro_widget_state`
+ * SharedPreferences against the logout/account-switch clear
+ * ([clearKuroWidgetState]), mirroring FavoritesStoreLock for
+ * `kuro_favorites`.
+ *
+ * Run-3 #46: a writer that captured the account generation before
+ * going off-main (MusicViewModel.syncWidgetState) must hold [lock]
+ * across its final generation recheck and the `apply()` that lands
+ * the write. The clear holds the same lock across its `commit()`,
+ * so check-and-write is atomic against the clear: the write either
+ * lands before the clear (which then wipes it) or observes the new
+ * generation inside the lock and writes nothing. Without the shared
+ * lock, a write that passed its generation check on IO could land
+ * after the clear and resurrect the previous account's widget
+ * track, tagged with the new account.
+ */
+internal object WidgetStateStoreLock {
+    val lock: Any = Any()
+}
+
 /* Source watch URL for a mediaId, or empty when the id is not a plain
    video id. This is the only URL fallback that may be persisted (into
    fav_list or the widget snapshot) when the source-URL metadata extra
@@ -1090,10 +1111,17 @@ private object WidgetRenderer {
        options IPC per tick. */
     private val largeUsesCompactLayout = mutableMapOf<Int, Boolean>()
 
-    /* Finding 29: the widget providers are exported, so any app can send
-       APPWIDGET_UPDATE broadcasts. External updates are coalesced to at
-       most one render per interval (with one trailing render so the last
-       state still lands); in-app updates use updateNow below. */
+    /* Finding 29 / run-3 #26: the widget providers are exported, so any
+       app can send APPWIDGET_UPDATE broadcasts. External updates are
+       coalesced to at most one check per interval (with one trailing
+       check so the last state still lands) and never force a render:
+       updateInternal renders only when the signature -- playback state,
+       manager-derived placed widget IDs, and each widget's options --
+       actually changed, so a forged broadcast loop cannot re-render
+       every widget (artwork parcels included) once a second. A newly
+       placed widget changes the ID set and a resize changes the
+       options, so both still render on the provider callback; in-app
+       updates use updateNow below. */
     private const val EXTERNAL_UPDATE_MIN_INTERVAL_MS = 1_000L
     /* Efficiency #14: a track change fires several player callbacks in the
        service and the ViewModel, each asking for a full widget render.
@@ -1164,7 +1192,10 @@ private object WidgetRenderer {
             }
         }
         when {
-            waitMs == 0L -> updateNow(appContext, force = true)
+            /* Run-3 #26: never force from a provider broadcast; the
+               signature/placed-ID/options dedupe in updateInternal
+               decides whether anything renders. */
+            waitMs == 0L -> updateNow(appContext)
             waitMs > 0L -> {
                 synchronized(stateLock) {
                     if (pendingExternalUpdateJob?.isActive != true) {
@@ -1174,7 +1205,7 @@ private object WidgetRenderer {
                                 lastExternalUpdateMs = android.os.SystemClock.elapsedRealtime()
                                 pendingExternalUpdateJob = null
                             }
-                            updateNow(appContext, force = true)
+                            updateNow(appContext)
                         }
                     }
                 }
@@ -1186,9 +1217,12 @@ private object WidgetRenderer {
     /* In-app full update. Leading+trailing throttle (see
        FULL_UPDATE_MIN_INTERVAL_MS): bursts from player callbacks render
        once immediately and once with the settled state, instead of once
-       per callback. force is for provider broadcasts (widget placed or
-       resized), which must render even if the playback state is unchanged
-       and are already coalesced by update() above. */
+       per callback. force is only for genuine in-app actions that must
+       render even if the signature is unchanged (the widget volume
+       buttons, whose receiver is not exported); provider broadcasts go
+       through update() above and never force (run-3 #26) -- a placed or
+       resized widget still renders because the placed IDs/options are
+       part of the signature. */
     fun updateNow(context: Context, force: Boolean = false) {
         val appContext = context.applicationContext
         if (force) {
@@ -1283,8 +1317,10 @@ private object WidgetRenderer {
        re-derives the real IDs from AppWidgetManager. That keeps the
        cache bounded by actually-placed widgets no matter how many
        fake IDs a broadcast carries, and a forged deletion cannot stop
-       real widgets updating. The coalesced render that follows a
-       callback pays the two manager IPCs at most once per interval. */
+       real widgets updating. The coalesced signature check that follows
+       a callback pays the two manager IPCs at most once per interval,
+       and renders only if the re-derived IDs/options or the playback
+       signature changed (run-3 #26). */
     fun onWidgetsUpdated(@Suppress("UNUSED_PARAMETER") compact: Boolean, @Suppress("UNUSED_PARAMETER") ids: IntArray) {
         invalidateWidgetIdsCache()
     }
@@ -1351,7 +1387,14 @@ private object WidgetRenderer {
     private fun updateInternal(context: Context, force: Boolean) {
         val manager = AppWidgetManager.getInstance(context)
         val (compactIds, squareIds) = widgetIds(context)
-        if (compactIds.isEmpty() && squareIds.isEmpty()) return
+        if (compactIds.isEmpty() && squareIds.isEmpty()) {
+            /* Run-3 #26: no placed widgets (manager-derived, so a forged
+               APPWIDGET_DELETED cannot reach this) -- forget the last
+               signature so the next placed widget renders even if the
+               playback state and its options match the previous one. */
+            synchronized(stateLock) { lastRenderedSignature = null }
+            return
+        }
 
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val storedFp = prefs.getString(KEY_ACCOUNT_FP, null)?.takeIf { it.isNotBlank() }
@@ -1373,12 +1416,16 @@ private object WidgetRenderer {
         val position = prefs.getLong(KEY_POSITION, 0)
         val duration = prefs.getLong(KEY_DURATION, 0)
         val repeatMode = prefs.getInt(KEY_REPEAT_MODE, Player.REPEAT_MODE_OFF)
-        /* Efficiency #14: skip a full render when nothing the widget shows
-           has changed since the last one (the service and the ViewModel
-           both sync on the same callbacks). Position only counts while
-           paused: while playing the per-second partial update owns the
-           progress views. Provider broadcasts pass force, so a newly
-           placed or resized widget always renders. */
+        /* Efficiency #14 / run-3 #26: skip a full render when nothing the
+           widget shows has changed since the last one (the service and
+           the ViewModel both sync on the same callbacks, and forged
+           provider broadcasts must not force one either). Position only
+           counts while paused: while playing the per-second partial
+           update owns the progress views. The manager-derived placed
+           IDs and each widget's options are part of the signature, so a
+           newly placed widget or a resize renders on its provider
+           callback even when the playback state is unchanged, while a
+           repeated broadcast with the same IDs/options/state does not. */
         val artworkInBackoff = track != null && artworkFailureTrackId == track.id &&
             android.os.SystemClock.elapsedRealtime() < artworkNextRetryMs
         val signature = buildString {
@@ -1387,7 +1434,10 @@ private object WidgetRenderer {
             append(playing).append('|').append(repeatMode).append('|').append(duration).append('|')
             append(if (playing) 0L else position / 1000L).append('|')
             append(artworkLoadedFor.orEmpty()).append('|').append(artworkInBackoff).append('|')
-            append((volumeFraction(context) * 100).toInt())
+            append((volumeFraction(context) * 100).toInt()).append('|')
+            appendPlacedWidgetsSignature(this, manager, compactIds)
+            append('|')
+            appendPlacedWidgetsSignature(this, manager, squareIds)
         }
         if (!force && signature == lastRenderedSignature) return
         /* One hairline bitmap shared by every widget in this render. */
@@ -1414,6 +1464,41 @@ private object WidgetRenderer {
             if (shouldLoad) {
                 loadArtwork(context, manager, it)
             }
+        }
+    }
+
+    /* Run-3 #26: the placed-widget part of the render signature -- each
+       manager-derived ID with its current min/max options, so placement,
+       removal, and resize all change the signature while a repeated
+       provider broadcast does not. An options lookup failure signs as
+       "?" (rendering then falls back to default sizes, as widgetSizeDp
+       does); a later successful lookup changes the signature and
+       re-renders with the real size. */
+    private fun appendPlacedWidgetsSignature(
+        signature: StringBuilder,
+        manager: AppWidgetManager,
+        ids: IntArray
+    ) {
+        for (id in ids) {
+            signature.append(id).append(':')
+            val options = try {
+                manager.getAppWidgetOptions(id)
+            } catch (_: Exception) {
+                null
+            }
+            if (options == null) {
+                signature.append('?')
+            } else {
+                signature
+                    .append(options.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, 0))
+                    .append(',')
+                    .append(options.getInt(AppWidgetManager.OPTION_APPWIDGET_MAX_WIDTH, 0))
+                    .append(',')
+                    .append(options.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, 0))
+                    .append(',')
+                    .append(options.getInt(AppWidgetManager.OPTION_APPWIDGET_MAX_HEIGHT, 0))
+            }
+            signature.append(';')
         }
     }
 
@@ -1899,7 +1984,16 @@ class KuroWidgetActionReceiver : android.content.BroadcastReceiver() {
         val generation = runCatching {
             com.ayashii.kuro.data.auth.AuthManager.getInstance().currentAccountGeneration()
         }.getOrNull()
-        val fingerprint = currentAccountFingerprint()
+        /* Run-3 #48: an unavailable fingerprint (AuthManager not
+           initialized / failed) is "unknown", not "anonymous".
+           Fail closed without reading, deleting or rewriting
+           fav_list: treating unknown as a logged-out session could
+           drop a still-logged-in account's favorites as stale, or
+           retag them as anonymous. A known-anonymous session
+           (fingerprint null, state known) toggles as before. */
+        val fingerprintState = currentAccountFingerprintState()
+        if (generation == null || !fingerprintState.isKnown) return
+        val fingerprint = fingerprintState.fingerprint
         val persisted = loadPersistedTrack(context)
         val metadata = controller.currentMediaItem?.mediaMetadata
         val id = controller.currentMediaItem?.mediaId?.takeIf { it.isNotBlank() } ?: persisted?.id ?: return
@@ -1959,10 +2053,23 @@ class KuroWidgetActionReceiver : android.content.BroadcastReceiver() {
             liked
         }
         if (persisted != null && persisted.id == id) {
-            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                .edit()
-                .putString(KEY_TRACK, encodeTrack(persisted.copy(isFavorite = isNowLiked)))
-                .apply()
+            /* Under WidgetStateStoreLock, re-reading the snapshot:
+               if the account clear wiped it (or a newer track
+               replaced it) since the toggle started, writing the
+               captured track back would resurrect it. */
+            synchronized(WidgetStateStoreLock.lock) {
+                val widgetPrefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                val currentTrack = widgetPrefs.getString(KEY_TRACK, null)
+                    ?.let(::decodeTrack)
+                if (currentTrack?.id == id) {
+                    widgetPrefs.edit()
+                        .putString(
+                            KEY_TRACK,
+                            encodeTrack(currentTrack.copy(isFavorite = isNowLiked))
+                        )
+                        .apply()
+                }
+            }
         }
         context.sendBroadcast(Intent(WIDGET_FAVORITES_CHANGED).setPackage(context.packageName))
         WidgetRenderer.scope.launch(Dispatchers.IO) {
@@ -1984,7 +2091,12 @@ internal fun persist(context: Context, controller: Player) {
         ?: metadataDurationMs.takeIf { it > 0 }
         ?: 0L
     val editor = prefs.edit()
-    if (item != null && metadata != null) {
+    /* Run-3 #48: while the account fingerprint is unknown, do not
+       (re)tag the snapshot -- writing an empty fingerprint would
+       retag a possibly logged-in account's track as anonymous.
+       Playback fields below still update as before. */
+    val fingerprintState = currentAccountFingerprintState()
+    if (item != null && metadata != null && fingerprintState.isKnown) {
         val track = Track(
             id = item.mediaId,
             /* Never localConfiguration.uri (signed stream URL) in the
@@ -2002,14 +2114,20 @@ internal fun persist(context: Context, controller: Player) {
             isFavorite = isFavorite(context, item.mediaId)
         )
         editor.putString(KEY_TRACK, encodeTrack(track))
-            .putString(KEY_ACCOUNT_FP, currentAccountFingerprint().orEmpty())
+            .putString(KEY_ACCOUNT_FP, fingerprintState.fingerprint.orEmpty())
     }
     val positionMs = controller.currentPosition.coerceAtLeast(0)
     editor.putBoolean(KEY_PLAYING, controller.playWhenReady)
         .putLong(KEY_POSITION, if (durationMs > 0) positionMs.coerceAtMost(durationMs) else positionMs)
         .putLong(KEY_DURATION, durationMs)
         .putInt(KEY_REPEAT_MODE, PlayerQueueManager.repeatMode.value)
-        .apply()
+    /* Run-3 #46: land the write under the same lock the account
+       clear holds, so it cannot interleave with that clear. The
+       editor was built above (isFavorite reads favorites prefs
+       under their own lock) so no lock nesting is introduced. */
+    synchronized(WidgetStateStoreLock.lock) {
+        editor.apply()
+    }
 }
 
 internal fun hasKuroWidgets(context: Context): Boolean = WidgetRenderer.hasWidgets(context)
@@ -2036,42 +2154,81 @@ internal fun invalidateFavoriteIdsCache() {
     }
 }
 
-/* Run-2 #30: favorites tagged with a different (or since logged-out)
-   account's fingerprint are not this session's to display, merge, or
-   retag, mirroring MusicViewModel.loadStoredFavorites. A mismatched
-   list is deleted before it can be read or rewritten; untagged rows
-   are anonymous/local favorites and stay. Returns true when a stale
-   list was dropped. */
+/* Run-3 #48: the account fingerprint with its availability kept
+   distinct. A known null fingerprint means a genuinely anonymous /
+   logged-out session; an unknown state means AuthManager could not
+   be reached at all (not initialized, or its stored-session load
+   failed), so the real session may still be logged in. Destructive
+   or rewriting favorites paths must fail closed on unknown --
+   hide the list, never delete or retag it -- instead of treating
+   unknown as anonymous. */
+private class AccountFingerprintState(
+    val isKnown: Boolean,
+    val fingerprint: String?
+)
+
+private fun currentAccountFingerprintState(): AccountFingerprintState =
+    runCatching {
+        com.ayashii.kuro.data.auth.AuthManager.getInstance()
+            .currentAccountFingerprint()
+    }.fold(
+        onSuccess = { AccountFingerprintState(isKnown = true, fingerprint = it) },
+        onFailure = { AccountFingerprintState(isKnown = false, fingerprint = null) }
+    )
+
 /* Whether the session a favorite toggle was bound to is still the
    current one. Generation is authoritative; the fingerprint must
-   also still match (and is the only check when the generation could
-   not be captured). Callers recheck this under FavoritesStoreLock
-   immediately before writing. */
+   also still match. Run-3 #48: a toggle whose generation could not
+   be captured, or whose fingerprint is now unknown, is never
+   current -- fail closed instead of treating unknown as the
+   anonymous session it may not be. Callers recheck this under
+   FavoritesStoreLock immediately before writing. */
 private fun isToggleSessionCurrent(generation: Long?, fingerprint: String?): Boolean {
-    if (currentAccountFingerprint() != fingerprint) return false
-    if (generation == null) return true
+    if (generation == null) return false
+    val state = currentAccountFingerprintState()
+    if (!state.isKnown || state.fingerprint != fingerprint) return false
     return runCatching {
         com.ayashii.kuro.data.auth.AuthManager.getInstance()
             .isCurrentAccountGeneration(generation)
     }.getOrDefault(false)
 }
 
+/* Run-2 #30: favorites tagged with a different (or since logged-out)
+   account's fingerprint are not this session's to display, merge, or
+   retag, mirroring MusicViewModel.loadStoredFavorites. A mismatched
+   list is deleted before it can be read or rewritten; untagged rows
+   are anonymous/local favorites and stay. Run-3 #48: when the
+   current fingerprint is unknown, nothing is deleted -- the caller
+   hides the list (UNKNOWN) and the stored favorites survive until
+   the auth state is known again. */
+private enum class StaleFavoritesCheck {
+    CURRENT,
+    DROPPED_STALE,
+    UNKNOWN
+}
+
 private fun dropStaleFavorites(
     prefs: android.content.SharedPreferences
-): Boolean {
+): StaleFavoritesCheck {
     /* Under the shared favorites lock, comparing against the
        fingerprint current at removal time -- never one captured
        earlier. A caller bound to a previous account therefore
        cannot delete the next account's freshly written list; it can
        only drop a list that is stale for the session current now. */
     return synchronized(FavoritesStoreLock.lock) {
-        val storedFp = prefs.getString("fav_account_fp", null)?.takeIf { it.isNotBlank() }
-        if (storedFp == null || storedFp == currentAccountFingerprint()) {
-            false
+        val state = currentAccountFingerprintState()
+        if (!state.isKnown) {
+            StaleFavoritesCheck.UNKNOWN
         } else {
-            prefs.edit().remove("fav_list").remove("fav_account_fp").commit()
-            invalidateFavoriteIdsCache()
-            true
+            val storedFp = prefs.getString("fav_account_fp", null)
+                ?.takeIf { it.isNotBlank() }
+            if (storedFp == null || storedFp == state.fingerprint) {
+                StaleFavoritesCheck.CURRENT
+            } else {
+                prefs.edit().remove("fav_list").remove("fav_account_fp").commit()
+                invalidateFavoriteIdsCache()
+                StaleFavoritesCheck.DROPPED_STALE
+            }
         }
     }
 }
@@ -2079,7 +2236,11 @@ private fun dropStaleFavorites(
 private fun readFavoritesArray(
     prefs: android.content.SharedPreferences
 ): org.json.JSONArray {
-    if (dropStaleFavorites(prefs)) return org.json.JSONArray()
+    /* DROPPED_STALE: list is gone. UNKNOWN (#48): hide it without
+       deleting or rewriting fav_list. Either way, empty here. */
+    if (dropStaleFavorites(prefs) != StaleFavoritesCheck.CURRENT) {
+        return org.json.JSONArray()
+    }
     /* L7: guarded parse; corrupt/over-budget fails closed to empty. */
     return parsePersistedTrackArray(prefs.getString("fav_list", "[]"))
         ?: org.json.JSONArray()
@@ -2089,8 +2250,12 @@ internal fun cachedFavoriteIds(context: Context): Set<String>? {
     val prefs = context.getSharedPreferences("kuro_favorites", Context.MODE_PRIVATE)
     /* Run-2 #30: never expose a previous account's favorite IDs (the
        notification and widget star read through here). Empty set, not
-       null, so callers do not fall back to a stale track flag. */
-    if (dropStaleFavorites(prefs)) return emptySet()
+       null, so callers do not fall back to a stale track flag.
+       Run-3 #48: UNKNOWN likewise hides the IDs, but the stored
+       list is left untouched until the auth state is known. */
+    if (dropStaleFavorites(prefs) != StaleFavoritesCheck.CURRENT) {
+        return emptySet()
+    }
     val raw = prefs.getString("fav_list", null)
     synchronized(favoriteIdsLock) {
         if (favoriteIdsCached && (raw === cachedFavoriteRaw || raw == cachedFavoriteRaw)) {
@@ -2167,10 +2332,16 @@ internal fun currentAccountFingerprint(): String? = runCatching {
 }.getOrNull()
 
 /* Logout / account switch: wipe the persisted widget track and refresh all
-   widgets to their neutral placeholder state. */
+   widgets to their neutral placeholder state. Run-3 #46: the clear
+   holds WidgetStateStoreLock, the same lock off-main widget writers
+   hold across their generation recheck + write, so a stale snapshot
+   cannot land after this clear. */
 fun clearKuroWidgetState(context: Context) {
-    runCatching {
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().clear().commit()
+    synchronized(WidgetStateStoreLock.lock) {
+        runCatching {
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .edit().clear().commit()
+        }
     }
     WidgetRenderer.clearCachedState()
     updateKuroWidgets(context)

@@ -110,6 +110,36 @@ private fun isInitialSignInEntryUrl(url: String?): Boolean {
         path.startsWith("/signin/v2/identifier")
 }
 
+/* Run-3 #41: only cookie names the authenticated InnerTube API
+   actually needs may be adopted from the WebView jar. The jar is
+   shared with every subframe/subresource the sign-in flow loaded, so
+   a less-trusted *.youtube.com response could otherwise toss extra
+   Domain=youtube.com cookies into the harvested session. Rotation
+   cookies the API itself sets later still merge through
+   AuthManager.mergeResponseCookies, which validates host, Domain
+   and Path per response; they do not need to be harvested here.
+   CookieManager.getCookie exposes no Domain/Path attributes, so
+   host-only vs domain-wide cannot be distinguished at harvest time;
+   merging the music.youtube.com jar last (see extractAndFinalizeLogin)
+   is what gives the exact sign-in host precedence over www/m. */
+private val LOGIN_COOKIE_ALLOWLIST = setOf(
+    /* Identity (mirrors AuthManager's identity set). */
+    "SAPISID", "__Secure-1PAPISID", "__Secure-3PAPISID",
+    "SID", "__Secure-1PSID", "__Secure-3PSID",
+    "HSID", "SSID", "APISID", "LOGIN_INFO",
+    /* Session rotation / continuity. */
+    "SIDCC", "__Secure-1PSIDCC", "__Secure-3PSIDCC",
+    "__Secure-1PSIDTS", "__Secure-3PSIDTS",
+    /* Preferences / visitor state the API reads. */
+    "PREF", "YSC", "VISITOR_INFO1_LIVE", "VISITOR_PRIVACY_METADATA",
+    "DEVICE_INFO", "GPS", "__Secure-YEC", "CONSENT", "SOCS"
+)
+
+/* A single genuine cookie value is far below this; an oversized one
+   is dropped instead of letting it inflate the jar past
+   AuthManager's total-length cap and reject the whole login. */
+private const val MAX_LOGIN_COOKIE_VALUE_LENGTH = 8192
+
 private fun mergeCookieStrings(vararg cookieParts: String?): String {
     val map = LinkedHashMap<String, String>()
     for (part in cookieParts) {
@@ -120,7 +150,10 @@ private fun mergeCookieStrings(vararg cookieParts: String?): String {
             if (idx > 0) {
                 val k = trimmed.substring(0, idx).trim()
                 val v = trimmed.substring(idx + 1).trim()
-                if (k.isNotEmpty() && v.isNotEmpty()) {
+                if (k in LOGIN_COOKIE_ALLOWLIST &&
+                    v.isNotEmpty() &&
+                    v.length <= MAX_LOGIN_COOKIE_VALUE_LENGTH
+                ) {
                     map[k] = v
                 }
             }
@@ -128,6 +161,14 @@ private fun mergeCookieStrings(vararg cookieParts: String?): String {
     }
     return map.entries.joinToString("; ") { "${it.key}=${it.value}" }
 }
+
+private fun hasSapisidCookie(cookies: String): Boolean =
+    cookies.split(";").any {
+        when (it.substringBefore("=").trim()) {
+            "SAPISID", "__Secure-3PAPISID", "__Secure-1PAPISID" -> true
+            else -> false
+        }
+    }
 
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
@@ -140,6 +181,7 @@ fun LoginWebViewDialog(
     var pageProgress by remember { mutableFloatStateOf(0f) }
     var isLoading by remember { mutableStateOf(true) }
     var hasCompletedLogin by remember { mutableStateOf(false) }
+    var loginError by remember { mutableStateOf<String?>(null) }
     var isDisposed by remember { mutableStateOf(false) }
     var pendingCheckRunnable by remember { mutableStateOf<Runnable?>(null) }
     val colors = KuroAppTheme.colors
@@ -233,6 +275,23 @@ fun LoginWebViewDialog(
                 }
             }
 
+            /* Run-3 #24: shown when AuthManager rejects the harvested
+               session; the dialog stays open instead of reporting a
+               success that never happened. Hardcoded for now because
+               this change is scoped to this file; move to strings.xml
+               with the next string pass. */
+            loginError?.let { error ->
+                Text(
+                    text = error,
+                    style = Typography.bodyMedium,
+                    color = colors.error,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(colors.card)
+                        .padding(horizontal = 16.dp, vertical = 8.dp)
+                )
+            }
+
             if (isLoading) {
                 LinearProgressIndicator(
                     progress = { pageProgress },
@@ -294,32 +353,47 @@ fun LoginWebViewDialog(
                                the cookies, so it is bound to the new
                                session by construction. */
 
-                            fun extractAndFinalizeLogin(view: WebView?, currentUrl: String) {
-                                if (hasCompletedLogin) return
-                                if (!isMusicYouTubeHost(currentUrl)) return
+                            /* Only the fixed YouTube cookie jars are read
+                               (never the current page's jar), filtered to
+                               LOGIN_COOKIE_ALLOWLIST, and the
+                               music.youtube.com jar is merged last so it
+                               wins over www/m instead of being overridden
+                               by them (run-3 #41). */
+                            fun harvestLoginCookies(): String {
                                 cookieManager.flush()
-                                /* Only the fixed YouTube cookie jars are read
-                                   (never the current page's jar), and the
-                                   music.youtube.com jar is merged last so it
-                                   wins over www/m instead of being overridden
-                                   by them. */
-                                val cookies = mergeCookieStrings(
+                                return mergeCookieStrings(
                                     cookieManager.getCookie("https://m.youtube.com"),
                                     cookieManager.getCookie("https://www.youtube.com"),
                                     cookieManager.getCookie("https://music.youtube.com")
                                 )
-                                val cookieKeys = cookies.split(";")
-                                    .map { it.substringBefore("=").trim() }
-                                    .toSet()
-                                val hasAuth = "SAPISID" in cookieKeys ||
-                                    "__Secure-3PAPISID" in cookieKeys ||
-                                    "__Secure-1PAPISID" in cookieKeys
+                            }
 
-                                if (!hasAuth) {
+                            fun extractAndFinalizeLogin(view: WebView?, currentUrl: String) {
+                                /* Run-3 #42: revalidate against disposal
+                                   and the WebView's actual current page,
+                                   not just the URL captured when the
+                                   delayed check was scheduled. The page
+                                   may have navigated (consent, 2FA,
+                                   redirect) or the user may have
+                                   cancelled in between. */
+                                if (hasCompletedLogin || isDisposed) return
+                                if (!isMusicYouTubeHost(currentUrl)) return
+                                val webView = view ?: return
+                                if (!isMusicYouTubeHost(webView.url)) return
+                                val cookies = harvestLoginCookies()
+                                if (!hasSapisidCookie(cookies)) {
+                                    /* Not signed in yet (still in the
+                                       Google flow, 2FA or consent):
+                                       keep waiting for a later page. */
                                     return
                                 }
 
-                                view?.evaluateJavascript(
+                                /* Mark completion before evaluating so a
+                                   second trigger cannot race this one;
+                                   reset only on a handled failure below. */
+                                hasCompletedLogin = true
+                                loginError = null
+                                webView.evaluateJavascript(
                                     """
                                     (() => {
                                         try {
@@ -376,8 +450,31 @@ fun LoginWebViewDialog(
                                     })()
                                     """.trimIndent()
                                 ) { evalResult ->
-                                    if (hasCompletedLogin) return@evaluateJavascript
-                                    hasCompletedLogin = true
+                                    /* Run-3 #42: the page may have moved
+                                       or the dialog may have been
+                                       cancelled while the script ran.
+                                       Profile data from a page that is no
+                                       longer music.youtube.com must not
+                                       be bound to the harvested cookies,
+                                       and a cancelled login must not
+                                       complete. */
+                                    if (isDisposed) return@evaluateJavascript
+                                    if (!isMusicYouTubeHost(webView.url)) {
+                                        hasCompletedLogin = false
+                                        return@evaluateJavascript
+                                    }
+                                    /* Re-harvest so the cookies handed
+                                       over are the ones current at
+                                       completion, matching the page the
+                                       profile was just read from. If the
+                                       identity cookie is gone now, do
+                                       not resurrect the earlier capture. */
+                                    val freshCookies = harvestLoginCookies()
+                                    if (!hasSapisidCookie(freshCookies)) {
+                                        hasCompletedLogin = false
+                                        loginError = "Sign-in could not be completed. Please try again."
+                                        return@evaluateJavascript
+                                    }
                                     var extractedName = ""
                                     var extractedAvatar = ""
                                     var extractedEmail = ""
@@ -395,16 +492,27 @@ fun LoginWebViewDialog(
                                         }
                                     } catch (_: Exception) {}
 
-                                    AuthManager.getInstance().handleLoginSuccess(
-                                        cookie = cookies,
+                                    /* Run-3 #24: only report success when
+                                       AuthManager actually accepted the
+                                       session. On rejection the previous
+                                       account is still active, so keep
+                                       the dialog open with an error and
+                                       allow another attempt. */
+                                    val accepted = AuthManager.getInstance().handleLoginSuccess(
+                                        cookie = freshCookies,
                                         initialName = extractedName,
                                         initialAvatar = extractedAvatar,
                                         initialEmail = extractedEmail,
                                         authUser = extractedAuthUser,
                                         pageId = extractedPageId
                                     )
-                                    onLoginSuccess()
-                                    onDismiss()
+                                    if (accepted) {
+                                        onLoginSuccess()
+                                        onDismiss()
+                                    } else {
+                                        hasCompletedLogin = false
+                                        loginError = "Sign-in could not be saved. Please try again."
+                                    }
                                 }
                             }
 
