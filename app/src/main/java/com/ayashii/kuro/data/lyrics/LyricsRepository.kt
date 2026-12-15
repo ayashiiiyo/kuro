@@ -82,12 +82,12 @@ internal suspend fun executeSameHostHttpsRedirects(
 class LyricsRepository(private val context: Context) {
 
     /* No automatic redirects (finding 34): hops are followed manually
-       by executeSameHostHttpsRedirects, https + original host only. */
-    private val httpClient = com.ayashii.kuro.data.remote.HttpClientProvider.client
-        .newBuilder()
-        .followRedirects(false)
-        .followSslRedirects(false)
-        .build()
+       by executeSameHostHttpsRedirects, https + original host only.
+       The shared derived client (run-3 potong C) also bounds each call
+       with a 15 s total callTimeout, so a slow-drip provider body
+       cannot pin an IO thread past the caller budgets below. */
+    private val httpClient =
+        com.ayashii.kuro.data.remote.HttpClientProvider.derivedApiClient(15L)
 
     /* Byte-budgeted memory cache (finding 35): entry count alone let
        ~50 crafted tracks pin hundreds of MB. sizeOf estimates retained
@@ -105,6 +105,14 @@ class LyricsRepository(private val context: Context) {
        this cooldown — they rely on the global circuit breaker below. */
     private val musixmatchTranslationMissAt = LruCache<String, Long>(200)
     private val MUSIXMATCH_TRANSLATION_COOLDOWN_MS = 30 * 60 * 1000L
+    /* Run-3 finding 7: a hybrid translation attempt that added no
+       translation at all cools down per track+language, so replaying
+       the track does not re-upload the whole lyric set to DeepL
+       (twice) and Google on every play. In-memory only; a process
+       restart retries immediately. Attempts that added at least one
+       translation are cached to disk by the callers instead. */
+    private val translationFailureAt = LruCache<String, Long>(200)
+    private val TRANSLATION_FAILURE_COOLDOWN_MS = 30 * 60 * 1000L
     private val NEGATIVE_CACHE_TTL = 7 * 24 * 60 * 60 * 1000L
     /* Legacy verified-empty while Musixmatch errored: negative-cache
        for 24 h only (encoded as a backdated timestamp against the
@@ -310,10 +318,15 @@ class LyricsRepository(private val context: Context) {
     }
 
     /* Refuses to write a cache file larger than the read cap (finding 11),
-       so a crafted payload cannot fill storage via the lyrics cache. */
+       so a crafted payload cannot fill storage via the lyrics cache.
+       Prunes first (run-3 finding 5) so every cache write — base,
+       language file from getLyrics, and translateLyrics alike — is
+       bounded by the same file-count/byte budget, not only the
+       lyrics-found path that used to call pruneDiskCacheIfNeeded. */
     private fun writeLyricsCache(file: File, data: LyricsData) {
         val serialized = serializeLyricsJson(data)
         if (serialized.toByteArray(Charsets.UTF_8).size <= MAX_DISK_CACHE_FILE_BYTES) {
+            pruneDiskCacheIfNeeded()
             file.writeText(serialized)
         }
     }
@@ -335,6 +348,17 @@ class LyricsRepository(private val context: Context) {
         data class Success(val data: LyricsData) : LyricsFetchResult()
         object Empty : LyricsFetchResult()
         object Error : LyricsFetchResult()
+    }
+
+    /* Run-3 finding 6: LRCLIB query tri-state. NotFound is a verified
+       miss (HTTP 404); Error is anything that proves nothing about
+       whether lyrics exist (non-404 HTTP status, transport failure,
+       over-budget/malformed body) and must never feed the negative
+       cache. */
+    private sealed class LrclibResult<out T> {
+        data class Value<T>(val value: T) : LrclibResult<T>()
+        object NotFound : LrclibResult<Nothing>()
+        object Error : LrclibResult<Nothing>()
     }
 
     private fun resolveTargetLang(): LyricsLanguage {
@@ -581,7 +605,15 @@ class LyricsRepository(private val context: Context) {
 
         val foundLyrics = lyrics
         if (foundLyrics != null) {
-            var currentLyrics = foundLyrics
+            /* Finding 7: bound the aggregate text before the base
+               disk-cache write. Musixmatch/Liriqo/LRCLIB lines are
+               already sanitized above (idempotent here); the YTM
+               plain-text path is not, and the UI sanitizes for
+               display anyway, so this only stops crafted YTM text
+               from being retained/cached whole. */
+            var currentLyrics = foundLyrics.copy(
+                lines = LrcParser.sanitizeLines(foundLyrics.lines)
+            )
             try {
                 pruneDiskCacheIfNeeded()
                 writeLyricsCache(baseDiskFile, currentLyrics)
@@ -641,6 +673,11 @@ class LyricsRepository(private val context: Context) {
                     negativeCache.put(trackId, negativeCacheTimestampMs)
                 }
                 try {
+                    /* Finding 5: markers count against the same
+                       cache budget; prune before creating one so a
+                       run of lyric-less tracks cannot accumulate
+                       them without bound. */
+                    pruneDiskCacheIfNeeded()
                     if (!emptyMarker.exists()) emptyMarker.createNewFile()
                     emptyMarker.setLastModified(negativeCacheTimestampMs)
                 } catch (_: Exception) {}
@@ -655,7 +692,10 @@ class LyricsRepository(private val context: Context) {
             val files = diskCacheDir.listFiles() ?: return
             var totalBytes = files.sumOf { it.length() }
             var remaining = files.size
-            if (remaining > 500 || totalBytes > MAX_DISK_CACHE_TOTAL_BYTES) {
+            /* >=, not >: callers prune immediately before writing a
+               new file/marker, so pruning only past 500 would still
+               let every write land at 501. */
+            if (remaining >= 500 || totalBytes > MAX_DISK_CACHE_TOTAL_BYTES) {
                 for (file in files.sortedBy { it.lastModified() }) {
                     if (remaining <= 400 && totalBytes <= MAX_DISK_CACHE_TOTAL_BYTES) break
                     val length = file.length()
@@ -796,22 +836,56 @@ class LyricsRepository(private val context: Context) {
     ): LyricsFetchResult = withContext(Dispatchers.IO) {
         if (cleanTitle.isBlank()) return@withContext LyricsFetchResult.Empty
 
-        val exact = queryLrclibGet(cleanTitle, cleanArtist, durationSeconds)
-        if (exact != null) {
-            return@withContext buildLrclibResult(exact, trackId = trackId, title = title, artist = artist)
+        /* Finding 6: an exact-get Error still falls through to search
+           (it may find the lyrics anyway), but if search then proves
+           nothing usable the outcome stays Error, never verified-
+           empty, so no 7-day negative cache is written. Only 404 /
+           an actually-empty search with no prior error is Empty. */
+        var sawError = false
+        when (val exact = queryLrclibGet(cleanTitle, cleanArtist, durationSeconds)) {
+            is LrclibResult.Value -> return@withContext buildLrclibResult(
+                exact.value, trackId = trackId, title = title, artist = artist
+            )
+            LrclibResult.Error -> sawError = true
+            LrclibResult.NotFound -> Unit
         }
 
-        val candidates = queryLrclibSearch(cleanTitle, cleanArtist)
+        val candidates = when (val search = queryLrclibSearch(cleanTitle, cleanArtist)) {
+            is LrclibResult.Value -> search.value
+            LrclibResult.Error -> return@withContext LyricsFetchResult.Error
+            LrclibResult.NotFound -> return@withContext if (sawError) {
+                LyricsFetchResult.Error
+            } else {
+                LyricsFetchResult.Empty
+            }
+        }
         if (candidates.isEmpty()) {
-            return@withContext LyricsFetchResult.Empty
+            return@withContext if (sawError) {
+                LyricsFetchResult.Error
+            } else {
+                LyricsFetchResult.Empty
+            }
         }
 
         val best = pickBestLrclibCandidate(candidates, durationSeconds)
-            ?: return@withContext LyricsFetchResult.Empty
-        buildLrclibResult(best, trackId = trackId, title = title, artist = artist)
+            ?: return@withContext if (sawError) {
+                LyricsFetchResult.Error
+            } else {
+                LyricsFetchResult.Empty
+            }
+        val result = buildLrclibResult(best, trackId = trackId, title = title, artist = artist)
+        if (sawError && result is LyricsFetchResult.Empty) {
+            LyricsFetchResult.Error
+        } else {
+            result
+        }
     }
 
-    private suspend fun queryLrclibGet(trackName: String, artistName: String, durationSeconds: Long): JSONObject? {
+    private suspend fun queryLrclibGet(
+        trackName: String,
+        artistName: String,
+        durationSeconds: Long
+    ): LrclibResult<JSONObject> {
         val sb = StringBuilder("https://lrclib.net/api/get?track_name=")
             .append(encode(trackName))
             .append("&artist_name=")
@@ -820,28 +894,46 @@ class LyricsRepository(private val context: Context) {
         if (durationSeconds > 0) {
             sb.append("&duration=").append(durationSeconds)
         }
-        val body = queryLrclibUrl(sb.toString()) ?: return null
-        /* Findings 12/36-class: depth + node budget before the DOM. */
+        val body = when (val response = queryLrclibUrl(sb.toString())) {
+            is LrclibResult.Value -> response.value
+            LrclibResult.NotFound -> return LrclibResult.NotFound
+            LrclibResult.Error -> return LrclibResult.Error
+        }
+        /* Findings 12/36-class: depth + node budget before the DOM.
+           Over-budget is malformed (Error), not verified-empty. */
         if (JsonGuard.depthExceeds(body) ||
             JsonGuard.nodeCountExceeds(body, MAX_LRCLIB_JSON_NODES)
-        ) return null
+        ) return LrclibResult.Error
         return try {
             val obj = JSONObject(body)
-            if (obj.has("syncedLyrics") || obj.has("plainLyrics")) obj else null
+            if (obj.has("syncedLyrics") || obj.has("plainLyrics")) {
+                LrclibResult.Value(obj)
+            } else {
+                /* A 200 without either lyrics field is not the
+                   documented shape: malformed, not a verified miss. */
+                LrclibResult.Error
+            }
         } catch (_: StackOverflowError) {
-            null
+            LrclibResult.Error
         } catch (_: Exception) {
-            null
+            LrclibResult.Error
         }
     }
 
-    private suspend fun queryLrclibSearch(trackName: String, artistName: String): List<JSONObject> {
+    private suspend fun queryLrclibSearch(
+        trackName: String,
+        artistName: String
+    ): LrclibResult<List<JSONObject>> {
         val url = "https://lrclib.net/api/search?track_name=" + encode(trackName) +
             "&artist_name=" + encode(artistName) + "&limit=5"
-        val body = queryLrclibUrl(url) ?: return emptyList()
+        val body = when (val response = queryLrclibUrl(url)) {
+            is LrclibResult.Value -> response.value
+            LrclibResult.NotFound -> return LrclibResult.NotFound
+            LrclibResult.Error -> return LrclibResult.Error
+        }
         if (JsonGuard.depthExceeds(body) ||
             JsonGuard.nodeCountExceeds(body, MAX_LRCLIB_JSON_NODES)
-        ) return emptyList()
+        ) return LrclibResult.Error
         return try {
             val arr = JSONArray(body)
             val out = mutableListOf<JSONObject>()
@@ -852,15 +944,18 @@ class LyricsRepository(private val context: Context) {
                     out.add(obj)
                 }
             }
-            out
+            /* A well-formed array with no usable candidate is a
+               verified miss: Value(emptyList), mapped to Empty by
+               the caller when no earlier error occurred. */
+            LrclibResult.Value(out)
         } catch (_: StackOverflowError) {
-            emptyList()
+            LrclibResult.Error
         } catch (_: Exception) {
-            emptyList()
+            LrclibResult.Error
         }
     }
 
-    private suspend fun queryLrclibUrl(url: String): String? {
+    private suspend fun queryLrclibUrl(url: String): LrclibResult<String> {
         return try {
             val request = Request.Builder()
                 .url(url)
@@ -869,12 +964,28 @@ class LyricsRepository(private val context: Context) {
                 .get()
                 .build()
             executeSameHostHttpsRedirects(httpClient, request).use { resp ->
-                if (resp.code == 200) readBodyCapped(resp.body)?.takeIf { it.isNotBlank() } else null
+                when {
+                    resp.code == 404 -> LrclibResult.NotFound
+                    resp.code != 200 -> LrclibResult.Error
+                    else -> {
+                        /* A blank/null 200 body (or readBodyCapped
+                           throwing past the byte cap) is malformed,
+                           not verified-empty. */
+                        val body = readBodyCapped(resp.body)
+                        if (body.isNullOrBlank()) {
+                            LrclibResult.Error
+                        } else {
+                            LrclibResult.Value(body)
+                        }
+                    }
+                }
             }
         } catch (e: CancellationException) {
             throw e
+        } catch (_: StackOverflowError) {
+            LrclibResult.Error
         } catch (_: Exception) {
-            null
+            LrclibResult.Error
         }
     }
 
@@ -1009,6 +1120,63 @@ class LyricsRepository(private val context: Context) {
     )
     private val DEEPL_USER_AGENT = "DeepL/26.41.0 (com.deepl.mobiletranslator; build:264100; Android 14)"
 
+    /* Finding 7 wrapper around the hybrid translation below: the
+       input is aggregate-capped by sanitizeLines before anything is
+       uploaded, the result is re-sanitized so retained translation
+       text is aggregate-capped too (per-line caps alone allowed
+       ~4M chars from a crafted response), and an attempt that added
+       no translation cools down per track+language instead of
+       re-uploading the lyric set on every play. Cancellation
+       propagates without recording a failure. */
+    private suspend fun hybridTranslateLines(
+        lines: List<LyricLine>,
+        targetLang: LyricsLanguage,
+        title: String,
+        artist: String,
+        durationSeconds: Long,
+        commontrackId: Long?,
+        trackId: String,
+        musixmatchHasTranslations: Boolean?
+    ): List<LyricLine> {
+        val cleanInput = LrcParser.sanitizeLines(lines)
+        if (cleanInput.isEmpty()) return emptyList()
+        val failureKey = if (trackId.isBlank()) {
+            null
+        } else {
+            "${trackId}_${targetLang.deeplCode}"
+        }
+        val failedAt = failureKey?.let { key ->
+            synchronized(translationFailureAt) {
+                translationFailureAt.get(key)
+            }
+        }
+        if (failedAt != null &&
+            System.currentTimeMillis() - failedAt < TRANSLATION_FAILURE_COOLDOWN_MS
+        ) {
+            return cleanInput
+        }
+        val result = LrcParser.sanitizeLines(
+            hybridTranslateLinesInternal(
+                cleanInput, targetLang, title, artist, durationSeconds,
+                commontrackId, trackId, musixmatchHasTranslations
+            )
+        )
+        failureKey?.let { key ->
+            val addedTranslation = result.indices.any { idx ->
+                !result[idx].translation.isNullOrBlank() &&
+                    cleanInput.getOrNull(idx)?.translation.isNullOrBlank()
+            }
+            synchronized(translationFailureAt) {
+                if (addedTranslation) {
+                    translationFailureAt.remove(key)
+                } else {
+                    translationFailureAt.put(key, System.currentTimeMillis())
+                }
+            }
+        }
+        return result
+    }
+
     /* Hybrid translation: Musixmatch crowd translation first (aligned
        per line onto the synced lines), legacy DeepL/Google only for
        lines Musixmatch left blank, and for everything when Musixmatch
@@ -1019,11 +1187,12 @@ class LyricsRepository(private val context: Context) {
        - Circuit breaker open: straight to DeepL, no request.
        - Empty miss: 30-minute per track+language cooldown so playback
          does not re-search a song with no crowd translation.
-       - Error: trips the global circuit breaker only — no per-track
-         cooldown on top of it. A 5 s budget timeout right after a
-         successful token fetch is excused instead (see
-         shouldTripMusixmatchCircuit). */
-    private suspend fun hybridTranslateLines(
+       - Error: trips the global circuit breaker. A 5 s budget
+         timeout right after a successful token fetch is excused
+         instead (see shouldTripMusixmatchCircuit). The wrapper
+         above additionally cools down the whole attempt when it
+         added no translation at all (finding 7). */
+    private suspend fun hybridTranslateLinesInternal(
         lines: List<LyricLine>,
         targetLang: LyricsLanguage,
         title: String,
@@ -1176,9 +1345,18 @@ class LyricsRepository(private val context: Context) {
                         val sb = StringBuilder()
                         /* Bounded segment scan and joined-text size:
                            at most one capped translation per input
-                           line (plus its [[[idx]]] tag) is usable. */
-                        val maxTranslatedChars = cleanInput.size *
-                            (LrcParser.MAX_LYRIC_TEXT_LENGTH + 16)
+                           line (plus its [[[idx]]] tag) is usable,
+                           and never more than twice the aggregate
+                           lyric budget plus tags (findings 7/8) — a
+                           many-short-lines input no longer admits a
+                           ~4M-char joined text for the scans below.
+                           Normal inputs keep the old per-line cap. */
+                        val maxTranslatedChars = minOf(
+                            cleanInput.size *
+                                (LrcParser.MAX_LYRIC_TEXT_LENGTH + 16),
+                            LrcParser.MAX_TOTAL_LYRIC_TEXT_LENGTH * 2 +
+                                cleanInput.size * 16
+                        )
                         for (i in 0 until minOf(segments.length(), 10_000)) {
                             if (sb.length >= maxTranslatedChars) break
                             val seg = segments.optJSONArray(i)
@@ -1195,8 +1373,16 @@ class LyricsRepository(private val context: Context) {
                         val translatedMap = mutableMapOf<Int, String>()
                         /* Lazy scan, only in-range indexes retained
                            (finding 35 cap per line), stop once every
-                           input line has a translation. */
-                        for (m in tagRegex.findAll(fullTranslated)) {
+                           input line has a translation. Skipped
+                           entirely when no '[' exists (finding 8:
+                           a whitespace-only response goes straight
+                           to the linear delimiter scan below). */
+                        val tagMatches = if (fullTranslated.indexOf('[') >= 0) {
+                            tagRegex.findAll(fullTranslated)
+                        } else {
+                            emptySequence<MatchResult>()
+                        }
+                        for (m in tagMatches) {
                             if (translatedMap.size >= cleanInput.size) break
                             val idx = m.groupValues[1].toIntOrNull()
                             if (idx != null && idx in cleanInput.indices) {
@@ -1213,21 +1399,17 @@ class LyricsRepository(private val context: Context) {
                             }
                         }
 
-                        val delimiterRegex = Regex("""(?:\r?\n)?\s*(?:~[\s~]+~|\[\s*\[\s*\[\s*\d+\s*\]\s*\]\s*\])\s*(?:\r?\n)?""")
-                        /* Only the first cleanInput.size blocks are
-                           ever read; do not materialize the rest. */
-                        val translatedBlocks = if (delimiterRegex.containsMatchIn(fullTranslated)) {
-                            fullTranslated.split(
-                                delimiterRegex,
-                                limit = cleanInput.size * 2 + 1
-                            ).map {
-                                it.trim().take(LrcParser.MAX_LYRIC_TEXT_LENGTH)
-                            }.filter { it.isNotEmpty() }.take(cleanInput.size)
-                        } else {
-                            fullTranslated.lineSequence().map {
-                                it.trim().take(LrcParser.MAX_LYRIC_TEXT_LENGTH)
-                            }.filter { it.isNotEmpty() }.take(cleanInput.size).toList()
-                        }
+                        /* Finding 8: linear delimiter scan instead
+                           of the old regex, whose leading \s* made
+                           matching quadratic on a whitespace-only
+                           response (and withTimeoutOrNull cannot
+                           interrupt CPU-bound regex matching). Only
+                           the first cleanInput.size blocks are read. */
+                        val translatedBlocks = splitGoogleTranslatedBlocks(
+                            fullTranslated, cleanInput.size
+                        ) ?: fullTranslated.lineSequence().map {
+                            it.trim().take(LrcParser.MAX_LYRIC_TEXT_LENGTH)
+                        }.filter { it.isNotEmpty() }.take(cleanInput.size).toList()
 
                         return@withTimeoutOrNull cleanInput.mapIndexed { idx, line ->
                             val trans = translatedBlocks.getOrNull(idx)?.trim()
@@ -1248,6 +1430,117 @@ class LyricsRepository(private val context: Context) {
         }
         }
         return googleResult ?: cleanInput
+    }
+
+    /* Linear-time equivalent of the old Google delimiter regex
+       (?:\r?\n)?\s*(?:~[\s~]+~|\[\s*\[\s*\[\s*\d+\s*\]\s*\]\s*\])\s*(?:\r?\n)?
+       (run-3 finding 8). Surrounding whitespace/newlines need no
+       matching of their own because every block is trimmed, so the
+       scan only looks for the two delimiter cores: a '~' run that
+       closes with another '~', or a [[[digits]]] tag (whitespace
+       inside the tag is bounded, as Google only ever inserts a
+       space or two). Each character is examined a bounded number of
+       times — a whitespace-only response is one pass — unlike the
+       regex, whose leading \s* retried a full whitespace scan at
+       every start position. Returns null when no delimiter exists,
+       so the caller falls back to plain line splitting. */
+    private fun splitGoogleTranslatedBlocks(text: String, maxBlocks: Int): List<String>? {
+        val blocks = mutableListOf<String>()
+        var foundDelimiter = false
+        var usableBlocks = 0
+        var blockStart = 0
+        var i = 0
+        fun finish(): List<String> = blocks.map {
+            it.trim().take(LrcParser.MAX_LYRIC_TEXT_LENGTH)
+        }.filter { it.isNotEmpty() }.take(maxBlocks)
+        while (i < text.length) {
+            when (text[i]) {
+                '~' -> {
+                    /* Scan the contiguous [\s~] run once. It is a
+                       delimiter only when a closing '~' appears with
+                       at least one [\s~] char between it and the
+                       opener (~[\s~]+~); the greedy regex consumed
+                       through the last '~' of the run. */
+                    var j = i + 1
+                    var lastTilde = -1
+                    while (j < text.length &&
+                        (text[j] == '~' || text[j].isWhitespace())
+                    ) {
+                        if (text[j] == '~') lastTilde = j
+                        j++
+                    }
+                    if (lastTilde >= i + 2) {
+                        val block = text.substring(blockStart, i)
+                        blocks.add(block)
+                        if (block.isNotBlank()) usableBlocks++
+                        foundDelimiter = true
+                        i = lastTilde + 1
+                        blockStart = i
+                        /* Only the first maxBlocks blocks are read. */
+                        if (usableBlocks >= maxBlocks) return finish()
+                    } else {
+                        /* No closing '~' in this run, and the run
+                           holds no '[' either: skip it whole. */
+                        i = j
+                    }
+                }
+                '[' -> {
+                    val tagEnd = googleTagDelimiterEnd(text, i)
+                    if (tagEnd > i) {
+                        val block = text.substring(blockStart, i)
+                        blocks.add(block)
+                        if (block.isNotBlank()) usableBlocks++
+                        foundDelimiter = true
+                        i = tagEnd
+                        blockStart = i
+                        if (usableBlocks >= maxBlocks) return finish()
+                    } else {
+                        i++
+                    }
+                }
+                else -> i++
+            }
+        }
+        if (!foundDelimiter) return null
+        blocks.add(text.substring(blockStart))
+        return finish()
+    }
+
+    /* End index (exclusive) of a [[[digits]]] tag starting at
+       [start], allowing bounded whitespace between the brackets and
+       digits exactly as the old regex's \s* gaps did, or -1 when
+       [start] does not begin such a tag. The gap bound keeps a
+       failed attempt O(1), so scanning stays linear. */
+    private fun googleTagDelimiterEnd(text: String, start: Int): Int {
+        var pos = start
+        repeat(3) {
+            if (pos >= text.length || text[pos] != '[') return -1
+            pos++
+            pos = skipBoundedWhitespace(text, pos) ?: return -1
+        }
+        val digitsStart = pos
+        while (pos < text.length && text[pos].isDigit()) pos++
+        if (pos == digitsStart) return -1
+        repeat(3) {
+            pos = skipBoundedWhitespace(text, pos) ?: return -1
+            if (pos >= text.length || text[pos] != ']') return -1
+            pos++
+        }
+        return pos
+    }
+
+    /* Skips at most 16 whitespace chars from [start]; null when the
+       run is longer (not a mangled tag gap, and refusing it is what
+       keeps googleTagDelimiterEnd attempts bounded). */
+    private fun skipBoundedWhitespace(text: String, start: Int): Int? {
+        var pos = start
+        var skipped = 0
+        while (pos < text.length && text[pos].isWhitespace()) {
+            pos++
+            skipped++
+            if (skipped > 16) return null
+        }
+        return pos
     }
 
     private fun encode(str: String): String = URLEncoder.encode(str, "UTF-8")

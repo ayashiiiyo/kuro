@@ -39,6 +39,21 @@ object TrustedHosts {
         return isAuthUrl(parsed)
     }
 
+    /* Direct InnerTube/auth API calls and every redirect hop they may
+       follow (run-3 #34/#36): strict https shape (port 443, no
+       userinfo) on a youtube.com/google.com host. Anonymous requests
+       get the same list as credentialed ones, so a compromised
+       endpoint cannot bounce either kind to a cleartext, private or
+       arbitrary host. */
+    fun isInnerTubeUrl(url: HttpUrl): Boolean =
+        url.hasStrictHttpsShape() && isAuthHost(url.host)
+
+    /* Thumbnail existence probe (maxresdefault HEAD): strict https on
+       a ytimg.com host only, initial URL and every redirect hop. */
+    fun isThumbnailProbeUrl(url: HttpUrl): Boolean =
+        url.hasStrictHttpsShape() &&
+            hostMatches(url.host.lowercase().trimEnd('.'), "ytimg.com")
+
     /* Playback-tracking pings come from the player response body, so they
        get the narrowest list: https on a youtube.com host only. */
     fun isTrackingUrl(url: String?): Boolean {

@@ -94,15 +94,16 @@ object MusixmatchSource {
        be able to stop waiting on time without killing the fetch, and
        the fetched token is cached in the background either way. */
     private const val TOKEN_FETCH_TIMEOUT_MS = 10_000L
+    private const val MUSIXMATCH_CALL_TIMEOUT_SECONDS = 15L
 
-    /* Derived client that never follows redirects: the request URL carries
-       the user token, so a 3xx must surface as an error instead of the
-       token being replayed to a redirect target. */
+    /* Shared derived client (run-3 #31): never follows redirects --
+       the request URL carries the user token, so a 3xx must surface
+       as an error instead of the token being replayed to a redirect
+       target -- and carries a 15 s total callTimeout, so a slow-drip
+       token.get can no longer pin the token single-flight (and its
+       IO thread) past every caller budget. */
     private val httpClient by lazy {
-        HttpClientProvider.client.newBuilder()
-            .followRedirects(false)
-            .followSslRedirects(false)
-            .build()
+        HttpClientProvider.derivedApiClient(MUSIXMATCH_CALL_TIMEOUT_SECONDS)
     }
 
     private class ApiException(val statusCode: Int) : Exception("Musixmatch status $statusCode")

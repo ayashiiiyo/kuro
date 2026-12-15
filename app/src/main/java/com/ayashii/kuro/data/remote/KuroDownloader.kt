@@ -67,9 +67,13 @@ class KuroDownloader private constructor(context: Context? = null) : Downloader(
         return host == "youtubei.googleapis.com" || TrustedHosts.isAuthHost(host)
     }
 
-    /* Network interceptor: re-validates every redirect hop, not just the
-       initial URL execute() checks, so an allowlisted host cannot bounce
-       the extractor to a private/cleartext destination. */
+    /* Network interceptor backstop: re-validates every request that
+       reaches the network. Run-3 #34 moved the primary check earlier:
+       automatic redirects are off on the client below and execute()
+       follows hops manually through executeWithValidatedRedirects,
+       which validates each Location before issuing the next request,
+       so a blocked hop is never connected to. This interceptor stays
+       as defense in depth for any path that bypasses that helper. */
     private val extractorHostInterceptor = Interceptor { chain ->
         val request = chain.request()
         val url = request.url
@@ -111,6 +115,15 @@ class KuroDownloader private constructor(context: Context? = null) : Downloader(
            take a multiple of it in total. Inherited by the
            ensureHttpCache rebuild (newBuilder copies timeouts). */
         .callTimeout(EXTRACTOR_CALL_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+        /* Run-3 #34: no automatic redirects. execute() follows hops
+           manually after validating each Location against the
+           extractor allowlist, so a redirect to a blocked host is
+           refused before DNS/connect/TLS instead of after it (the
+           network interceptor below only runs post-connect).
+           Inherited by the ensureHttpCache rebuild (newBuilder copies
+           redirect settings), so this cannot be lost on swap. */
+        .followRedirects(false)
+        .followSslRedirects(false)
         /* Inherited by the ensureHttpCache rebuild (newBuilder copies
            interceptors), so the per-hop check cannot be lost on swap. */
         .addNetworkInterceptor(extractorHostInterceptor)
@@ -171,6 +184,12 @@ class KuroDownloader private constructor(context: Context? = null) : Downloader(
             )
         }
         val reqBuilder = okhttp3.Request.Builder().url(parsed)
+        /* Run-3 #35: set when a Cookie/Authorization header actually
+           rides on this request (extractor-supplied on an auth host,
+           or the liked-playlist cookie attached below). Such
+           requests bypass http_cache entirely -- see the
+           Cache-Control applied before the request is built. */
+        var carriesCredentials = false
 
         headers.forEach { (name, values) ->
             /* Extractor-supplied credential headers must never ride along
@@ -185,6 +204,12 @@ class KuroDownloader private constructor(context: Context? = null) : Downloader(
                 !TrustedHosts.isAuthUrl(parsed)
             ) {
                 return@forEach
+            }
+            if ((name.equals("Cookie", ignoreCase = true) ||
+                    name.equals("Authorization", ignoreCase = true)) &&
+                values.any { it.isNotBlank() }
+            ) {
+                carriesCredentials = true
             }
             values.forEach { value ->
                 reqBuilder.addHeader(name, value)
@@ -219,10 +244,31 @@ class KuroDownloader private constructor(context: Context? = null) : Downloader(
                     if (headers["Cookie"] == null && headers["cookie"] == null) {
                         reqBuilder.header("Cookie", cookieAndGeneration.first)
                         auth.tagAuthGeneration(reqBuilder, cookieAndGeneration.second)
+                        carriesCredentials = true
                     }
                 }
             }
         } catch (_: Exception) {}
+
+        /* Run-3 #35: a credential-bearing response (above all the
+           liked-playlist GET with the session cookie) must never be
+           stored in the shared http_cache, nor served from it: the
+           cache is keyed by URL alone, so a stored response could be
+           replayed to the next account on a shared device, and
+           logout/switch eviction alone would leave a window (and
+           depends on every clear path remembering). no-cache forces
+           a network fetch instead of a cached replay; no-store
+           keeps OkHttp from writing the response to the cache.
+           Whether YouTube marks this response cacheable was not
+           second-checked, so this does not rely on it. The header
+           survives manual redirect hops (request.newBuilder copies
+           headers), and MusicRepository.invalidateHomeCache also
+           evicts the cache on account change to purge older
+           entries. Non-credentialed extractor traffic keeps using
+           the cache unchanged. */
+        if (carriesCredentials) {
+            reqBuilder.header("Cache-Control", "no-cache, no-store")
+        }
 
         val requestBody = if (httpMethod == "POST" || httpMethod == "PUT") {
             (dataToSend ?: ByteArray(0)).toRequestBody(null)
@@ -231,7 +277,16 @@ class KuroDownloader private constructor(context: Context? = null) : Downloader(
         reqBuilder.method(httpMethod, requestBody)
 
         val activeClient = client
-        return activeClient.newCall(reqBuilder.build()).execute().use { response ->
+        /* Manual validated hops (run-3 #34): body-carrying calls keep
+           the narrow body allowlist for every hop, even after a
+           301/302/303 drops the body, so a redirect can never widen
+           where the payload's context may be replayed. A blocked hop
+           returns the unfollowed 3xx response, which extractor
+           callers already handle as a fetch failure. */
+        return activeClient.executeWithValidatedRedirects(reqBuilder.build()) { hopUrl ->
+            if (hasBody) isAllowedExtractorBodyUrl(hopUrl)
+            else isAllowedExtractorUrl(hopUrl)
+        }.use { response ->
             val responseBody = readBodyCapped(response.body)
             val responseHeaders = response.headers.toMultimap()
             Response(

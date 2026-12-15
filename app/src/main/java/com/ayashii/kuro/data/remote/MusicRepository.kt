@@ -6,6 +6,7 @@ import android.util.Log
 import android.util.LruCache
 import com.ayashii.kuro.KuroApp
 import com.ayashii.kuro.data.JsonGuard
+import com.ayashii.kuro.data.model.ArtworkUrls
 import com.ayashii.kuro.data.model.CommentsResult
 import com.ayashii.kuro.data.model.HomeSection
 import com.ayashii.kuro.data.model.HomeSectionType
@@ -23,6 +24,7 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
@@ -31,6 +33,7 @@ import org.json.JSONObject
 import org.schabi.newpipe.extractor.ServiceList
 import org.schabi.newpipe.extractor.stream.StreamInfo
 import org.schabi.newpipe.extractor.stream.StreamInfoItem
+import java.util.concurrent.atomic.AtomicInteger
 
 data class ResolvedStream(
     val url: String,
@@ -69,6 +72,18 @@ class MusicRepository {
     private val SEARCH_CACHE_TTL = 5 * 60 * 1000L
     private val RADIO_CACHE_TTL = 30 * 60 * 1000L
 
+    /* Run-3 #17: thread-safe countdown shared by every fetch in
+       one playlist sync run, including the parallel chunk fetches.
+       tryAcquire claims one authenticated browse request. */
+    private class SyncRequestBudget(limit: Int) {
+        private val remaining = AtomicInteger(limit)
+
+        fun tryAcquire(): Boolean = remaining.getAndDecrement() > 0
+
+        val exhausted: Boolean
+            get() = remaining.get() <= 0
+    }
+
     companion object {
         private const val YTM_CLIENT_NAME = "WEB_REMIX"
         private const val YTM_CLIENT_VERSION = "1.20260401.01.00"
@@ -94,6 +109,16 @@ class MusicRepository {
         private const val MAX_SYNCED_PLAYLISTS = 100
         private const val MAX_SYNCED_TRACKS_PER_PLAYLIST = 5_000
         private const val MAX_SYNCED_TRACKS_TOTAL = 20_000
+        /* Run-3 #17 aggregate request budget for one whole sync
+           run (enumeration + every playlist page), shared across
+           the parallel chunk fetches. The per-playlist page cap
+           alone allowed ~100 x 50 authenticated fetches when
+           pages yielded no new tracks. 400 is still generous: a
+           full 20,000-track sync at ~100 tracks per page needs
+           roughly 200-300 requests. Exhaustion marks the run
+           incomplete and omits unfinished playlists, so existing
+           local copies are preserved (partial-sync path). */
+        private const val MAX_SYNC_REQUESTS_TOTAL = 400
         private const val MAX_LIKED_TRACKS = 10_000
 
         /* Hard cap for InnerTube JSON bodies (search/browse/next/comments/
@@ -221,6 +246,14 @@ class MusicRepository {
            probe. The answer for a given video id does not change. */
         private val bestThumbnailCache = LruCache<String, String>(200)
 
+        /* Run-3 #35: account fingerprint the extractor http_cache was
+           last evicted for (null = anonymous / not yet evicted).
+           invalidateHomeCache evicts that cache only when this
+           changes, so like toggles and language changes -- which also
+           invalidate -- do not throw away the extractor cache. */
+        @Volatile
+        private var httpCacheEvictedForFingerprint: String? = null
+
         /* Single-flight radio fetches (efficiency #15): the ViewModel and
            PlaybackService routinely ask for the same track's radio at the
            same time. Keyed by account generation + cache key so work is
@@ -300,23 +333,50 @@ class MusicRepository {
         }
     }
 
+    /* Charset allowlist for server-supplied ids (run-3 #14). Real
+       YouTube video ids, playlist ids (PL/RD/OLAK5uy_/LL/...) and
+       browse ids (VL/UC/MPREb_/FEmusic_.../MPLAUC...) are all drawn
+       from [A-Za-z0-9_-], so rejecting anything else at this boundary
+       cannot break a legitimate id, while percent-encoding would keep
+       a bogus id alive in JSON payloads, cache keys and filenames.
+       An invalid track id drops the track; an invalid browse/playlist
+       id is dropped as a field only, so a valid song keeps playing.
+       Stored tracks from older versions are not re-validated here
+       (they never pass through sanitizeTrack on load); the URL
+       interpolation sites that can still see them guard separately. */
+    private fun isValidRemoteId(id: String): Boolean =
+        id.isNotEmpty() && id.length <= MAX_TRACK_ID_CHARS && id.all { c ->
+            c in 'A'..'Z' || c in 'a'..'z' || c in '0'..'9' || c == '-' || c == '_'
+        }
+
     /* Bounds server-supplied track fields at the repository boundary
        (#62). Applied to native-parser results too: the Rust side
        caps title but not artist/thumbnail, and its track list is
        already materialized by the time it reaches here, so this
        bounds what is retained/cached/rendered, not that unpack. */
     private fun sanitizeTrack(track: Track): Track? {
-        if (track.id.isBlank() || track.id.length > MAX_TRACK_ID_CHARS) return null
+        if (!isValidRemoteId(track.id)) return null
+        val browseId = track.browseId?.takeIf { isValidRemoteId(it) }
+        val playlistId = track.playlistId?.takeIf { isValidRemoteId(it) }
         val thumb = track.thumbnailUrl.takeIf { it.length <= MAX_THUMBNAIL_URL_CHARS }.orEmpty()
-        val url = track.url.takeIf { it.length <= MAX_THUMBNAIL_URL_CHARS }
-            ?: "https://www.youtube.com/watch?v=${track.id}"
+        /* Rebuild the URL canonically from the validated ids instead
+           of trusting the supplied one (run-3 #14): an extractor or
+           InnerTube url can carry extra query parameters the app
+           never intended to replay or share. A track whose own id is
+           its playlist/browse id is a collection/artist entry and
+           keeps a playlist URL; any other track is a video. */
+        val url = if (track.id == browseId || track.id == playlistId) {
+            "https://music.youtube.com/playlist?list=${playlistId ?: browseId ?: track.id}"
+        } else {
+            "https://www.youtube.com/watch?v=${track.id}"
+        }
         return track.copy(
             url = url,
             title = track.title.take(MAX_TRACK_TITLE_CHARS),
             artist = track.artist.take(MAX_TRACK_ARTIST_CHARS),
             thumbnailUrl = thumb,
-            browseId = track.browseId?.takeIf { it.length <= MAX_TRACK_ID_CHARS },
-            playlistId = track.playlistId?.takeIf { it.length <= MAX_TRACK_ID_CHARS }
+            browseId = browseId,
+            playlistId = playlistId
         )
     }
 
@@ -383,6 +443,30 @@ class MusicRepository {
         synchronized(streamUrlCache) {
             streamUrlCache.evictAll()
         }
+        /* Run-3 #16: a poisoned/wrong best-thumbnail entry must not
+           survive an account switch (it is keyed by track id alone). */
+        synchronized(bestThumbnailCache) {
+            bestThumbnailCache.evictAll()
+        }
+        /* Run-3 #35: evict the extractor http_cache when the account
+           changed since the last eviction, so a response fetched
+           under the previous account (e.g. the cookie-bearing
+           liked-playlist GET, if it was cacheable) cannot be served
+           to the next account. Cookie-bearing extractor requests
+           also bypass the cache outright in KuroDownloader; this
+           eviction additionally purges entries stored before that
+           bypass existed. evictAll() is disk IO and callers may be
+           on the main thread, so it runs on repositoryScope. */
+        val fingerprint = runCatching {
+            com.ayashii.kuro.data.auth.AuthManager.getInstance()
+                .currentAccountFingerprint()
+        }.getOrNull()
+        if (fingerprint != httpCacheEvictedForFingerprint) {
+            httpCacheEvictedForFingerprint = fingerprint
+            repositoryScope.launch(Dispatchers.IO) {
+                runCatching { KuroDownloader.getInstance().clearHttpCache() }
+            }
+        }
         cachedVisitorData = null
         /* A new account/session must be able to fetch visitorData right
            away, not sit out the previous session's failure backoff. */
@@ -394,7 +478,13 @@ class MusicRepository {
        holding the lock, everyone else waits and then reads the cache,
        instead of up to three parallel sw.js_data downloads per search.
        A failure arms a short backoff so waiters return null immediately
-       rather than serially retrying the same failing request. */
+       rather than serially retrying the same failing request.
+       Run-3 #15/#36: the fetch runs on apiClient, whose total
+       callTimeout bounds how long the lock can be held by a slow-drip
+       response, and redirect hops are validated against the InnerTube
+       allowlist before connecting, so this anonymous request can no
+       longer be bounced to a cleartext/private host whose body would
+       then be parsed and cached as visitorData. */
     private fun ensureVisitorData(): String? {
         cachedVisitorData?.let { return it }
         synchronized(visitorDataLock) {
@@ -411,7 +501,9 @@ class MusicRepository {
                     .header("User-Agent", YTM_USER_AGENT)
                     .header("Referer", "https://music.youtube.com/")
                     .build()
-                HttpClientProvider.baseClient.newCall(req).execute().use { resp ->
+                HttpClientProvider.apiClient
+                    .executeWithValidatedRedirects(req, TrustedHosts::isInnerTubeUrl)
+                    .use { resp ->
                     if (!resp.isSuccessful) {
                         null
                     } else {
@@ -527,7 +619,9 @@ class MusicRepository {
             upgraded.contains("maxresdefault")
         var best = upgraded
         var cacheable = alreadyHighRes
-        if (!alreadyHighRes && upgraded.contains("ytimg.com") && track.id.isNotBlank()) {
+        if (!alreadyHighRes && upgraded.contains("ytimg.com") &&
+            isValidRemoteId(track.id) && track.id.length <= 20
+        ) {
             val maxres = "https://i.ytimg.com/vi/${track.id}/maxresdefault.jpg"
             try {
                 val req = okhttp3.Request.Builder()
@@ -535,10 +629,15 @@ class MusicRepository {
                     .head()
                     .header("User-Agent", "Mozilla/5.0")
                     .build()
-                val client = HttpClientProvider.client
+                val client = HttpClientProvider.apiClient
                 /* Cancellable: skipping the track aborts the probe
-                   instead of letting it run to the socket timeout. */
-                client.newCall(req).executeCancellable().use { resp ->
+                   instead of letting it run to the socket timeout.
+                   Redirect hops stay on strict-https ytimg.com hosts,
+                   validated before connecting (run-3 #34/#36). */
+                client.executeCancellableWithValidatedRedirects(
+                    req,
+                    TrustedHosts::isThumbnailProbeUrl
+                ).use { resp ->
                     if (resp.isSuccessful) {
                         best = maxres
                         cacheable = true
@@ -552,9 +651,16 @@ class MusicRepository {
                 throw e
             } catch (_: Exception) {}
         }
-        if (cacheable && track.id.isNotBlank() && best.isNotBlank()) {
+        /* Run-3 #16: only cache artwork whose parsed host passes the
+           allowlist. The alreadyHighRes substring checks above can be
+           satisfied by an attacker-chosen URL merely containing
+           "googleusercontent.com"/"=w1080"/"maxresdefault"; caching
+           that under the track id would serve wrong (or downstream-
+           rejected) artwork for every later play of the same id. */
+        val sanitizedBest = ArtworkUrls.sanitizedRemoteArtworkUrl(best)
+        if (cacheable && track.id.isNotBlank() && sanitizedBest != null) {
             synchronized(bestThumbnailCache) {
-                bestThumbnailCache.put(track.id, best)
+                bestThumbnailCache.put(track.id, sanitizedBest)
             }
         }
         best
@@ -652,7 +758,7 @@ class MusicRepository {
 
     private fun extractVideoIdFromResponsiveItem(r: org.json.JSONObject, cols: org.json.JSONArray?): String {
         val fromPlaylistData = r.optJSONObject("playlistItemData")?.optString("videoId", "").orEmpty()
-        if (fromPlaylistData.isNotBlank() && fromPlaylistData.length <= MAX_TRACK_ID_CHARS) return fromPlaylistData
+        if (isValidRemoteId(fromPlaylistData)) return fromPlaylistData
 
         if (cols != null) {
             for (c in 0 until minOf(cols.length(), 8)) {
@@ -666,7 +772,7 @@ class MusicRepository {
                         ?.optJSONObject("watchEndpoint")
                         ?.optString("videoId", "")
                         .orEmpty()
-                    if (vid.isNotBlank() && vid.length <= MAX_TRACK_ID_CHARS) return vid
+                    if (isValidRemoteId(vid)) return vid
                 }
             }
         }
@@ -679,13 +785,13 @@ class MusicRepository {
             ?.optJSONObject("watchEndpoint")
             ?.optString("videoId", "")
             .orEmpty()
-        if (fromOverlay.isNotBlank() && fromOverlay.length <= MAX_TRACK_ID_CHARS) return fromOverlay
+        if (isValidRemoteId(fromOverlay)) return fromOverlay
 
         val fromDirectNav = r.optJSONObject("navigationEndpoint")
             ?.optJSONObject("watchEndpoint")
             ?.optString("videoId", "")
             .orEmpty()
-        if (fromDirectNav.isNotBlank() && fromDirectNav.length <= MAX_TRACK_ID_CHARS) return fromDirectNav
+        if (isValidRemoteId(fromDirectNav)) return fromDirectNav
 
         val menuItems = r.optJSONObject("menu")?.optJSONObject("menuRenderer")?.optJSONArray("items")
         if (menuItems != null) {
@@ -696,7 +802,7 @@ class MusicRepository {
                     ?.optJSONObject("watchEndpoint")
                     ?.optString("videoId", "")
                     .orEmpty()
-                if (navVid.isNotBlank() && navVid.length <= MAX_TRACK_ID_CHARS) return navVid
+                if (isValidRemoteId(navVid)) return navVid
             }
         }
 
@@ -861,7 +967,7 @@ class MusicRepository {
                 }
             }
 
-            val client = HttpClientProvider.client
+            val client = HttpClientProvider.apiClient
             val reqBuilder = okhttp3.Request.Builder()
                 .url("$origin/youtubei/v1/search")
                 .header("Content-Type", "application/json")
@@ -885,7 +991,10 @@ class MusicRepository {
             /* ensureVisitorData() above may have blocked while this job
                was cancelled; do not start the POST in that case. */
             coroutineContext.ensureActive()
-            val response = client.newCall(reqBuilder.build()).executeCancellable()
+            val response = client.executeCancellableWithValidatedRedirects(
+                reqBuilder.build(),
+                TrustedHosts::isInnerTubeUrl
+            )
             val jsonStr = response.use { resp ->
                 if (resp.code == 400) invalidateVisitorDataIfCurrent(visitorData)
                 resp.body.readStringCapped(MAX_INNERTUBE_BYTES)
@@ -1106,8 +1215,11 @@ class MusicRepository {
 
             /* Cancellable Call: typing the next character cancels this
                request instead of letting it finish and be discarded. */
-            val jsonStr = HttpClientProvider.client.newCall(reqBuilder.build())
-                .executeCancellable().use { resp ->
+            val jsonStr = HttpClientProvider.apiClient
+                .executeCancellableWithValidatedRedirects(
+                    reqBuilder.build(),
+                    TrustedHosts::isInnerTubeUrl
+                ).use { resp ->
                     if (resp.isSuccessful) resp.body.readStringCapped(MAX_INNERTUBE_BYTES) else null
                 }
             if (!jsonStr.isNullOrBlank()) {
@@ -1283,8 +1395,8 @@ class MusicRepository {
         val seenIds = HashSet<String>()
 
         try {
-            val rawBrowse = browseId?.trim().orEmpty()
-            val rawPlaylist = playlistId?.trim().orEmpty()
+            val rawBrowse = browseId?.trim()?.takeIf { isValidRemoteId(it) }.orEmpty()
+            val rawPlaylist = playlistId?.trim()?.takeIf { isValidRemoteId(it) }.orEmpty()
             val isDirectMixQueue = rawPlaylist.startsWith("RDTMAK") ||
                 rawPlaylist.startsWith("RDCLAK") ||
                 rawPlaylist.startsWith("RDAMPL") ||
@@ -1459,7 +1571,7 @@ class MusicRepository {
     ): List<Track> = withContext(Dispatchers.IO) {
         if (playlistId.isBlank() && videoId.isNullOrBlank()) return@withContext emptyList()
         val cleanPid = playlistId.trim()
-        if (cleanPid.length > MAX_TRACK_ID_CHARS) return@withContext emptyList()
+        if (cleanPid.isNotBlank() && !isValidRemoteId(cleanPid)) return@withContext emptyList()
         val generation = expectedGeneration
         try {
             val auth = com.ayashii.kuro.data.auth.AuthManager.getInstance()
@@ -1507,7 +1619,11 @@ class MusicRepository {
             }
             reqBuilder.post(payload.toString().toRequestBody("application/json".toMediaType()))
 
-            val jsonStr = HttpClientProvider.client.newCall(reqBuilder.build()).execute().use { resp ->
+            val jsonStr = HttpClientProvider.apiClient
+                .executeWithValidatedRedirects(
+                    reqBuilder.build(),
+                    TrustedHosts::isInnerTubeUrl
+                ).use { resp ->
                 if (resp.code == 400) invalidateVisitorDataIfCurrent(visitorData)
                 if (!resp.isSuccessful) return@withContext emptyList()
                 resp.body.readStringCapped(MAX_INNERTUBE_BYTES).orEmpty()
@@ -1527,7 +1643,7 @@ class MusicRepository {
     }
 
     suspend fun getRadioTracks(videoId: String, tunerSetting: String? = null, forceRefresh: Boolean = false): List<Track> {
-        if (videoId.isBlank()) return emptyList()
+        if (!isValidRemoteId(videoId)) return emptyList()
         val generation = accountGenerationOrNull()
         val cacheKey = if (tunerSetting != null) "${videoId}_$tunerSetting" else videoId
         if (!forceRefresh) {
@@ -1591,7 +1707,7 @@ class MusicRepository {
                 put("enablePersistentPlaylistPanel", true)
             }
 
-            val client = HttpClientProvider.client
+            val client = HttpClientProvider.apiClient
             val reqBuilder = okhttp3.Request.Builder()
                 .url("$origin/youtubei/v1/next")
                 .header("Content-Type", "application/json")
@@ -1609,7 +1725,11 @@ class MusicRepository {
             val reqBody = payload.toString().toRequestBody("application/json".toMediaType())
             reqBuilder.post(reqBody)
 
-            val jsonStr = client.newCall(reqBuilder.build()).execute().use { resp ->
+            val jsonStr = client
+                .executeWithValidatedRedirects(
+                    reqBuilder.build(),
+                    TrustedHosts::isInnerTubeUrl
+                ).use { resp ->
                 if (!resp.isSuccessful) return@withContext emptyList()
                 resp.body.readStringCapped(MAX_INNERTUBE_BYTES).orEmpty()
             }
@@ -1822,7 +1942,7 @@ class MusicRepository {
         /* Same generation binding as playlist browse (#46). */
         val generation = accountGenerationOrNull()
         try {
-            if (browseId.length > MAX_TRACK_ID_CHARS) return@withContext emptyList()
+            if (!isValidRemoteId(browseId)) return@withContext emptyList()
             val json = postYtmBrowse(browseId, allowAnonymous = true, generation = generation)
                 ?: return@withContext emptyList()
             if (!isGenerationCurrent(generation)) return@withContext emptyList()
@@ -1838,7 +1958,7 @@ class MusicRepository {
         try {
             val auth = com.ayashii.kuro.data.auth.AuthManager.getInstance()
             val origin = "https://music.youtube.com"
-            val client = HttpClientProvider.client
+            val client = HttpClientProvider.apiClient
             val (hlCode, glCode) = resolveHlGl()
             val visitorData = ensureVisitorData()
             fun fetchBrowse(browseId: String, continuation: String? = null, params: String? = null): org.json.JSONObject? {
@@ -1882,7 +2002,11 @@ class MusicRepository {
                 }
                 reqBuilder.post(payload.toString().toRequestBody("application/json".toMediaType()))
 
-                client.newCall(reqBuilder.build()).execute().use { resp ->
+                client
+                    .executeWithValidatedRedirects(
+                        reqBuilder.build(),
+                        TrustedHosts::isInnerTubeUrl
+                    ).use { resp ->
                     if (resp.code == 400) invalidateVisitorDataIfCurrent(visitorData)
                     if (resp.isSuccessful) {
                         val body = resp.body.readStringCapped(MAX_INNERTUBE_BYTES) ?: return null
@@ -2525,7 +2649,11 @@ class MusicRepository {
             }
             reqBuilder.post(payload.toString().toRequestBody("application/json".toMediaType()))
 
-            val playerJsonStr = HttpClientProvider.client.newCall(reqBuilder.build()).execute().use { resp ->
+            val playerJsonStr = HttpClientProvider.apiClient
+                .executeWithValidatedRedirects(
+                    reqBuilder.build(),
+                    TrustedHosts::isInnerTubeUrl
+                ).use { resp ->
                 if (!resp.isSuccessful) return@withContext false
                 resp.body.readStringCapped(MAX_INNERTUBE_BYTES).orEmpty()
             }
@@ -2558,27 +2686,18 @@ class MusicRepository {
                credential interceptor would not abort a 3xx to an arbitrary
                or private/loopback host (a signed-in ping was already
                aborted off the auth allowlist, but not off a non-443 or
-               userinfo hop on a youtube.com host). The derived client
-               below re-validates every hop with the same strict shape +
-               tracking allowlist, so youtube.com -> youtube.com redirects
-               keep working for signed-in and anonymous pings alike while
-               any other hop is aborted before it is fetched. */
+               userinfo hop on a youtube.com host).
+               Run-3 #34: hops are now followed manually on apiClient
+               (automatic redirects off, total callTimeout on) and each
+               Location is validated against the same strict shape +
+               tracking allowlist before the next request is issued, so
+               youtube.com -> youtube.com redirects keep working for
+               signed-in and anonymous pings alike while a blocked hop
+               is never even connected to. The previous network
+               interceptor only aborted after DNS/connect/TLS. */
             if (!isGenerationCurrent(expectedGeneration)) return@withContext false
 
-            val pingClient = HttpClientProvider.client.newBuilder()
-                .addNetworkInterceptor { chain ->
-                    val hopUrl = chain.request().url
-                    if (!hopUrl.hasStrictHttpsShape() ||
-                        !TrustedHosts.isTrackingUrl(hopUrl.toString())
-                    ) {
-                        /* Host only: the full URL may carry tokens. */
-                        throw java.io.IOException(
-                            "Blocked tracking ping to non-allowlisted host: ${hopUrl.host}"
-                        )
-                    }
-                    chain.proceed(chain.request())
-                }
-                .build()
+            val pingClient = HttpClientProvider.apiClient
 
             fun ping(rawUrl: String, extraParams: List<Pair<String, String>>): Boolean {
                 val parsed = rawUrl.toHttpUrlOrNull() ?: return false
@@ -2600,11 +2719,14 @@ class MusicRepository {
                 if (!auth.applyAuthToRequest(pingBuilder, null, origin, expectedGeneration, finalUrl)) {
                     return false
                 }
-                /* A blocked redirect hop (or any IO failure) fails only
-                   this ping, never the other one. */
+                /* A blocked redirect hop surfaces as the unfollowed 3xx
+                   response; that (or any IO failure) fails only this
+                   ping, never the other one. */
                 return try {
-                    pingClient.newCall(pingBuilder.build()).execute().close()
-                    true
+                    pingClient.executeWithValidatedRedirects(pingBuilder.build()) { hopUrl ->
+                        hopUrl.hasStrictHttpsShape() &&
+                            TrustedHosts.isTrackingUrl(hopUrl.toString())
+                    }.use { resp -> !resp.isRedirect }
                 } catch (e: java.io.IOException) {
                     false
                 }
@@ -2674,7 +2796,7 @@ class MusicRepository {
             val reqBody = payload.toString().toRequestBody("application/json".toMediaType())
             val req = reqBuilder.post(reqBody).build()
 
-            HttpClientProvider.client.newCall(req).execute().use { resp ->
+            HttpClientProvider.apiClient.executeWithValidatedRedirects(req, TrustedHosts::isInnerTubeUrl).use { resp ->
                 resp.isSuccessful
             }
         } catch (e: Exception) {
@@ -2689,7 +2811,7 @@ class MusicRepository {
         allowAnonymous: Boolean = false,
         generation: Long? = accountGenerationOrNull()
     ): org.json.JSONObject? {
-        if (browseId.length > MAX_TRACK_ID_CHARS) return null
+        if (!isValidRemoteId(browseId)) return null
         if (continuation != null && continuation.length > MAX_CONTINUATION_TOKEN_CHARS) return null
         val auth = com.ayashii.kuro.data.auth.AuthManager.getInstance()
         val cookie = auth.getCookie()
@@ -2717,7 +2839,7 @@ class MusicRepository {
             }
         }
 
-        val client = HttpClientProvider.client
+        val client = HttpClientProvider.apiClient
         val reqBuilder = okhttp3.Request.Builder()
             .url("$origin/youtubei/v1/browse")
             .header("Content-Type", "application/json")
@@ -2739,7 +2861,11 @@ class MusicRepository {
         val reqBody = payload.toString().toRequestBody("application/json".toMediaType())
         reqBuilder.post(reqBody)
 
-        client.newCall(reqBuilder.build()).execute().use { resp ->
+        client
+            .executeWithValidatedRedirects(
+                reqBuilder.build(),
+                TrustedHosts::isInnerTubeUrl
+            ).use { resp ->
             if (resp.code == 400) invalidateVisitorDataIfCurrent(visitorData)
             if (!resp.isSuccessful) return null
             val body = resp.body.readStringCapped(MAX_INNERTUBE_BYTES) ?: return null
@@ -2876,11 +3002,16 @@ class MusicRepository {
         markFavorite: Boolean = false,
         maxPages: Int = 25,
         generation: Long? = accountGenerationOrNull(),
-        maxTracks: Int = Int.MAX_VALUE
+        maxTracks: Int = Int.MAX_VALUE,
+        requestBudget: SyncRequestBudget? = null
     ): List<Track>? {
         val trackList = mutableListOf<Track>()
         val seenIds = HashSet<String>()
 
+        /* Run-3 #17: every page of a sync fetch claims from the
+           shared run budget; exhaustion is an incomplete fetch
+           (null), never a partial list mistaken for server truth. */
+        if (requestBudget != null && !requestBudget.tryAcquire()) return null
         val firstJson = postYtmBrowse(browseId, generation = generation) ?: return null
         val contentsObj = firstJson.optJSONObject("contents")
         val contents = contentsObj
@@ -2927,10 +3058,24 @@ class MusicRepository {
         }
 
         var continuation = extractContinuationToken(shelf)
+        /* Run-3 #17: a sync page that yields no new tracks but
+           still offers a continuation is the rotating-token /
+           duplicate-page pattern that burned the page cap without
+           advancing any total. Stop as incomplete (null) instead
+           of paging on; the caller keeps the existing local copy.
+           Only under a sync budget -- the liked-tracks fetch keeps
+           its previous behaviour. */
+        if (requestBudget != null && trackList.isEmpty() &&
+            continuation != null
+        ) {
+            return null
+        }
         var pageCount = 1
         while (continuation != null && pageCount < maxPages) {
             /* A failed continuation page means the list is incomplete;
                returning the partial tracks would truncate the local copy. */
+            if (requestBudget != null && !requestBudget.tryAcquire()) return null
+            val sizeBeforePage = trackList.size
             val nextJson = postYtmBrowse(browseId, continuation, generation = generation) ?: return null
             val contShelf = nextJson.optJSONObject("continuationContents")
                 ?.optJSONObject("musicPlaylistShelfContinuation")
@@ -2968,6 +3113,16 @@ class MusicRepository {
                 }
             }
             if (trackList.size > maxTracks) return null
+            /* Run-3 #17: see the initial-page check above -- a
+               continuation page with no new tracks and more pages
+               outstanding stops the playlist as incomplete rather
+               than spending further sync requests on it. A final
+               page (no next token) still completes normally. */
+            if (requestBudget != null &&
+                trackList.size == sizeBeforePage && nextToken != null
+            ) {
+                return null
+            }
             if (nextToken == continuation) break
             continuation = nextToken
             pageCount++
@@ -3072,8 +3227,14 @@ class MusicRepository {
             return@withContext UserPlaylistsSync(emptyList(), complete = false)
         }
         val generation = accountGenerationOrNull()
+        /* Run-3 #17: one shared request budget for the whole run,
+           enumeration included. */
+        val requestBudget = SyncRequestBudget(MAX_SYNC_REQUESTS_TOTAL)
 
         try {
+            if (!requestBudget.tryAcquire()) {
+                return@withContext UserPlaylistsSync(emptyList(), complete = false)
+            }
             val json = postYtmBrowse("FEmusic_liked_playlists", generation = generation)
                 ?: return@withContext UserPlaylistsSync(emptyList(), complete = false)
             val sections = json.optJSONObject("contents")
@@ -3107,7 +3268,7 @@ class MusicRepository {
                             ?.optString("browseId")
                             ?.takeIf {
                                 (it.startsWith("VL") || it.startsWith("PL")) &&
-                                    it.length <= MAX_TRACK_ID_CHARS
+                                    isValidRemoteId(it)
                             } ?: continue
                         if (browseId == "VLLM" || browseId == "LM") continue
                         val title = extractRunsText(twoRow.optJSONObject("title"))
@@ -3129,7 +3290,7 @@ class MusicRepository {
                             ?.optString("browseId")
                             ?.takeIf {
                                 (it.startsWith("VL") || it.startsWith("PL")) &&
-                                    it.length <= MAX_TRACK_ID_CHARS
+                                    isValidRemoteId(it)
                             } ?: continue
                         if (browseId == "VLLM" || browseId == "LM") continue
                         val title = extractRunsText(
@@ -3172,6 +3333,13 @@ class MusicRepository {
                     complete = false
                     break
                 }
+                /* Run-3 #17: budget spent -- remaining playlists are
+                   not fetched, the run is incomplete (no deletion
+                   reconciliation), and their local copies stay. */
+                if (requestBudget.exhausted) {
+                    complete = false
+                    break
+                }
                 val deferred = chunk.map { (browseId, title) ->
                     async {
                         val normalizedId = if (browseId.startsWith("VL")) browseId else "VL$browseId"
@@ -3186,7 +3354,8 @@ class MusicRepository {
                                 markFavorite = false,
                                 maxPages = 50,
                                 generation = generation,
-                                maxTracks = MAX_SYNCED_TRACKS_PER_PLAYLIST
+                                maxTracks = MAX_SYNCED_TRACKS_PER_PLAYLIST,
+                                requestBudget = requestBudget
                             )?.let { tracks -> Triple(browseId, title, tracks) }
                         } catch (e: CancellationException) {
                             throw e
@@ -3508,7 +3677,7 @@ class MusicRepository {
     }
 
     suspend fun getTrackComments(videoId: String): CommentsResult = withContext(Dispatchers.IO) {
-        if (videoId.isBlank()) return@withContext CommentsResult()
+        if (!isValidRemoteId(videoId)) return@withContext CommentsResult()
         val generation = accountGenerationOrNull()
         val commentsList = mutableListOf<YtmComment>()
         val seenIds = HashSet<String>()
@@ -3558,7 +3727,11 @@ class MusicRepository {
                     return null
                 }
                 reqBuilder.post(payload.toString().toRequestBody("application/json".toMediaType()))
-                HttpClientProvider.client.newCall(reqBuilder.build()).execute().use { resp ->
+                HttpClientProvider.apiClient
+                    .executeWithValidatedRedirects(
+                        reqBuilder.build(),
+                        TrustedHosts::isInnerTubeUrl
+                    ).use { resp ->
                     if (resp.code == 400) invalidateVisitorDataIfCurrent(visitorData)
                     if (!resp.isSuccessful) return null
                     val body = resp.body.readStringCapped(MAX_INNERTUBE_BYTES) ?: return null
@@ -3764,7 +3937,11 @@ class MusicRepository {
                 return@withContext false
             }
             reqBuilder.post(payload.toString().toRequestBody("application/json".toMediaType()))
-            HttpClientProvider.client.newCall(reqBuilder.build()).execute().use { resp ->
+            HttpClientProvider.apiClient
+                .executeWithValidatedRedirects(
+                    reqBuilder.build(),
+                    TrustedHosts::isInnerTubeUrl
+                ).use { resp ->
                 resp.isSuccessful
             }
         } catch (e: Exception) {
@@ -3789,7 +3966,7 @@ class MusicRepository {
                 capped
             }
         }.trim()
-        if (videoId.isBlank() || cappedCommentText.isBlank()) return@withContext false
+        if (!isValidRemoteId(videoId) || cappedCommentText.isBlank()) return@withContext false
         val auth = com.ayashii.kuro.data.auth.AuthManager.getInstance()
         if (!auth.isLoggedIn() || auth.getCookie().isNullOrBlank()) return@withContext false
         if (!isGenerationCurrent(expectedGeneration)) return@withContext false
@@ -3865,7 +4042,11 @@ class MusicRepository {
                        the comment may already exist, and retrying with
                        the next params/origin would post a duplicate
                        under the user's account. Stop instead. */
-                    val outcome = HttpClientProvider.client.newCall(reqBuilder.build()).execute().use { resp ->
+                    val outcome = HttpClientProvider.apiClient
+                        .executeWithValidatedRedirects(
+                            reqBuilder.build(),
+                            TrustedHosts::isInnerTubeUrl
+                        ).use { resp ->
                         if (resp.code == 400) invalidateVisitorDataIfCurrent(visitorData)
                         val bodyStr = resp.body.readStringCapped(MAX_INNERTUBE_BYTES).orEmpty()
                         /* Parse once, through the same depth/token

@@ -9,6 +9,8 @@ import okhttp3.ConnectionPool
 import okhttp3.HttpUrl
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
 import okhttp3.ResponseBody
 import java.io.ByteArrayOutputStream
 import java.io.IOException
@@ -158,4 +160,131 @@ object HttpClientProvider {
        abort;
        this alias stays for existing call sites. */
     val client: OkHttpClient by lazy { baseClient }
+
+    /* Run-3 potong C (#13/#15/#31/#32/#34/#36): the one derived-client
+       helper every bounded API fetch shares, instead of each file
+       hand-rolling its own builder. Two properties baseClient cannot
+       have, because it also carries long stream playback:
+       - callTimeout bounds the whole call (connect, write, server
+         processing, full body read). The inherited 15 s read timeout
+         only bounds the idle gap between reads, so a slow-drip server
+         sending a byte just inside it could pin the calling IO thread
+         -- and, for visitorData/token fetches, the single-flight lock
+         behind it -- effectively forever under the body byte cap.
+       - Automatic redirects are off. OkHttp follows redirects inside
+         RetryAndFollowUpInterceptor and only reaches the network
+         interceptors after DNS/connect/TLS, so a blocked hop (private,
+         cleartext, non-allowlisted host) was still connected to before
+         the credential/extractor interceptor aborted it. Callers follow
+         hops manually through executeWithValidatedRedirects /
+         executeCancellableWithValidatedRedirects below, which validate
+         each Location against the caller's allowlist before issuing
+         the next request, so a blocked target is never contacted.
+       Derived clients share baseClient's connection pool, dispatcher
+       and credential interceptor, so building one is cheap. */
+    fun derivedApiClient(
+        callTimeoutSeconds: Long = API_CALL_TIMEOUT_SECONDS
+    ): OkHttpClient = baseClient.newBuilder()
+        .callTimeout(callTimeoutSeconds, TimeUnit.SECONDS)
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .build()
+
+    /* Direct InnerTube/auth API traffic (MusicRepository, AuthManager):
+       30 s total per call is generous for JSON payloads far below the
+       8 MB cap on slow networks, while still bounding a slow drip. */
+    val apiClient: OkHttpClient by lazy { derivedApiClient() }
+
+    const val API_CALL_TIMEOUT_SECONDS = 30L
+}
+
+private val REDIRECT_STATUS_CODES = setOf(301, 302, 303, 307, 308)
+private const val MAX_VALIDATED_REDIRECTS = 5
+
+/* Next request for a redirect hop, or null when the hop must not be
+   followed: missing/unparseable Location, target outside the caller's
+   allowlist, hop budget exhausted, or a one-shot body that a 307/308
+   would have to replay. Returning null hands the 3xx response itself
+   back to the caller, which every existing call site already treats
+   as a fetch failure. 301/302/303 turn a body-carrying request into a
+   bodyless GET (HEAD stays HEAD), matching OkHttp's own follow-up
+   rules; 307/308 preserve method and repeatable body. Validation runs
+   before the next request is issued, so a blocked target never sees
+   DNS/TCP/TLS contact from this device (run-3 #34). */
+private fun validatedRedirectRequest(
+    request: Request,
+    response: Response,
+    redirectsSoFar: Int,
+    isAllowedUrl: (HttpUrl) -> Boolean
+): Request? {
+    if (response.code !in REDIRECT_STATUS_CODES ||
+        redirectsSoFar >= MAX_VALIDATED_REDIRECTS
+    ) {
+        return null
+    }
+    val location = response.header("Location")?.takeIf { it.isNotBlank() }
+        ?: return null
+    val nextUrl = request.url.resolve(location) ?: return null
+    if (!isAllowedUrl(nextUrl)) return null
+    val dropBody = response.code == 303 ||
+        ((response.code == 301 || response.code == 302) &&
+            request.method != "GET" && request.method != "HEAD")
+    if (!dropBody && request.body?.isOneShot() == true) return null
+    return request.newBuilder().url(nextUrl).apply {
+        if (dropBody) {
+            method(if (request.method == "HEAD") "HEAD" else "GET", null)
+            removeHeader("Content-Type")
+            removeHeader("Content-Length")
+        }
+    }.build()
+}
+
+/* Blocking execute with manually validated redirect hops. The client
+   must come from HttpClientProvider.derivedApiClient (or otherwise
+   have automatic redirects off); [isAllowedUrl] is checked for the
+   initial URL and every hop before connecting. An initial URL outside
+   the allowlist throws IOException (host only: URLs may carry tokens),
+   matching the abort the network interceptors used to perform. */
+fun OkHttpClient.executeWithValidatedRedirects(
+    initialRequest: Request,
+    isAllowedUrl: (HttpUrl) -> Boolean
+): Response {
+    if (!isAllowedUrl(initialRequest.url)) {
+        throw IOException(
+            "Blocked request to non-allowlisted host: ${initialRequest.url.host}"
+        )
+    }
+    var request = initialRequest
+    var redirects = 0
+    while (true) {
+        val response = newCall(request).execute()
+        val next = validatedRedirectRequest(request, response, redirects, isAllowedUrl)
+            ?: return response
+        redirects++
+        response.close()
+        request = next
+    }
+}
+
+/* Cancellable twin of executeWithValidatedRedirects: cancelling the
+   calling job cancels whichever hop is in flight. */
+suspend fun OkHttpClient.executeCancellableWithValidatedRedirects(
+    initialRequest: Request,
+    isAllowedUrl: (HttpUrl) -> Boolean
+): Response {
+    if (!isAllowedUrl(initialRequest.url)) {
+        throw IOException(
+            "Blocked request to non-allowlisted host: ${initialRequest.url.host}"
+        )
+    }
+    var request = initialRequest
+    var redirects = 0
+    while (true) {
+        val response = newCall(request).executeCancellable()
+        val next = validatedRedirectRequest(request, response, redirects, isAllowedUrl)
+            ?: return response
+        redirects++
+        response.close()
+        request = next
+    }
 }

@@ -37,6 +37,7 @@ object YtmLyricsSource {
        largest legitimate responses here, hence 8 MB; real Innertube JSON
        nests a few dozen levels, far below the depth cap. */
     private const val MAX_RESPONSE_BYTES = 8L * 1024L * 1024L
+    private const val YTM_CALL_TIMEOUT_SECONDS = 15L
     private const val MAX_JSON_DEPTH = 128
     /* Finding 39: node budget before JSONObject(raw). InnerTube /next
        is the largest legitimate payload here (queue + menus for tens
@@ -53,12 +54,12 @@ object YtmLyricsSource {
 
     /* Primitive F-2a7bd83d67: never let OkHttp follow redirects with
        the visitor id / videoId payload; hops go through
-       executeSameHostHttpsRedirects (https, music.youtube.com only). */
+       executeSameHostHttpsRedirects (https, music.youtube.com only).
+       Run-3 #32: the shared derived client also carries a 15 s total
+       callTimeout, so a slow-drip /next, /browse or sw.js_data body
+       cannot pin an IO thread past caller track-skip/budget timeouts. */
     private val httpClient by lazy {
-        HttpClientProvider.client.newBuilder()
-            .followRedirects(false)
-            .followSslRedirects(false)
-            .build()
+        HttpClientProvider.derivedApiClient(YTM_CALL_TIMEOUT_SECONDS)
     }
 
     private val VISITOR_DATA_REGEX = Regex("\"VISITOR_DATA\"\\s*:\\s*\"([^\"]+)\"")

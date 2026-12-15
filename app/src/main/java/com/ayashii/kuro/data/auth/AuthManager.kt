@@ -14,6 +14,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import com.ayashii.kuro.data.JsonGuard
+import com.ayashii.kuro.data.remote.TrustedHosts
+import com.ayashii.kuro.data.remote.executeWithValidatedRedirects
 import com.ayashii.kuro.data.remote.readStringCapped
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
@@ -43,7 +45,10 @@ data class UserAccount(
 class AuthManager private constructor(private val context: Context) {
 
     private val prefs: SharedPreferences = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-    private val httpClient = com.ayashii.kuro.data.remote.HttpClientProvider.client
+    /* Run-3 potong C: bounded derived client (total callTimeout,
+       automatic redirects off); hops are validated against the
+       InnerTube allowlist before connecting at each call site. */
+    private val httpClient = com.ayashii.kuro.data.remote.HttpClientProvider.apiClient
     private val authScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private val _authState = MutableStateFlow<UserAccount?>(loadStoredAccount())
@@ -326,6 +331,11 @@ class AuthManager private constructor(private val context: Context) {
         return bytes.joinToString("") { "%02x".format(it) }
     }
 
+    /* Returns true only when the new session was accepted (published in
+       memory, and persisted unless encryption/commit failure forced the
+       memory-only path below). Callers must not report login success on
+       false: the previous session, if any, is still the active one
+       (run-3 #24). */
     @Synchronized
     fun handleLoginSuccess(
         cookie: String,
@@ -334,13 +344,13 @@ class AuthManager private constructor(private val context: Context) {
         initialEmail: String = "",
         authUser: String = "0",
         pageId: String = ""
-    ) {
+    ): Boolean {
         val cleanCookie = sanitizeCookieHeader(cookie)
-        if (cleanCookie.isBlank() || cleanCookie.length > MAX_COOKIE_LENGTH) return
+        if (cleanCookie.isBlank() || cleanCookie.length > MAX_COOKIE_LENGTH) return false
         /* A login is only a login when it carries a SAPISID-family identity
            cookie; anything else must not replace the stored session. */
         val cookieKeys = parseCookies(cleanCookie).keys
-        if (cookieKeys.none { it == "SAPISID" || it == "__Secure-3PAPISID" || it == "__Secure-1PAPISID" }) return
+        if (cookieKeys.none { it == "SAPISID" || it == "__Secure-3PAPISID" || it == "__Secure-1PAPISID" }) return false
         val cleanAvatar = normalizeAvatarUrl(initialAvatar)
         val validInitialName = sanitizeProfileText(initialName, 200)
             .takeIf { it.isNotBlank() && it != "null" } ?: ""
@@ -405,10 +415,25 @@ class AuthManager private constructor(private val context: Context) {
             .putString(KEY_AVATAR, savedAvatar)
             .putString(KEY_AUTH_USER, resolvedAuthUser)
             .putString(KEY_PAGE_ID, resolvedPageId)
-            .apply {
-                if (!sameAccount) remove(KEY_LAST_CHECK)
+        if (!sameAccount) editor.remove(KEY_LAST_CHECK)
+        /* Run-3 #4: commit synchronously and check the result before
+           publishing. With apply(), process death before the async disk
+           write landed resurrected the previous account's stored
+           cookie/profile on the next start. On commit failure the new
+           session is kept memory-only (like the encryption-failure path
+           above) and both stored cookie representations are removed with
+           a checked commit, so the previous session cannot come back;
+           the user signs in again after a restart. */
+        val committed = runCatching { editor.commit() }.getOrDefault(false)
+        if (!committed) {
+            Log.w("KuroAuth", "Login could not be persisted; session will not persist")
+            val cleared = runCatching {
+                prefs.edit().remove(KEY_COOKIE).remove(KEY_COOKIE_ENC).commit()
+            }.getOrDefault(false)
+            if (!cleared) {
+                Log.w("KuroAuth", "Stored session could not be cleared after login commit failure")
             }
-            .apply()
+        }
 
         /* Bump before publishing the new account so collectors reacting to
            the new state already observe the new generation, and any async
@@ -419,6 +444,7 @@ class AuthManager private constructor(private val context: Context) {
         authScope.launch {
             fetchAccountInfo(cleanCookie, generation)
         }
+        return true
     }
 
     /* Merges Set-Cookie rotations into the current session. The HTTP
@@ -603,7 +629,12 @@ class AuthManager private constructor(private val context: Context) {
         channelHandle: String = "",
         authUser: String = "",
         pageId: String = "",
-        expectedGeneration: Long? = null
+        expectedGeneration: Long? = null,
+        /* True when [pageId] came from the selected/header identity
+           itself (run-3 #29): a blank value then means that identity
+           has no pageId and any stale one must be cleared, instead of
+           the usual keep-previous fallback for best-effort scrapes. */
+        pageIdAuthoritative: Boolean = false
     ) {
         /* Profile data fetched for a previous session must never be written
            onto whichever account happens to be current when it arrives. */
@@ -618,7 +649,11 @@ class AuthManager private constructor(private val context: Context) {
         val cleanHandle = sanitizeProfileText(channelHandle, 100)
         val newHandle = if (cleanHandle.isNotBlank() && cleanHandle != "null") cleanHandle else current.channelHandle
         val newAuthUser = sanitizeAuthUser(authUser).ifBlank { current.authUser }
-        val newPageId = sanitizePageId(pageId).ifBlank { current.pageId }
+        val newPageId = if (pageIdAuthoritative) {
+            sanitizePageId(pageId)
+        } else {
+            sanitizePageId(pageId).ifBlank { current.pageId }
+        }
 
         prefs.edit()
             .putString(KEY_NAME, newName)
@@ -659,9 +694,18 @@ class AuthManager private constructor(private val context: Context) {
         var foundEmail = ""
         var foundHandle = ""
         var foundAvatar = ""
-        var foundPageId = ""
+        /* Run-3 #29: pageId is bound to the selected/header identity
+           only. Null means no such identity was seen yet; a selected
+           accountItem (priority 2) outranks a header renderer
+           (priority 1), so a header token can never override the
+           selected identity, and an authoritative blank clears any
+           stale pageId instead of keeping it. Unselected items
+           (priority 0) never contribute a pageId, even when they are
+           inspected as a name/avatar fallback. */
+        var authoritativePageId: String? = null
+        var authoritativePageIdPriority = 0
 
-        fun inspectRenderer(obj: JSONObject, isHeader: Boolean) {
+        fun inspectRenderer(obj: JSONObject, isHeader: Boolean, pageIdPriority: Int) {
             val nameCandidate = extractTextFromAny(obj.opt("accountName"))
                 .ifBlank { extractTextFromAny(obj.opt("name")) }
             val emailCandidate = extractTextFromAny(obj.opt("email"))
@@ -686,15 +730,33 @@ class AuthManager private constructor(private val context: Context) {
                 foundAvatar = photoCandidate
             }
 
-            val tokens = obj.optJSONObject("serviceEndpoint")
-                ?.optJSONObject("selectActiveIdentityEndpoint")
-                ?.optJSONArray("supportedTokens")
-            if (tokens != null) {
-                for (i in 0 until tokens.length()) {
-                    val tok = tokens.optJSONObject(i) ?: continue
-                    val pid = tok.optJSONObject("pageIdToken")?.optString("pageId", "").orEmpty()
-                    if (pid.isNotBlank() && foundPageId.isBlank()) {
-                        foundPageId = pid
+            if (pageIdPriority > 0) {
+                var pid = ""
+                val tokens = obj.optJSONObject("serviceEndpoint")
+                    ?.optJSONObject("selectActiveIdentityEndpoint")
+                    ?.optJSONArray("supportedTokens")
+                if (tokens != null) {
+                    for (i in 0 until tokens.length()) {
+                        val tok = tokens.optJSONObject(i) ?: continue
+                        val candidate = tok.optJSONObject("pageIdToken")
+                            ?.optString("pageId", "").orEmpty()
+                        if (candidate.isNotBlank()) {
+                            pid = candidate
+                            break
+                        }
+                    }
+                }
+                when {
+                    pageIdPriority > authoritativePageIdPriority -> {
+                        authoritativePageId = pid
+                        authoritativePageIdPriority = pageIdPriority
+                    }
+                    /* Same identity tier seen again: a non-blank token
+                       overwrites, a blank one does not erase it (the
+                       header and selected item describe the same
+                       identity; only one of them may carry the token). */
+                    pageIdPriority == authoritativePageIdPriority && pid.isNotBlank() -> {
+                        authoritativePageId = pid
                     }
                 }
             }
@@ -707,15 +769,19 @@ class AuthManager private constructor(private val context: Context) {
             when (node) {
                 is JSONObject -> {
                     node.optJSONObject("activeAccountHeaderRenderer")?.let {
-                        inspectRenderer(it, isHeader = true)
+                        inspectRenderer(it, isHeader = true, pageIdPriority = 1)
                     }
                     node.optJSONObject("googleAccountHeaderRenderer")?.let {
-                        inspectRenderer(it, isHeader = true)
+                        inspectRenderer(it, isHeader = true, pageIdPriority = 1)
                     }
                     node.optJSONObject("accountItem")?.let { item ->
                         val isSelected = item.optBoolean("isSelected", false)
                         if (isSelected || (foundName.isBlank() && foundAvatar.isBlank())) {
-                            inspectRenderer(item, isHeader = isSelected)
+                            inspectRenderer(
+                                item,
+                                isHeader = isSelected,
+                                pageIdPriority = if (isSelected) 2 else 0
+                            )
                         }
                     }
                     val keys = node.keys()
@@ -740,10 +806,26 @@ class AuthManager private constructor(private val context: Context) {
                 email = foundEmail,
                 avatarUrl = foundAvatar,
                 channelHandle = foundHandle,
-                pageId = foundPageId,
-                expectedGeneration = expectedGeneration
+                pageId = authoritativePageId.orEmpty(),
+                expectedGeneration = expectedGeneration,
+                pageIdAuthoritative = authoritativePageId != null
             )
             return true
+        }
+        if (authoritativePageId != null) {
+            /* No usable profile, but the selected/header identity was
+               seen: still apply its pageId (or clear a stale one) so
+               requests cannot keep acting for a previous identity,
+               then report failure so the caller tries the next
+               profile source. Blank fields keep the current profile. */
+            updateProfile(
+                name = "",
+                email = "",
+                avatarUrl = "",
+                pageId = authoritativePageId.orEmpty(),
+                expectedGeneration = expectedGeneration,
+                pageIdAuthoritative = true
+            )
         }
         return false
     }
@@ -814,7 +896,10 @@ class AuthManager private constructor(private val context: Context) {
             }
             tagAuthGeneration(reqBuilder, expectedGeneration)
 
-            httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+            httpClient.executeWithValidatedRedirects(
+                reqBuilder.build(),
+                TrustedHosts::isInnerTubeUrl
+            ).use { resp ->
                 val respString = resp.body.readStringCapped(MAX_ACCOUNT_INFO_BYTES).orEmpty()
                 if (resp.isSuccessful && respString.isNotBlank()) {
                     val json = parseAccountInfoJson(respString)
@@ -868,7 +953,10 @@ class AuthManager private constructor(private val context: Context) {
             }
             tagAuthGeneration(reqBuilder, expectedGeneration)
 
-            httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+            httpClient.executeWithValidatedRedirects(
+                reqBuilder.build(),
+                TrustedHosts::isInnerTubeUrl
+            ).use { resp ->
                 val respString = resp.body.readStringCapped(MAX_ACCOUNT_INFO_BYTES).orEmpty()
                 if (resp.isSuccessful && respString.isNotBlank()) {
                     val json = parseAccountInfoJson(respString)
@@ -904,7 +992,7 @@ class AuthManager private constructor(private val context: Context) {
                 tagAuthGeneration(reqBuilder, expectedGeneration)
                 val req = reqBuilder.build()
 
-                httpClient.newCall(req).execute().use { resp ->
+                httpClient.executeWithValidatedRedirects(req, TrustedHosts::isInnerTubeUrl).use { resp ->
                     val html = resp.body.readStringCapped(MAX_PROFILE_HTML_BYTES).orEmpty()
                     if (!resp.isSuccessful || html.isBlank()) return@use
 
