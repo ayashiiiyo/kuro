@@ -12,6 +12,18 @@ object LrcParser {
     const val MAX_TIMESTAMPS_PER_LINE = 16
     const val MAX_LYRIC_TEXT_LENGTH = 2_000
 
+    /* Aggregate budget (run-3 finding 7): the per-line and per-song
+       caps above multiply to ~4M chars, which was retained whole,
+       written to the disk cache, and uploaded to up to three
+       translation endpoints on every play. A normal song's text is
+       tens of KB at most, so 256K chars is still an order of
+       magnitude of headroom. Text and translation get separate
+       budgets in sanitizeLines: exhausting the translation budget
+       drops further translations but never the lyric lines
+       themselves, so re-sanitizing a translated set cannot truncate
+       the displayed lyrics. */
+    const val MAX_TOTAL_LYRIC_TEXT_LENGTH = 256 * 1024
+
     /* Pre-parse bound for a JSON-shaped (NetEase) lyric line, matching the
        Rust LRC path's 16 KiB line cap. JSONObject materializes the whole
        DOM before the token/text caps below can run, so without this a
@@ -136,13 +148,30 @@ object LrcParser {
     fun sanitizeLines(lines: List<LyricLine>): List<LyricLine> {
         if (lines.isEmpty()) return emptyList()
         val cleaned = mutableListOf<LyricLine>()
+        var totalTextChars = 0
+        var totalTranslationChars = 0
         for (line in lines) {
             if (cleaned.size >= MAX_LYRIC_LINES) break
             val cleanText = sanitizeLyricText(line.text) ?: continue
-            val cleanTrans = line.translation?.let { trans ->
+            /* Finding 7: stop retaining lines once the aggregate
+               text budget is spent, instead of keeping up to
+               MAX_LYRIC_LINES x MAX_LYRIC_TEXT_LENGTH chars. */
+            if (totalTextChars + cleanText.length > MAX_TOTAL_LYRIC_TEXT_LENGTH) break
+            totalTextChars += cleanText.length
+            val candidateTrans = line.translation?.let { trans ->
                 val unwrappedTrans = unwrapNetEaseJsonText(trans)?.second ?: trans.trim()
                 if (unwrappedTrans.isEmpty() || isJunkOrCreditLine(unwrappedTrans)) null
                 else unwrappedTrans.take(MAX_LYRIC_TEXT_LENGTH)
+            }
+            /* Separate translation budget: past it the line is kept
+               untranslated rather than dropped. */
+            val cleanTrans = if (candidateTrans != null &&
+                totalTranslationChars + candidateTrans.length <= MAX_TOTAL_LYRIC_TEXT_LENGTH
+            ) {
+                totalTranslationChars += candidateTrans.length
+                candidateTrans
+            } else {
+                null
             }
             cleaned.add(line.copy(text = cleanText, translation = cleanTrans))
         }
