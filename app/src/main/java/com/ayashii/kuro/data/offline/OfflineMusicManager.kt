@@ -1,6 +1,7 @@
 package com.ayashii.kuro.data.offline
 
 import android.content.Context
+import android.database.Cursor
 import android.net.Uri
 import android.provider.DocumentsContract
 import android.util.Log
@@ -405,7 +406,29 @@ class OfflineMusicManager private constructor(private val context: Context) {
         tracks.forEach { track -> startDownload(track, subQuality, gate = batchDownloadSemaphore) }
     }
 
+    /* Run-3 #10: the index load guard admits ~4,600 entries
+       (MAX_INDEX_JSON_NODES at ~27 nodes per entry), so new entries
+       stop well below that instead of letting saveIndex write an
+       index loadIndex would quarantine wholesale on next start.
+       Re-downloading an already-recorded track never grows the
+       index and stays allowed at the cap; existing entries are
+       never evicted to make room. The refusal goes through the
+       existing download-error channel -- no new UI. */
+    private fun offlineIndexFullFor(trackId: String): Boolean {
+        val current = _offlineTracks.value
+        return current.size >= MAX_OFFLINE_TRACKS &&
+            current.none { it.track.id == trackId }
+    }
+
     private fun startDownload(track: Track, subQuality: AudioSubQuality, gate: Semaphore?) {
+        if (offlineIndexFullFor(track.id)) {
+            _downloadErrors.update {
+                it + (track.id to
+                    "Offline library is full ($MAX_OFFLINE_TRACKS downloads); " +
+                    "delete some downloads first")
+            }
+            return
+        }
         var alreadyRunning = false
         _downloadProgress.update { current ->
             if (current.containsKey(track.id)) {
@@ -434,6 +457,19 @@ class OfflineMusicManager private constructor(private val context: Context) {
             var outputTarget: DownloadTarget? = null
             var completed = false
             try {
+                /* Run-3 #10: queued batch tracks were all claimed while
+                   the index still had room; re-check after the gate so
+                   tracks past the cap fail before transferring instead
+                   of after publishing. The recording check below is
+                   the final guard against concurrent completions. */
+                if (offlineIndexFullFor(track.id)) {
+                    failDownload(
+                        track.id,
+                        "Offline library is full ($MAX_OFFLINE_TRACKS downloads); " +
+                            "delete some downloads first"
+                    )
+                    return@launch
+                }
                 /* Reviewer B L6 (run-2): resolution runs under an
                    overall deadline so a slow-drip extractor flow cannot
                    hold a batch permit indefinitely; see
@@ -521,12 +557,17 @@ class OfflineMusicManager private constructor(private val context: Context) {
                        push the name toward filesystem limits. */
                     val nameBudget = (150 - safeId.length - ext.length - 4)
                         .coerceIn(16, 64)
-                    val safeName = "${track.artist} - ${track.title}"
-                        .replace(Regex("[\\\\/:*?\"<>|]"), "_")
-                        .trim()
-                        .take(nameBudget)
-                        .trim()
-                        .ifBlank { safeId }
+                    /* Run-3 #33: sanitizeDisplayName also strips
+                       control/newline and bidi formatting characters
+                       from the remote artist/title, so the SAF display
+                       name cannot render misleadingly (spoofed-looking
+                       extension, hidden/reordered text) in a file
+                       manager. Normal Unicode -- RTL letters, combining
+                       marks, ZWJ/ZWNJ, emoji -- is preserved. */
+                    val safeName = sanitizeDisplayName(
+                        "${track.artist} - ${track.title}",
+                        nameBudget
+                    ).ifBlank { safeId }
                     /* The track id suffix keeps two different tracks with the*/
                     /* same artist/title from colliding in a user-picked SAF*/
                     /* folder, where a name clash must never be resolved by*/
@@ -611,8 +652,24 @@ class OfflineMusicManager private constructor(private val context: Context) {
                     localThumbnailUri = localThumbUri
                 )
                 var previousUri: String? = null
+                var recorded = false
                 indexMutex.withLock {
-                    previousUri = _offlineTracks.value.firstOrNull { it.track.id == track.id }?.localUri
+                    val existingEntry =
+                        _offlineTracks.value.firstOrNull { it.track.id == track.id }
+                    previousUri = existingEntry?.localUri
+                    /* Run-3 #10 final guard: concurrent completions may
+                       have filled the index since the pre-transfer
+                       check. A new entry past the cap is not recorded
+                       (and no existing entry is evicted); the
+                       just-published file is removed below so it does
+                       not linger unrecorded. Replacing an existing
+                       entry is always recorded. */
+                    if (existingEntry == null &&
+                        _offlineTracks.value.size >= MAX_OFFLINE_TRACKS
+                    ) {
+                        return@withLock
+                    }
+                    recorded = true
                     val updated = _offlineTracks.value.filterNot { it.track.id == track.id }.toMutableList().apply {
                         add(0, offlineItem)
                     }
@@ -626,6 +683,23 @@ class OfflineMusicManager private constructor(private val context: Context) {
                     val isLastActiveDownload =
                         _downloadProgress.value.keys.all { it == track.id }
                     saveIndex(updated, immediate = isLastActiveDownload)
+                }
+                if (!recorded) {
+                    /* Run-3 #10: remove the just-published file (and its
+                       thumbnail) rather than leaving an unrecorded
+                       download behind, then report through the existing
+                       error channel. completed = true keeps the finally
+                       block from also discarding the staged target,
+                       whose publish already consumed it. */
+                    deleteTargetUri(finalUri)
+                    deleteOwnThumbnail(localThumbUri)
+                    completed = true
+                    failDownload(
+                        track.id,
+                        "Offline library is full ($MAX_OFFLINE_TRACKS downloads); " +
+                            "delete some downloads first"
+                    )
+                    return@launch
                 }
                 if (!previousUri.isNullOrBlank() && previousUri != finalUri) {
                     deleteTargetUri(previousUri)
@@ -827,6 +901,13 @@ class OfflineMusicManager private constructor(private val context: Context) {
     /* document URI. Returns null when the provider cannot list children, so*/
     /* callers can tell "no such document" apart from "cannot verify" and*/
     /* avoid a rename that might overwrite a file Kuro does not own.*/
+    /* Run-3 #11: this runs under safPublishLock, so the cursor walk is
+       row-capped and stops as soon as the cap is passed instead of
+       materializing a huge or endless provider cursor. Over-cap is
+       reported exactly like an unavailable listing (null), so publish
+       falls back to a unique name and never deletes anything. The cap
+       sits well above MAX_OFFLINE_TRACKS so a folder holding a full
+       offline library still lists normally. */
     private fun listChildDocuments(treeUri: Uri): List<Pair<String, Uri>>? {
         return runCatching {
             val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(
@@ -842,9 +923,11 @@ class OfflineMusicManager private constructor(private val context: Context) {
                 null,
                 null,
                 null
-            )?.use { cursor ->
+            )?.use<Cursor, List<Pair<String, Uri>>?> { cursor ->
                 val children = ArrayList<Pair<String, Uri>>()
+                var rowsExamined = 0
                 while (cursor.moveToNext()) {
+                    if (++rowsExamined > MAX_SAF_CHILD_ROWS) return@use null
                     val displayName = cursor.getString(1) ?: continue
                     val docId = cursor.getString(0) ?: continue
                     children.add(
@@ -913,6 +996,59 @@ class OfflineMusicManager private constructor(private val context: Context) {
         val publish: () -> String,
         val discard: () -> Unit
     )
+
+    /* Run-3 #33: the artist/title part of the SAF display filename.
+       Path separators keep the historical "_" replacement; ISO control
+       characters (including newline/carriage return/tab and the C1
+       range), line/paragraph separators, and Unicode bidi formatting
+       characters (embeddings/overrides U+202A-U+202E, isolates
+       U+2066-U+2069, LRM/RLM U+200E/U+200F, ALM U+061C) are stripped,
+       so a remote title cannot make the downloaded file render under a
+       misleading name in the user's folder. Everything else is kept
+       verbatim -- RTL letters, combining marks, ZWJ/ZWNJ (meaningful
+       in Indic/Persian text and emoji sequences), and valid surrogate
+       pairs -- while lone surrogates, which cannot render or encode
+       cleanly, are dropped. Truncation never leaves a split surrogate
+       pair at the cut. */
+    private fun sanitizeDisplayName(raw: String, maxLength: Int): String {
+        val out = StringBuilder(raw.length)
+        var index = 0
+        while (index < raw.length) {
+            val ch = raw[index]
+            when {
+                ch.isHighSurrogate() -> {
+                    if (index + 1 < raw.length && raw[index + 1].isLowSurrogate()) {
+                        out.append(ch)
+                        out.append(raw[index + 1])
+                        index += 2
+                    } else {
+                        index++
+                    }
+                }
+                ch.isLowSurrogate() -> index++
+                ch in "\\/:*?\"<>|" -> {
+                    out.append('_')
+                    index++
+                }
+                ch.isISOControl() ||
+                    ch.code in 0x202A..0x202E ||
+                    ch.code in 0x2066..0x2069 ||
+                    ch.code == 0x200E || ch.code == 0x200F ||
+                    ch.code == 0x061C ||
+                    ch.code == 0x2028 || ch.code == 0x2029 -> index++
+                else -> {
+                    out.append(ch)
+                    index++
+                }
+            }
+        }
+        val truncated = out.toString().trim().take(maxLength).trim()
+        return if (truncated.isNotEmpty() && truncated.last().isHighSurrogate()) {
+            truncated.dropLast(1).trim()
+        } else {
+            truncated
+        }
+    }
 
     private fun sanitizeIdForFilename(rawId: String): String {
         val cleaned = rawId.replace(Regex("[^A-Za-z0-9_-]"), "_").take(80)
@@ -1078,6 +1214,15 @@ class OfflineMusicManager private constructor(private val context: Context) {
     }
 
     private fun serializeIndex(list: List<OfflineTrack>): String {
+        /* Run-3 #10 last-resort guard: never persist an index the
+           load guard would quarantine. Throwing makes the coalesced
+           writer skip this snapshot and keep the previous on-disk
+           index; the recording cap keeps this unreachable in normal
+           use, and a legacy index between the cap and this bound
+           still serializes (and shrinks via deletes). */
+        require(list.size <= MAX_SERIALIZABLE_OFFLINE_TRACKS) {
+            "Offline index exceeds the loadable size budget"
+        }
         val arr = JSONArray()
         for (item in list) {
             arr.put(JSONObject().apply {
@@ -1115,6 +1260,18 @@ class OfflineMusicManager private constructor(private val context: Context) {
         private const val MAX_THUMBNAIL_BYTES = 5L * 1024 * 1024
         private const val MAX_AUDIO_BYTES = 1024L * 1024 * 1024
         private const val MAX_PUBLISH_NAME_ATTEMPTS = 100
+        /* Run-3 #10 download-count cap (see offlineIndexFullFor):
+           4,000 entries at ~27 JSON nodes each is ~108,000 nodes,
+           safely under the 125,000-node load budget below, with
+           headroom for a future index field. */
+        private const val MAX_OFFLINE_TRACKS = 4_000
+        /* 4,600 entries x ~27 nodes + root array stays under
+           MAX_INDEX_JSON_NODES; see serializeIndex. */
+        private const val MAX_SERIALIZABLE_OFFLINE_TRACKS = 4_600
+        /* Run-3 #11 SAF child-listing row cap (see
+           listChildDocuments): above a full offline library in one
+           folder, far below a cursor that could hang/OOM publish. */
+        private const val MAX_SAF_CHILD_ROWS = 10_000
         /* Run-2 finding 15 overall download deadlines (see
            audioDownloadClient/thumbnailDownloadClient). */
         private const val MIN_AUDIO_CALL_TIMEOUT_SECONDS = 180L

@@ -49,15 +49,26 @@ data class Track(
                Anything else (file/content from remote metadata, arbitrary
                hosts, LAN/loopback) renders as no artwork. */
             val u = ArtworkUrls.sanitizedArtworkUrl(thumbnailUrl) ?: return ""
+            /* Run-3 findings 9/45: mirror ArtworkUrls host
+               normalization (trailing dot) and strip any #fragment
+               before rewriting, otherwise the size parameter lands
+               inside the fragment (never sent) or resizing is skipped
+               entirely and small slots fetch the full-size original.
+               ggpht uses the same =w..-h.. sizing as
+               googleusercontent (as ArtworkSizes already assumes). */
             val host = try {
-                java.net.URI(u).host?.lowercase().orEmpty()
+                java.net.URI(u).host?.lowercase()?.removeSuffix(".").orEmpty()
             } catch (_: Exception) {
                 ""
             }
-            if (host == "googleusercontent.com" || host.endsWith(".googleusercontent.com")) {
-                val queryIdx = u.indexOf('?')
-                val pathPart = if (queryIdx >= 0) u.substring(0, queryIdx) else u
-                val queryPart = if (queryIdx >= 0) u.substring(queryIdx) else ""
+            val noFragment = u.substringBefore('#')
+            val isGoogleHost = host == "googleusercontent.com" ||
+                host.endsWith(".googleusercontent.com") ||
+                host == "ggpht.com" || host.endsWith(".ggpht.com")
+            if (isGoogleHost) {
+                val queryIdx = noFragment.indexOf('?')
+                val pathPart = if (queryIdx >= 0) noFragment.substring(0, queryIdx) else noFragment
+                val queryPart = if (queryIdx >= 0) noFragment.substring(queryIdx) else ""
                 val resizedPath = if (pathPart.contains(THUMB_WH_CHECK_REGEX)) {
                     pathPart.replace(THUMB_WH_REGEX, "=w1080-h1080-l90-rj")
                 } else if (pathPart.contains(THUMB_S_CHECK_REGEX)) {
@@ -70,7 +81,7 @@ data class Track(
                 return resizedPath + queryPart
             }
             if (host == "ytimg.com" || host.endsWith(".ytimg.com")) {
-                return u
+                return noFragment
                     .replace("/default.jpg", "/hqdefault.jpg")
                     .replace("/default.webp", "/hqdefault.webp")
                     .replace("/mqdefault.jpg", "/hqdefault.jpg")
@@ -83,16 +94,34 @@ data class Track(
     fun thumbnailUrlForDisplay(maxPixels: Int): String {
         val boundedSize = maxPixels.coerceIn(96, 1080)
         val highRes = highResThumbnailUrl
+        /* Run-3 finding 9: same ggpht/fragment/trailing-dot-aware
+           normalization as ArtworkSizes.artworkUrl. highResThumbnailUrl
+           already normalizes google/ggpht URLs to =w1080-h1080, but
+           downsizing must not silently depend on that: rewrite any
+           =w..-h.. / =s.. / trailing parameter, or append one. */
+        val noFragment = highRes.substringBefore('#')
         val host = try {
-            java.net.URI(highRes).host?.lowercase().orEmpty()
+            java.net.URI(noFragment).host?.lowercase()?.removeSuffix(".").orEmpty()
         } catch (_: Exception) {
             ""
         }
-        return if (host == "googleusercontent.com" || host.endsWith(".googleusercontent.com")) {
-            highRes.replace(THUMB_WH_REGEX, "=w$boundedSize-h$boundedSize-l90-rj")
-        } else {
-            highRes
+        val isGoogleHost = host == "googleusercontent.com" ||
+            host.endsWith(".googleusercontent.com") ||
+            host == "ggpht.com" || host.endsWith(".ggpht.com")
+        if (!isGoogleHost) return highRes
+        val queryIdx = noFragment.indexOf('?')
+        val pathPart = if (queryIdx >= 0) noFragment.substring(0, queryIdx) else noFragment
+        val queryPart = if (queryIdx >= 0) noFragment.substring(queryIdx) else ""
+        val sizeParam = "=w$boundedSize-h$boundedSize-l90-rj"
+        val resizedPath = when {
+            pathPart.contains(THUMB_WH_CHECK_REGEX) ->
+                pathPart.replace(THUMB_WH_REGEX, sizeParam)
+            pathPart.contains(THUMB_S_CHECK_REGEX) ->
+                pathPart.replace(THUMB_S_REGEX, sizeParam)
+            pathPart.contains("=") -> pathPart.replace(THUMB_EQ_REGEX, sizeParam)
+            else -> "$pathPart$sizeParam"
         }
+        return resizedPath + queryPart
     }
 
     val formattedDuration: String

@@ -73,13 +73,18 @@ internal fun normalizedArtworkColorKey(imageUrl: String): String =
  * yang baru saja ditampilkan alih-alih mengunduh ulang.
  */
 private fun smallestArtworkVariant(validatedUrl: String): String {
+    /* Run-3 finding 45: mirror ArtworkUrls host normalization
+       (trailing dot) and strip any #fragment before rewriting, so a
+       crafted fragment/trailing-dot URL cannot defeat downsizing
+       and force a full-size fetch for the 32px color probe. */
     val host = try {
-        java.net.URI(validatedUrl).host?.lowercase().orEmpty()
+        java.net.URI(validatedUrl).host?.lowercase()?.removeSuffix(".").orEmpty()
     } catch (_: Exception) {
         ""
     }
+    val noFragment = validatedUrl.substringBefore('#')
     if (host == "ytimg.com" || host.endsWith(".ytimg.com")) {
-        return validatedUrl
+        return noFragment
             .replace("/maxresdefault.jpg", "/mqdefault.jpg")
             .replace("/maxresdefault.webp", "/mqdefault.webp")
             .replace("/sddefault.jpg", "/mqdefault.jpg")
@@ -91,9 +96,9 @@ private fun smallestArtworkVariant(validatedUrl: String): String {
         host == "ggpht.com" || host.endsWith(".ggpht.com")
     if (!isGoogleHost) return validatedUrl
 
-    val queryIdx = validatedUrl.indexOf('?')
-    val pathPart = if (queryIdx >= 0) validatedUrl.substring(0, queryIdx) else validatedUrl
-    val queryPart = if (queryIdx >= 0) validatedUrl.substring(queryIdx) else ""
+    val queryIdx = noFragment.indexOf('?')
+    val pathPart = if (queryIdx >= 0) noFragment.substring(0, queryIdx) else noFragment
+    val queryPart = if (queryIdx >= 0) noFragment.substring(queryIdx) else ""
     val sizeParam = "=w${ArtworkBucket.SMALL.pixels}-h${ArtworkBucket.SMALL.pixels}-l90-rj"
     val resizedPath = when {
         pathPart.contains(COLOR_WH_REGEX) -> pathPart.replace(COLOR_WH_REGEX, sizeParam)

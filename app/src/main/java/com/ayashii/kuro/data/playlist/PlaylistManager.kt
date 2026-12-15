@@ -203,10 +203,19 @@ class PlaylistManager private constructor(context: Context) {
             for (i in 0 until arr.length()) {
                 val pObj = arr.optJSONObject(i) ?: continue
                 val id = pObj.optString("id", UUID.randomUUID().toString())
+                    .take(MAX_STORED_TRACK_ID_LENGTH)
                 val name = cappedPlaylistName(pObj.optString("name", "Playlist"), "Playlist")
                 val createdAt = pObj.optLong("createdAt", System.currentTimeMillis())
-                val remoteId = pObj.optString("remoteId", "").takeIf { it.isNotBlank() }
-                val ownerFingerprint = pObj.optString("ownerFingerprint", "").takeIf { it.isNotBlank() }
+                /* Run-3 #12: identifier fields are length-capped on
+                   load too, so a legacy/tampered value cannot be
+                   re-persisted unbounded. An over-long remoteId is
+                   dropped, which makes the row local -- the owning
+                   account's next sync re-creates the synced row. */
+                val remoteId = pObj.optString("remoteId", "")
+                    .takeIf { it.isNotBlank() && it.length <= MAX_STORED_TRACK_ID_LENGTH }
+                val ownerFingerprint = pObj.optString("ownerFingerprint", "")
+                    .takeIf { it.isNotBlank() }
+                    ?.take(MAX_STORED_TRACK_ID_LENGTH)
                 /* A synced playlist must never surface for an account it
                    does not belong to, even if a logout clear did not reach
                    disk before process death. That includes untagged rows
@@ -227,7 +236,9 @@ class PlaylistManager private constructor(context: Context) {
                 val tracks = mutableListOf<Track>()
                 for (j in 0 until tracksArr.length()) {
                     val tObj = tracksArr.optJSONObject(j) ?: continue
-                    tracks.add(
+                    /* Run-3 #12: field caps on load as well; a track
+                       with a blank/over-long id is dropped. */
+                    cappedStoredTrack(
                         Track(
                             id = tObj.optString("id"),
                             /* Reviewer B3 L2: a legacy signed googlevideo
@@ -242,7 +253,7 @@ class PlaylistManager private constructor(context: Context) {
                             thumbnailUrl = tObj.optString("thumbnailUrl"),
                             durationSeconds = tObj.optLong("durationSeconds", 0L)
                         )
-                    )
+                    )?.let { tracks.add(it) }
                 }
                 list.add(Playlist(id = id, name = name, createdAt = createdAt, tracks = tracks, remoteId = remoteId, ownerFingerprint = ownerFingerprint))
             }
@@ -357,21 +368,127 @@ class PlaylistManager private constructor(context: Context) {
             .ifBlank { fallback.trim().take(MAX_PLAYLIST_NAME_LENGTH) }
             .ifBlank { "Playlist" }
 
+    /* Run-3 #12 write-side library budget. The load guard
+       (parseLocalJsonArray) rejects over MAX_LOCAL_JSON_NODES, about
+       38k stored tracks, and quarantines the whole library; writes
+       therefore stop safely below it: at most
+       MAX_TOTAL_STORED_TRACKS tracks across all playlists (13 JSON
+       nodes each, ~390k nodes) plus a playlist-count cap for the
+       per-playlist overhead and an estimated serialized-size cap so
+       bloated fields cannot bloat SharedPreferences either. Field
+       caps mirror MusicRepository.sanitizeTrack. Mutations that
+       would exceed the budget are refused/truncated without
+       touching the existing library (see each mutation); a legacy
+       library already over budget is grandfathered dimension by
+       dimension -- non-growing mutations still apply, growing ones
+       do not -- so it can shrink back under the budget instead of
+       being frozen or dropped. No new UI: refusals reuse the
+       existing return values. */
+    private fun cappedStoredTrack(track: Track): Track? {
+        if (track.id.isBlank() || track.id.length > MAX_STORED_TRACK_ID_LENGTH) {
+            return null
+        }
+        return track.copy(
+            url = if (track.url.length <= MAX_STORED_TRACK_URL_LENGTH) {
+                track.url
+            } else {
+                "https://www.youtube.com/watch?v=${track.id}"
+            },
+            title = track.title.take(MAX_STORED_TRACK_TITLE_LENGTH),
+            artist = track.artist.take(MAX_STORED_TRACK_ARTIST_LENGTH),
+            thumbnailUrl = if (
+                track.thumbnailUrl.length <= MAX_STORED_TRACK_URL_LENGTH
+            ) {
+                track.thumbnailUrl
+            } else {
+                ""
+            }
+        )
+    }
+
+    private fun cappedStoredTracks(tracks: List<Track>): List<Track> =
+        tracks.mapNotNull { cappedStoredTrack(it) }
+
+    /* Upper-bound JSON node count of serializePlaylists output:
+       root array + 13 per playlist (object, up to 6 keys, up to 6
+       values including the tracks array) + 13 per track (object,
+       6 keys, 6 values). */
+    private fun estimatedLibraryNodes(playlists: List<Playlist>): Long =
+        1L + playlists.sumOf { 13L + 13L * it.tracks.size }
+
+    private fun estimatedTrackChars(track: Track): Long =
+        128L + track.id.length + track.url.length + track.title.length +
+            track.artist.length + track.thumbnailUrl.length
+
+    /* Estimated serialized size: field lengths plus fixed JSON
+       overhead per playlist/track. Escaping can expand individual
+       characters, so this bounds bloat approximately; the node
+       estimate above is the exact loadability bound. */
+    private fun estimatedLibraryChars(playlists: List<Playlist>): Long =
+        playlists.sumOf { playlist ->
+            256L + playlist.id.length + playlist.name.length +
+                (playlist.remoteId?.length ?: 0) +
+                (playlist.ownerFingerprint?.length ?: 0) +
+                playlist.tracks.sumOf { estimatedTrackChars(it) }
+        }
+
+    private fun libraryWithinBudget(
+        candidate: List<Playlist>,
+        current: List<Playlist>
+    ): Boolean {
+        val candidateTracks = candidate.sumOf { it.tracks.size }
+        val currentTracks = current.sumOf { it.tracks.size }
+        return candidateTracks <= maxOf(MAX_TOTAL_STORED_TRACKS, currentTracks) &&
+            candidate.size <= maxOf(MAX_STORED_PLAYLISTS, current.size) &&
+            estimatedLibraryNodes(candidate) <=
+                maxOf(MAX_LIBRARY_NODE_BUDGET, estimatedLibraryNodes(current)) &&
+            estimatedLibraryChars(candidate) <=
+                maxOf(MAX_LIBRARY_ESTIMATED_CHARS, estimatedLibraryChars(current))
+    }
+
+    private fun watchLaterWithinBudget(
+        candidate: List<Track>,
+        current: List<Track>
+    ): Boolean =
+        candidate.size <= maxOf(MAX_TOTAL_STORED_TRACKS, current.size) &&
+            candidate.sumOf { estimatedTrackChars(it) } <= maxOf(
+                MAX_LIBRARY_ESTIMATED_CHARS,
+                current.sumOf { estimatedTrackChars(it) }
+            )
+
     private fun serializePlaylists(snapshot: List<Playlist>): String {
+        /* Run-3 #12 last-resort guard: never persist a library the
+           load guard would quarantine as corrupt. Throwing makes
+           the coalesced writer skip this snapshot and keep the
+           previous on-disk library; mutation budgets keep this
+           unreachable except for a legacy library already near the
+           load cap, which writes again once it shrinks. */
+        require(estimatedLibraryNodes(snapshot) <= MAX_SERIALIZABLE_NODES) {
+            "Playlist library exceeds the loadable size budget"
+        }
         val arr = JSONArray()
         for (p in snapshot) {
+            val remoteId = p.remoteId?.takeIf {
+                it.isNotBlank() && it.length <= MAX_STORED_TRACK_ID_LENGTH
+            }
+            val ownerFingerprint = p.ownerFingerprint
+                ?.takeIf { it.isNotBlank() }
+                ?.take(MAX_STORED_TRACK_ID_LENGTH)
             val pObj = JSONObject().apply {
-                put("id", p.id)
-                put("name", p.name)
+                put("id", p.id.take(MAX_STORED_TRACK_ID_LENGTH))
+                put("name", p.name.take(MAX_PLAYLIST_NAME_LENGTH))
                 put("createdAt", p.createdAt)
-                if (!p.remoteId.isNullOrBlank()) {
-                    put("remoteId", p.remoteId)
+                if (remoteId != null) {
+                    put("remoteId", remoteId)
                 }
-                if (!p.ownerFingerprint.isNullOrBlank()) {
-                    put("ownerFingerprint", p.ownerFingerprint)
+                if (ownerFingerprint != null) {
+                    put("ownerFingerprint", ownerFingerprint)
                 }
                 val tArr = JSONArray()
-                for (t in p.tracks) {
+                for (rawTrack in p.tracks) {
+                    /* Run-3 #12: field caps at the write boundary
+                       too, whatever path produced the snapshot. */
+                    val t = cappedStoredTrack(rawTrack) ?: continue
                     val tObj = JSONObject().apply {
                         put("id", t.id)
                         /* Reviewer B3 L2: never write a signed
@@ -402,7 +519,8 @@ class PlaylistManager private constructor(context: Context) {
             val list = mutableListOf<Track>()
             for (i in 0 until arr.length()) {
                 val tObj = arr.optJSONObject(i) ?: continue
-                list.add(
+                /* Run-3 #12: same field caps as loadPlaylists. */
+                cappedStoredTrack(
                     Track(
                         id = tObj.optString("id"),
                         /* Reviewer B3 L2: same legacy signed-URL
@@ -415,7 +533,7 @@ class PlaylistManager private constructor(context: Context) {
                         thumbnailUrl = tObj.optString("thumbnailUrl"),
                         durationSeconds = tObj.optLong("durationSeconds", 0L)
                     )
-                )
+                )?.let { list.add(it) }
             }
             _watchLaterTracks.value = list
         } catch (_: Exception) {
@@ -432,8 +550,14 @@ class PlaylistManager private constructor(context: Context) {
     }
 
     private fun serializeWatchLater(snapshot: List<Track>): String {
+        /* Run-3 #12: same last-resort loadability guard as
+           serializePlaylists (13 nodes per track + root array). */
+        require(1L + 13L * snapshot.size <= MAX_SERIALIZABLE_NODES) {
+            "Watch Later exceeds the loadable size budget"
+        }
         val arr = JSONArray()
-        for (t in snapshot) {
+        for (rawTrack in snapshot) {
+            val t = cappedStoredTrack(rawTrack) ?: continue
             arr.put(
                 JSONObject().apply {
                     put("id", t.id)
@@ -463,8 +587,17 @@ class PlaylistManager private constructor(context: Context) {
             saveWatchLater(current)
             false
         } else {
-            current.add(0, track)
-            saveWatchLater(current)
+            /* Run-3 #12: field-capped, and refused (existing list
+               untouched) when Watch Later is at its budget. False
+               here means "not added"; callers already ignore the
+               distinction and no new UI is invented. */
+            val capped = cappedStoredTrack(track) ?: return false
+            val candidate = ArrayList<Track>(current.size + 1).apply {
+                add(capped)
+                addAll(current)
+            }
+            if (!watchLaterWithinBudget(candidate, current)) return false
+            saveWatchLater(candidate)
             true
         }
     }
@@ -575,26 +708,49 @@ class PlaylistManager private constructor(context: Context) {
         remotePlaylists: List<Triple<String, String, List<Track>>>
     ) {
         val owner = currentAccountFingerprint()
+            ?.take(MAX_STORED_TRACK_ID_LENGTH)
         for ((remoteId, title, tracks) in remotePlaylists) {
+            /* Run-3 #12: an over-long remoteId cannot be stored
+               faithfully, so that playlist is skipped entirely
+               rather than recorded under a truncated id that would
+               never match again. */
+            if (remoteId.isBlank() ||
+                remoteId.length > MAX_STORED_TRACK_ID_LENGTH
+            ) {
+                continue
+            }
+            val cappedTracks = cappedStoredTracks(tracks)
             val existingIdx = current.indexOfFirst { it.remoteId == remoteId }
+            val candidate = ArrayList(current)
             if (existingIdx != -1) {
                 val existing = current[existingIdx]
-                current[existingIdx] = existing.copy(
+                candidate[existingIdx] = existing.copy(
                     name = cappedPlaylistName(title, existing.name),
-                    tracks = tracks,
+                    tracks = cappedTracks,
                     ownerFingerprint = owner ?: existing.ownerFingerprint
                 )
             } else {
-                current.add(
+                candidate.add(
                     Playlist(
                         id = UUID.randomUUID().toString(),
                         name = cappedPlaylistName(title, "YouTube Music Playlist"),
                         createdAt = System.currentTimeMillis(),
-                        tracks = tracks,
+                        tracks = cappedTracks,
                         remoteId = remoteId,
                         ownerFingerprint = owner
                     )
                 )
+            }
+            /* Run-3 #12: all-or-nothing per synced playlist. One
+               that would push the library over budget is skipped
+               whole -- never truncated into a partial copy that
+               looks like server truth, and an existing local copy
+               is preserved untouched -- while the remaining
+               playlists in the same sync still apply. The next
+               sync retries it once the library has room. */
+            if (libraryWithinBudget(candidate, current)) {
+                current.clear()
+                current.addAll(candidate)
             }
         }
     }
@@ -609,8 +765,18 @@ class PlaylistManager private constructor(context: Context) {
             tracks = emptyList()
         )
         val current = _playlists.value.toMutableList()
-        current.add(0, newPlaylist)
-        savePlaylists(current)
+        val candidate = ArrayList<Playlist>(current.size + 1).apply {
+            add(newPlaylist)
+            addAll(current)
+        }
+        /* Run-3 #12: at the playlist/node/size budget the new
+           playlist is returned unstored instead of pushing the
+           library past what load can read back; existing playlists
+           are untouched. Only reachable with thousands of
+           playlists or a library already at budget. */
+        if (libraryWithinBudget(candidate, current)) {
+            savePlaylists(candidate)
+        }
         return newPlaylist
     }
 
@@ -622,18 +788,69 @@ class PlaylistManager private constructor(context: Context) {
     @Synchronized
     fun createPlaylistWithTracks(name: String, tracks: List<Track>): Playlist {
         val trimmed = cappedPlaylistName(name, "Playlist Baru")
+        val current = _playlists.value
+        /* Run-3 #12: tracks are field-capped/deduped, then taken
+           in order only while the whole library stays within
+           budget (truncated save, existing library untouched).
+           Running totals keep this linear instead of re-measuring
+           the library per track. If even the empty playlist would
+           exceed the budget, it is returned unstored, matching
+           createPlaylist. */
+        val trackLimit = maxOf(
+            MAX_TOTAL_STORED_TRACKS,
+            current.sumOf { it.tracks.size }
+        )
+        val nodeLimit = maxOf(
+            MAX_LIBRARY_NODE_BUDGET,
+            estimatedLibraryNodes(current)
+        )
+        val charLimit = maxOf(
+            MAX_LIBRARY_ESTIMATED_CHARS,
+            estimatedLibraryChars(current)
+        )
+        var totalTracks = current.sumOf { it.tracks.size }
+        var totalNodes = estimatedLibraryNodes(current) + 13L
+        var totalChars = estimatedLibraryChars(current) + 256L +
+            trimmed.length + 36L
         val seenIds = HashSet<String>()
-        val deduped = tracks.filter { seenIds.add(it.id) }
-        val newPlaylist = Playlist(
+        val keptTracks = ArrayList<Track>()
+        if (current.size + 1 <= maxOf(MAX_STORED_PLAYLISTS, current.size) &&
+            totalNodes <= nodeLimit && totalChars <= charLimit
+        ) {
+            for (track in tracks) {
+                val capped = cappedStoredTrack(track) ?: continue
+                if (!seenIds.add(capped.id)) continue
+                val trackChars = estimatedTrackChars(capped)
+                if (totalTracks + 1 > trackLimit ||
+                    totalNodes + 13L > nodeLimit ||
+                    totalChars + trackChars > charLimit
+                ) {
+                    break
+                }
+                keptTracks.add(capped)
+                totalTracks++
+                totalNodes += 13L
+                totalChars += trackChars
+            }
+            val newPlaylist = Playlist(
+                id = UUID.randomUUID().toString(),
+                name = trimmed,
+                createdAt = System.currentTimeMillis(),
+                tracks = keptTracks
+            )
+            val candidate = ArrayList<Playlist>(current.size + 1).apply {
+                add(newPlaylist)
+                addAll(current)
+            }
+            savePlaylists(candidate)
+            return newPlaylist
+        }
+        return Playlist(
             id = UUID.randomUUID().toString(),
             name = trimmed,
             createdAt = System.currentTimeMillis(),
-            tracks = deduped
+            tracks = emptyList()
         )
-        val current = _playlists.value.toMutableList()
-        current.add(0, newPlaylist)
-        savePlaylists(current)
-        return newPlaylist
     }
 
     @Synchronized
@@ -660,9 +877,14 @@ class PlaylistManager private constructor(context: Context) {
         val p = current[index]
         if (p.tracks.any { it.id == track.id }) return false
 
-        val newTracks = p.tracks.toMutableList().apply { add(track) }
-        current[index] = p.copy(tracks = newTracks)
-        savePlaylists(current)
+        /* Run-3 #12: field-capped, and refused (false, library
+           untouched) when the library is at budget. */
+        val capped = cappedStoredTrack(track) ?: return false
+        val newTracks = p.tracks.toMutableList().apply { add(capped) }
+        val candidate = ArrayList(current)
+        candidate[index] = p.copy(tracks = newTracks)
+        if (!libraryWithinBudget(candidate, current)) return false
+        savePlaylists(candidate)
         return true
     }
 
@@ -694,6 +916,24 @@ class PlaylistManager private constructor(context: Context) {
            while bounding DOM growth from a corrupt/tampered value. */
         private const val MAX_LOCAL_JSON_DEPTH = 32
         private const val MAX_LOCAL_JSON_NODES = 500_000
+        /* Run-3 #12 write-side budget (see libraryWithinBudget):
+           30,000 tracks + 2,000 playlists is at most ~416k JSON
+           nodes, safely under the 500,000-node load guard, and the
+           estimated-size cap bounds field bloat. The serialize
+           hard bound sits just under the load guard so a legacy
+           over-budget library still writes until it would become
+           unloadable. */
+        private const val MAX_TOTAL_STORED_TRACKS = 30_000
+        private const val MAX_STORED_PLAYLISTS = 2_000
+        private const val MAX_LIBRARY_NODE_BUDGET = 450_000L
+        private const val MAX_LIBRARY_ESTIMATED_CHARS = 16L * 1024 * 1024
+        private const val MAX_SERIALIZABLE_NODES = 490_000L
+        /* Stored-track field caps, mirroring
+           MusicRepository.sanitizeTrack. */
+        private const val MAX_STORED_TRACK_ID_LENGTH = 256
+        private const val MAX_STORED_TRACK_TITLE_LENGTH = 512
+        private const val MAX_STORED_TRACK_ARTIST_LENGTH = 256
+        private const val MAX_STORED_TRACK_URL_LENGTH = 2_048
 
         @Volatile
         private var INSTANCE: PlaylistManager? = null

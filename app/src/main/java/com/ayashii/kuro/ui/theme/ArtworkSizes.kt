@@ -55,14 +55,22 @@ fun Track.artworkUrl(bucket: ArtworkBucket): String {
 fun String?.artworkUrl(bucket: ArtworkBucket): String? {
     val url = this?.trim().orEmpty()
     if (url.isEmpty()) return this
+    /* Run-3 finding 45: normalize like the validator
+       (ArtworkUrls.isAllowedRemoteArtworkHost) -- a trailing-dot host
+       must still match the suffix checks, and any #fragment is
+       stripped before rewriting so the size parameter is not
+       appended inside the fragment (which OkHttp never sends,
+       defeating downsizing). Non-Google/ytimg URLs keep returning
+       exactly as given. */
     val host = try {
-        java.net.URI(url).host?.lowercase().orEmpty()
+        java.net.URI(url).host?.lowercase()?.removeSuffix(".").orEmpty()
     } catch (_: Exception) {
         ""
     }
+    val noFragment = url.substringBefore('#')
     if (host == "ytimg.com" || host.endsWith(".ytimg.com")) {
-        if (bucket != ArtworkBucket.SMALL) return url
-        return url
+        if (bucket != ArtworkBucket.SMALL) return noFragment
+        return noFragment
             .replace("/hqdefault.jpg", "/mqdefault.jpg")
             .replace("/hqdefault.webp", "/mqdefault.webp")
     }
@@ -70,9 +78,9 @@ fun String?.artworkUrl(bucket: ArtworkBucket): String? {
         host == "ggpht.com" || host.endsWith(".ggpht.com")
     if (!isGoogleHost) return url
 
-    val queryIdx = url.indexOf('?')
-    val pathPart = if (queryIdx >= 0) url.substring(0, queryIdx) else url
-    val queryPart = if (queryIdx >= 0) url.substring(queryIdx) else ""
+    val queryIdx = noFragment.indexOf('?')
+    val pathPart = if (queryIdx >= 0) noFragment.substring(0, queryIdx) else noFragment
+    val queryPart = if (queryIdx >= 0) noFragment.substring(queryIdx) else ""
     val sizeParam = "=w${bucket.pixels}-h${bucket.pixels}-l90-rj"
     val resizedPath = when {
         pathPart.contains(ARTWORK_WH_REGEX) -> pathPart.replace(ARTWORK_WH_REGEX, sizeParam)

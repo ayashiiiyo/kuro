@@ -42,8 +42,11 @@ object JsonGuard {
        {'a':'"'} followed by a node flood scanned as one string).
        Counting mirrors that leniency: ';' / '=' separate values like
        ',' / ':' ('>' only as the second half of an immediately
-       adjacent '=>'), and an empty array slot ([,,]) counts as the
-       null node org.json materializes for it.
+       adjacent '=>'), an empty array slot ([,,]) counts as the
+       null node org.json materializes for it, and an empty object
+       value ({"k":,} / {"k":}) counts as the empty-string node
+       org.json materializes there (run-3 finding 28: without this,
+       {"k1":,"k2":,...} built roughly twice the budgeted DOM).
 
        Unquoted literals are the sharp edge: org.json reads one until
        a delimiter ({}[]/\:,=;# or whitespace), so a quote in the
@@ -128,12 +131,25 @@ object JsonGuard {
                     prevSignificant = c
                 }
                 c == '}' || c == ']' -> {
+                    /* Empty object value ({"k":} / {"k"=} / {"k"=>}):
+                       org.json materializes an empty-string node, so
+                       count it. A normal value leaves prevSignificant
+                       as '"' / 'x' / '}' / ']', never ':' / '=' / '>',
+                       so legitimate payloads are not overcounted. */
+                    if (c == '}' &&
+                        (prevSignificant == ':' || prevSignificant == '=' ||
+                            prevSignificant == '>') &&
+                        maxNodes != null && ++nodes > maxNodes
+                    ) return true
                     if (depth > 0) depth--
                     prevSignificant = c
                 }
                 c == ',' || c == ';' -> {
+                    /* Empty array slot ([,,]) and empty object value
+                       ({"k":,}) both materialize a node in org.json. */
                     if ((prevSignificant == '[' || prevSignificant == ',' ||
-                            prevSignificant == ';') &&
+                            prevSignificant == ';' || prevSignificant == ':' ||
+                            prevSignificant == '=' || prevSignificant == '>') &&
                         maxNodes != null && ++nodes > maxNodes
                     ) return true
                     prevSignificant = c
