@@ -408,11 +408,24 @@ pub fn parse_liriqo_response(json_str: &str, duration_ms: i64) -> Option<Normali
         return None;
     }
 
-    /* Candidate: (score, is_synced, provider, lines) */
-    let mut candidates: Vec<(i32, bool, String, Vec<NormalizedLyricLine>)> = Vec::new();
+    /* Best candidate so far: (score, is_synced, provider, lines).
+       Only one expanded candidate is retained; losers are dropped as soon
+       as they are scored, so retained memory stays bounded by a single
+       candidate instead of growing with every track in the response.
+       Ties keep the earliest candidate, matching the previous stable
+       sort by descending score. */
+    let mut best: Option<(i32, bool, String, Vec<NormalizedLyricLine>)> = None;
 
     for track in tracks.into_iter().take(MAX_TRACKS) {
         let p_rank = provider_rank(&track.provider) as i32;
+
+        /* Highest score this track could reach is the syllable/word timed
+           tier. If it cannot beat the current best, skip expanding it. */
+        if let Some((best_score, _, _, _)) = &best {
+            if 1000 - p_rank <= *best_score {
+                continue;
+            }
+        }
         let is_syllable_or_word = track.sync_level.as_deref() == Some("syllable")
             || track.sync_level.as_deref() == Some("word");
 
@@ -453,7 +466,9 @@ pub fn parse_liriqo_response(json_str: &str, duration_ms: i64) -> Option<Normali
                     } else {
                         500 - p_rank
                     };
-                    candidates.push((score, true, track.provider.clone(), valid_lines));
+                    if best.as_ref().map_or(true, |(best_score, _, _, _)| score > *best_score) {
+                        best = Some((score, true, track.provider.clone(), valid_lines));
+                    }
                     continue;
                 }
             }
@@ -466,7 +481,9 @@ pub fn parse_liriqo_response(json_str: &str, duration_ms: i64) -> Option<Normali
                 if !valid_lines.is_empty() {
                     valid_lines.sort_by_key(|l| l.time_ms);
                     let score = 300 - p_rank;
-                    candidates.push((score, true, track.provider.clone(), valid_lines));
+                    if best.as_ref().map_or(true, |(best_score, _, _, _)| score > *best_score) {
+                        best = Some((score, true, track.provider.clone(), valid_lines));
+                    }
                     continue;
                 }
             }
@@ -490,19 +507,15 @@ pub fn parse_liriqo_response(json_str: &str, duration_ms: i64) -> Option<Normali
                 }
                 if !valid_lines.is_empty() {
                     let score = 100 - p_rank;
-                    candidates.push((score, false, track.provider.clone(), valid_lines));
+                    if best.as_ref().map_or(true, |(best_score, _, _, _)| score > *best_score) {
+                        best = Some((score, false, track.provider.clone(), valid_lines));
+                    }
                 }
             }
         }
     }
 
-    if candidates.is_empty() {
-        return None;
-    }
-
-    /* Sort candidates by highest score */
-    candidates.sort_by(|a, b| b.0.cmp(&a.0));
-    let best = candidates.into_iter().next()?;
+    let best = best?;
 
     Some(NormalizedLyrics {
         provider: best.2,
@@ -798,6 +811,28 @@ mod tests {
         assert!(parse_liriqo_response(&json, 0).is_some());
         json.push_str(&" ".repeat(MAX_LIRIQO_JSON_BYTES));
         assert!(parse_liriqo_response(&json, 0).is_none());
+    }
+
+    #[test]
+    fn test_best_candidate_replaces_only_on_higher_score() {
+        /* Plain lrclib first, timed musixmatch later: higher score wins. */
+        let json = r#"{"tracks":[
+            {"provider":"lrclib","plain":"plain line"},
+            {"provider":"musixmatch","syncLevel":"line",
+             "timed":[{"text":"timed line","start":1000,"end":2000}]}
+        ]}"#;
+        let parsed = parse_liriqo_response(json, 0).expect("best candidate");
+        assert_eq!(parsed.provider, "musixmatch");
+        assert_eq!(parsed.lines[0].text, "timed line");
+
+        /* Equal scores keep the earliest candidate, as the old stable
+           sort by descending score did. */
+        let json = r#"{"tracks":[
+            {"provider":"lrclib","plain":"first line"},
+            {"provider":"lrclib","plain":"second line"}
+        ]}"#;
+        let parsed = parse_liriqo_response(json, 0).expect("tie candidate");
+        assert_eq!(parsed.lines[0].text, "first line");
     }
 
     #[test]
