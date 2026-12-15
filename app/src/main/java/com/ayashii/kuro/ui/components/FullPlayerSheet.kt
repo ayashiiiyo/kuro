@@ -155,14 +155,11 @@ import com.ayashii.kuro.ui.theme.rememberDynamicDominantColor
 import com.ayashii.kuro.viewmodel.MusicViewModel
 import kotlinx.coroutines.delay
 
-/* Share links are rebuilt from a validated video id, never from the stored
-   or controller-supplied Track.url (which can be a signed stream URL or a
-   local content URI). */
-private val SHARE_VIDEO_ID_REGEX = Regex("^[A-Za-z0-9_-]{6,20}$")
-
-private fun canonicalTrackShareUrl(trackId: String): String? =
-    trackId.takeIf { SHARE_VIDEO_ID_REGEX.matches(it) }
-        ?.let { "https://www.youtube.com/watch?v=$it" }
+/* Share links/text go through ShareTextSanitizer (run-3 #40): the link
+   is rebuilt from a validated id, never from the stored or
+   controller-supplied Track.url (which can be a signed stream URL or a
+   local content URI), and remote title/artist cannot inject their own
+   link, bidi/control characters, or unbounded text into the message. */
 
 @OptIn(ExperimentalSharedTransitionApi::class)
 @Composable
@@ -861,10 +858,10 @@ fun FullPlayerSheet(
                             icon = Icons.Outlined.Share,
                             label = stringResource(R.string.player_share),
                             onClick = {
-                                val shareUrl = canonicalTrackShareUrl(track.id)
+                                val shareUrl = canonicalTrackShareUrl(track)
                                 if (shareUrl != null) try {
-                                    val safeTitle = track.title.replace(Regex("\\s+"), " ").trim()
-                                    val safeArtist = track.artist.replace(Regex("\\s+"), " ").trim()
+                                    val safeTitle = sanitizeShareText(track.title, maxLength = 120, fallback = "Unknown Title")
+                                    val safeArtist = sanitizeShareText(track.artist, maxLength = 80, fallback = "Unknown Artist")
                                     val shareTemplate = context.getString(R.string.player_share_text, safeTitle, safeArtist, shareUrl)
                                     val sendIntent = Intent(Intent.ACTION_SEND).apply {
                                         putExtra(Intent.EXTRA_TEXT, shareTemplate)

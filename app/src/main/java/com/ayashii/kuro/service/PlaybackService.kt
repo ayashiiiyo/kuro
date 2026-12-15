@@ -16,6 +16,7 @@ import android.os.PowerManager
 import android.util.Log
 import android.util.LruCache
 import androidx.annotation.OptIn
+import androidx.core.app.NotificationCompat
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -65,6 +66,7 @@ import com.ayashii.kuro.data.offline.OfflineMusicManager
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
+import java.security.MessageDigest
 import com.ayashii.kuro.data.remote.HttpClientProvider
 import com.ayashii.kuro.data.remote.MusicRepository
 import com.ayashii.kuro.data.remote.TrustedHosts
@@ -396,6 +398,12 @@ class PlaybackService : MediaSessionService() {
     private var pendingPlayCurrentRequest = false
     private var streamSimpleCache: SimpleCache? = null
     private var pauseTimeoutJob: Job? = null
+    /* Run-3 #38: true after the pause timeout detached the
+       foreground notification while a paused item stays loaded.
+       A forged media-button startForegroundService in that state
+       must re-enter foreground explicitly or the framework kills
+       the process for missing the FGS deadline. */
+    @Volatile private var foregroundNotificationDetached = false
     private var widgetProgressJob: Job? = null
     private var pendingSyncJob: Job? = null
     private var lastSyncMs = 0L
@@ -404,6 +412,12 @@ class PlaybackService : MediaSessionService() {
         getSystemService(Context.POWER_SERVICE) as? PowerManager
     }
     private var queuePersistJob: Job? = null
+    /* Run-3 #22: favorite toggles from trusted controllers are
+       single-flight with one coalesced trailing toggle (see
+       toggleCurrentTrackFavoriteFromNotification). Main-thread only:
+       onCustomCommand is dispatched on the application thread. */
+    private var favoriteToggleJob: Job? = null
+    private var queuedFavoriteToggle: FavoriteToggleRequest? = null
     /* Run-2 #24: serializes a queue persist's commit against the auth
        collector's logout/switch clear, so the two can never interleave
        into a resurrected previous-account queue. */
@@ -465,7 +479,25 @@ class PlaybackService : MediaSessionService() {
         /* While the screen is off or no widget is placed, the progress
            ticker only re-checks this often instead of every second. */
         private const val WIDGET_TICKER_IDLE_RECHECK_MS = 3_000L
+        /* Run-3 #22: minimum spacing between applied favorite
+           toggles, so a trusted controller cannot churn the
+           fav_list JSON rewrite or authenticated like writes. */
+        private const val FAVORITE_TOGGLE_MIN_INTERVAL_MS = 1_000L
     }
+
+    /* Snapshot of one favorite-toggle request, captured on the main
+       thread at command time so a coalesced trailing toggle still
+       applies to the track/session it was requested for. */
+    private class FavoriteToggleRequest(
+        val id: String,
+        val generation: Long?,
+        val fingerprint: String?,
+        val url: String,
+        val title: String,
+        val artist: String,
+        val thumbnailUrl: String,
+        val durationSeconds: Long
+    )
 
     private class PersistedQueue(
         val tracks: List<Track>,
@@ -619,7 +651,10 @@ class PlaybackService : MediaSessionService() {
 
         exoPlayer.addListener(object : Player.Listener {
             override fun onPlayerError(error: PlaybackException) {
-                Log.e(TAG, "ExoPlayer Error: ${error.message}", error)
+                /* Run-3 #37: never log the throwable or its message;
+                   Media3 data-source causes embed the signed stream
+                   URI. The numeric error code is enough to triage. */
+                Log.e(TAG, "ExoPlayer error code=${error.errorCode}")
                 val current = PlayerQueueManager.currentTrack.value
                 /* Only drop the cached stream URL when the URL itself is unusable*/
                 /* (HTTP 403/404/410, expired source). Transient network I/O errors*/
@@ -666,8 +701,9 @@ class PlaybackService : MediaSessionService() {
                                 .setUri(fallbackUrl)
                                 .setMediaMetadata(buildTrackMediaMetadata(fallbackTrack))
                                 .apply {
-                                    streamCustomCacheKey(fallbackTrack.id, fallbackUrl, null)
-                                        ?.let { setCustomCacheKey(it) }
+                                    setCustomCacheKey(
+                                        streamCustomCacheKey(fallbackTrack.id, fallbackUrl, null)
+                                    )
                                 }
                                 .build()
                             exoPlayer.setMediaItem(item, resumePositionMs)
@@ -895,6 +931,52 @@ class PlaybackService : MediaSessionService() {
                         .build()
                 }
 
+                /* Run-3 #39 (defensive): verified against the
+                   Media3 1.3.1 sources that both the Media3 stub
+                   (MediaSessionStub) and the legacy stub
+                   (MediaSessionLegacyStub) gate set/add-media-items
+                   on COMMAND_SET_MEDIA_ITEM /
+                   COMMAND_CHANGE_MEDIA_ITEMS before invoking these
+                   callbacks, and trusted controllers are not granted
+                   either command in onConnect above. Reject non-own
+                   controllers here as well so the transport-only
+                   boundary does not depend on that library-internal
+                   enforcement. A failed future (not an empty list)
+                   leaves the current queue untouched. Own
+                   controllers keep the default behavior exactly. */
+                override fun onAddMediaItems(
+                    mediaSession: MediaSession,
+                    controller: MediaSession.ControllerInfo,
+                    mediaItems: MutableList<MediaItem>
+                ): ListenableFuture<MutableList<MediaItem>> {
+                    if (!isOwnController(controller)) {
+                        return Futures.immediateFailedFuture(
+                            SecurityException("Only Kuro may add media items")
+                        )
+                    }
+                    return super<MediaSession.Callback>.onAddMediaItems(
+                        mediaSession, controller, mediaItems
+                    )
+                }
+
+                @OptIn(UnstableApi::class)
+                override fun onSetMediaItems(
+                    mediaSession: MediaSession,
+                    controller: MediaSession.ControllerInfo,
+                    mediaItems: MutableList<MediaItem>,
+                    startIndex: Int,
+                    startPositionMs: Long
+                ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> {
+                    if (!isOwnController(controller)) {
+                        return Futures.immediateFailedFuture(
+                            SecurityException("Only Kuro may set media items")
+                        )
+                    }
+                    return super<MediaSession.Callback>.onSetMediaItems(
+                        mediaSession, controller, mediaItems, startIndex, startPositionMs
+                    )
+                }
+
                 override fun onCustomCommand(
                     session: MediaSession,
                     controller: MediaSession.ControllerInfo,
@@ -1082,6 +1164,19 @@ class PlaybackService : MediaSessionService() {
         session.setCustomLayout(buildNotificationCustomLayout(isFav, repeatMode))
     }
 
+    /* Run-3 #22: trusted-controller favorite commands are
+       single-flight and coalesced. The first toggle applies
+       immediately (leading edge); toggles arriving while one is
+       applying -- local JSON rewrite plus the authenticated like
+       write -- collapse into at most one trailing toggle, applied
+       no sooner than FAVORITE_TOGGLE_MIN_INTERVAL_MS after the
+       previous one started. A second queued toggle for the same
+       track cancels the queued one (parity), so a rapid burst can
+       never queue unbounded JSON rewrites or remote writes, while
+       an intentional like-then-unlike still lands. The snapshot
+       is captured here on the main thread; the fav_list
+       read-modify-write itself runs on Dispatchers.IO in
+       applyFavoriteToggle, not on the calling thread. */
     private fun toggleCurrentTrackFavoriteFromNotification() {
         val generation = runCatching {
             AuthManager.getInstance().currentAccountGeneration()
@@ -1091,13 +1186,95 @@ class PlaybackService : MediaSessionService() {
         val fingerprint = currentAccountFingerprint()
         val activePlayer = player
         val current = PlayerQueueManager.currentTrack.value
-        val persisted = loadPersistedTrack(this)
         val metadata = activePlayer?.currentMediaItem?.mediaMetadata
+        /* Persisted snapshot only as a fallback, as before, but
+           loaded lazily: the common path has a live track and does
+           not need the extra prefs read/parse per command. */
+        val persisted by lazy { loadPersistedTrack(this) }
         val id = current?.id?.takeIf { it.isNotBlank() }
             ?: activePlayer?.currentMediaItem?.mediaId?.takeIf { it.isNotBlank() }
             ?: persisted?.id
             ?: return
+        val request = FavoriteToggleRequest(
+            id = id,
+            generation = generation,
+            fingerprint = fingerprint,
+            /* Never fall back to localConfiguration.uri here: that
+               is the resolved signed stream URL, which must not be
+               persisted into fav_list. The source watch URL from
+               metadata extras / the persisted track is enough.
+               L2: drop a signed googlevideo URL from any candidate
+               (legacy snapshot/queue included). */
+            url = sanitizedPersistedTrackUrl(
+                current?.url?.takeIf { it.isNotBlank() }
+                    ?: metadata?.extras?.getString(WIDGET_SOURCE_URL_KEY)
+                        ?.takeIf { it.isNotBlank() }
+                    ?: persisted?.url?.takeIf { it.isNotBlank() },
+                id
+            ),
+            title = current?.title?.takeIf { it.isNotBlank() }
+                ?: metadata?.title?.toString()
+                ?: persisted?.title.orEmpty(),
+            artist = current?.artist?.takeIf { it.isNotBlank() }
+                ?: metadata?.artist?.toString()
+                ?: persisted?.artist.orEmpty(),
+            thumbnailUrl = current?.thumbnailUrl?.takeIf { it.isNotBlank() }
+                ?: metadata?.artworkUri?.toString()
+                ?: persisted?.thumbnailUrl.orEmpty(),
+            durationSeconds = current?.durationSeconds?.takeIf { it > 0L }
+                ?: (activePlayer?.duration?.takeIf { it > 0 }?.div(1000L))
+                ?: persisted?.durationSeconds ?: 0L
+        )
 
+        if (favoriteToggleJob?.isActive == true) {
+            queuedFavoriteToggle = if (queuedFavoriteToggle?.id == id) {
+                null
+            } else {
+                request
+            }
+            return
+        }
+        favoriteToggleJob = serviceScope.launch {
+            try {
+                var next: FavoriteToggleRequest? = request
+                while (true) {
+                    val currentRequest = next ?: break
+                    val startedAtMs = android.os.SystemClock.elapsedRealtime()
+                    applyFavoriteToggle(currentRequest)
+                    val pending = queuedFavoriteToggle
+                    queuedFavoriteToggle = null
+                    next = pending
+                    if (pending != null) {
+                        val elapsedMs =
+                            android.os.SystemClock.elapsedRealtime() - startedAtMs
+                        val remainingMs = FAVORITE_TOGGLE_MIN_INTERVAL_MS - elapsedMs
+                        if (remainingMs > 0L) delay(remainingMs)
+                        /* A toggle queued during the spacing delay
+                           coalesces with the pending one the same
+                           way: same track cancels, otherwise the
+                           newest request wins. */
+                        val queuedDuringDelay = queuedFavoriteToggle
+                        queuedFavoriteToggle = null
+                        if (queuedDuringDelay != null) {
+                            next = if (queuedDuringDelay.id == pending.id) {
+                                null
+                            } else {
+                                queuedDuringDelay
+                            }
+                        }
+                    }
+                }
+            } finally {
+                favoriteToggleJob = null
+                queuedFavoriteToggle = null
+            }
+        }
+    }
+
+    private suspend fun applyFavoriteToggle(request: FavoriteToggleRequest) {
+        val id = request.id
+        val generation = request.generation
+        val fingerprint = request.fingerprint
         /* Run-2 residual #30: never read, merge or retag a fav_list
            tagged for a different (or since logged-out) account — the
            same dropStaleFavorites pattern the widget toggle uses. A
@@ -1111,84 +1288,82 @@ class PlaybackService : MediaSessionService() {
            this toggle either lands before the clear (which removes
            it) or sees the new session and writes nothing -- it can
            no longer apply() the previous account's list after the
-           clear, nor delete/retag the next account's list. */
+           clear, nor delete/retag the next account's list.
+           Run-3 #22: the JSON parse/rewrite runs on Dispatchers.IO;
+           a null result means the session changed and nothing was
+           written. */
         val prefs = getSharedPreferences("kuro_favorites", Context.MODE_PRIVATE)
-        val isNowLiked = synchronized(FavoritesStoreLock.lock) {
-            if (!isQueuePersistGenerationCurrent(generation, fingerprint)) return
-            val storedFp = prefs.getString("fav_account_fp", null)?.takeIf { it.isNotBlank() }
-            val array = if (storedFp != null && storedFp != fingerprint) {
-                if (!isQueuePersistGenerationCurrent(generation, fingerprint)) return
-                prefs.edit().remove("fav_list").remove("fav_account_fp").commit()
+        val isNowLiked = withContext(Dispatchers.IO) {
+            synchronized(FavoritesStoreLock.lock) {
+                if (!isQueuePersistGenerationCurrent(generation, fingerprint)) {
+                    return@synchronized null
+                }
+                val storedFp = prefs.getString("fav_account_fp", null)?.takeIf { it.isNotBlank() }
+                val array = if (storedFp != null && storedFp != fingerprint) {
+                    if (!isQueuePersistGenerationCurrent(generation, fingerprint)) {
+                        return@synchronized null
+                    }
+                    prefs.edit().remove("fav_list").remove("fav_account_fp").commit()
+                    invalidateFavoriteIdsCache()
+                    JSONArray()
+                } else {
+                    /* L7: guarded parse; corrupt/over-budget fails
+                       closed to empty instead of overflowing the stack
+                       inside the favorites lock. */
+                    parsePersistedTrackArray(prefs.getString("fav_list", "[]"))
+                        ?: JSONArray()
+                }
+                val match = (0 until array.length()).firstOrNull {
+                    array.optJSONObject(it)?.optString("id") == id
+                }
+                val liked = match == null
+                if (match != null) {
+                    /* L2: carried-over entries are url-sanitized so a
+                       legacy signed googlevideo URL is not re-persisted;
+                       non-object entries drop instead of throwing. */
+                    val next = sanitizedFavoriteEntries(array, excludeIndex = match)
+                    if (!isQueuePersistGenerationCurrent(generation, fingerprint)) {
+                        return@synchronized null
+                    }
+                    prefs.edit().putString("fav_list", next.toString())
+                        .putString("fav_account_fp", fingerprint.orEmpty()).apply()
+                } else {
+                    val newEntry = JSONObject().apply {
+                        put("id", id)
+                        put("url", request.url)
+                        put("title", request.title)
+                        put("artist", request.artist)
+                        put("thumbnailUrl", request.thumbnailUrl)
+                        put("durationSeconds", request.durationSeconds)
+                    }
+                    val next = JSONArray()
+                    next.put(newEntry)
+                    val carried = sanitizedFavoriteEntries(array)
+                    for (index in 0 until carried.length()) {
+                        next.put(carried.getJSONObject(index))
+                    }
+                    if (!isQueuePersistGenerationCurrent(generation, fingerprint)) {
+                        return@synchronized null
+                    }
+                    prefs.edit().putString("fav_list", next.toString())
+                        .putString("fav_account_fp", fingerprint.orEmpty()).apply()
+                }
                 invalidateFavoriteIdsCache()
-                JSONArray()
-            } else {
-                /* L7: guarded parse; corrupt/over-budget fails
-                   closed to empty instead of overflowing the stack
-                   inside the favorites lock. */
-                parsePersistedTrackArray(prefs.getString("fav_list", "[]"))
-                    ?: JSONArray()
+                liked
             }
-            val match = (0 until array.length()).firstOrNull { array.optJSONObject(it)?.optString("id") == id }
-            val liked = match == null
-            if (match != null) {
-                /* L2: carried-over entries are url-sanitized so a
-                   legacy signed googlevideo URL is not re-persisted;
-                   non-object entries drop instead of throwing. */
-                val next = sanitizedFavoriteEntries(array, excludeIndex = match)
-                if (!isQueuePersistGenerationCurrent(generation, fingerprint)) return
-                prefs.edit().putString("fav_list", next.toString())
-                    .putString("fav_account_fp", fingerprint.orEmpty()).apply()
-            } else {
-                val newEntry = JSONObject().apply {
-                    put("id", id)
-                    /* Never fall back to localConfiguration.uri here: that
-                       is the resolved signed stream URL, which must not be
-                       persisted into fav_list. The source watch URL from
-                       metadata extras / the persisted track is enough. */
-                    /* L2: drop a signed googlevideo URL from any
-                       candidate (legacy snapshot/queue included). */
-                    put("url", sanitizedPersistedTrackUrl(
-                        current?.url?.takeIf { it.isNotBlank() }
-                            ?: metadata?.extras?.getString(WIDGET_SOURCE_URL_KEY)
-                                ?.takeIf { it.isNotBlank() }
-                            ?: persisted?.url?.takeIf { it.isNotBlank() },
-                        id
-                    ))
-                    put("title", current?.title?.takeIf { it.isNotBlank() }
-                        ?: metadata?.title?.toString()
-                        ?: persisted?.title.orEmpty())
-                    put("artist", current?.artist?.takeIf { it.isNotBlank() }
-                        ?: metadata?.artist?.toString()
-                        ?: persisted?.artist.orEmpty())
-                    put("thumbnailUrl", current?.thumbnailUrl?.takeIf { it.isNotBlank() }
-                        ?: metadata?.artworkUri?.toString()
-                        ?: persisted?.thumbnailUrl.orEmpty())
-                    put("durationSeconds", current?.durationSeconds?.takeIf { it > 0L }
-                        ?: (activePlayer?.duration?.takeIf { it > 0 }?.div(1000L))
-                        ?: persisted?.durationSeconds ?: 0L)
-                }
-                val next = JSONArray()
-                next.put(newEntry)
-                val carried = sanitizedFavoriteEntries(array)
-                for (index in 0 until carried.length()) {
-                    next.put(carried.getJSONObject(index))
-                }
-                if (!isQueuePersistGenerationCurrent(generation, fingerprint)) return
-                prefs.edit().putString("fav_list", next.toString())
-                    .putString("fav_account_fp", fingerprint.orEmpty()).apply()
-            }
-            invalidateFavoriteIdsCache()
-            liked
-        }
+        } ?: return
 
+        val current = PlayerQueueManager.currentTrack.value
         if (current != null && current.id == id) {
             PlayerQueueManager.updateCurrentTrack(current.copy(isFavorite = isNowLiked))
         }
         sendBroadcast(Intent(WIDGET_FAVORITES_CHANGED).setPackage(packageName))
+        updateNotificationCustomLayout()
         syncNotificationAndWidgets()
-        serviceScope.launch(Dispatchers.IO) {
-            repository.setTrackLikeStatus(id, isLiked = isNowLiked, expectedGeneration = generation)
-        }
+        /* Awaited (it switches to IO itself) so the coalescing
+           window covers the authenticated write: the next applied
+           toggle cannot race this one server-side. */
+        repository.setTrackLikeStatus(id, isLiked = isNowLiked, expectedGeneration = generation)
     }
 
     private fun currentAccountFingerprint(): String? = runCatching {
@@ -1307,19 +1482,29 @@ class PlaybackService : MediaSessionService() {
        key is the signed stream URL, which changes every session, so
        cached spans almost never hit across restarts. The key must
        still identify the exact byte stream: track id + itag (the
-       format/bitrate selector inside the signed URL) + mime. Without
-       an itag we cannot prove two resolves are the same format, so
-       return null and keep the default URL key rather than risk
-       mixing spans from different encodings under one key. */
-    private fun streamCustomCacheKey(trackId: String, streamUrl: String, mimeType: String?): String? {
-        if (trackId.isBlank()) return null
+       format/bitrate selector inside the signed URL) + mime.
+       Run-3 #23: without a numeric itag we cannot prove two
+       resolves are the same format, so fall back to a SHA-256 hash
+       bound to track id + the exact URL + mime instead of
+       returning null -- a null key made SimpleCache persist the
+       full signed URL as its index key. The hash keeps spans from
+       different encodings apart and stores nothing sensitive; it
+       simply will not hit across sessions, exactly like the old
+       default URL key. This function therefore never returns
+       null, so no caller can fall back to the signed URL key. */
+    private fun streamCustomCacheKey(trackId: String, streamUrl: String, mimeType: String?): String {
         val itag = runCatching { Uri.parse(streamUrl).getQueryParameter("itag") }
             .getOrNull()
             ?.takeIf { it.isNotBlank() && it.all(Char::isDigit) }
-            ?: return null
-        val safeTrackId = trackId.replace(Regex("[^A-Za-z0-9_-]"), "_")
-        val safeMime = mimeType.orEmpty().replace(Regex("[^A-Za-z0-9/_+.-]"), "_")
-        return "kuro-stream:$safeTrackId:$itag:$safeMime"
+        if (itag != null && trackId.isNotBlank()) {
+            val safeTrackId = trackId.replace(Regex("[^A-Za-z0-9_-]"), "_")
+            val safeMime = mimeType.orEmpty().replace(Regex("[^A-Za-z0-9/_+.-]"), "_")
+            return "kuro-stream:$safeTrackId:$itag:$safeMime"
+        }
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest("$trackId\n$streamUrl\n${mimeType.orEmpty()}".toByteArray(Charsets.UTF_8))
+        val hex = digest.joinToString("") { byte -> "%02x".format(byte.toInt() and 0xFF) }
+        return "kuro-stream-hash:$hex"
     }
 
     private fun buildTrackMediaMetadata(track: Track): MediaMetadata {
@@ -1355,6 +1540,7 @@ class PlaybackService : MediaSessionService() {
                         @Suppress("DEPRECATION")
                         stopForeground(false)
                     }
+                    foregroundNotificationDetached = true
                 }
                 pauseTimeoutJob = job
                 /* Release the slot when this job finishes so a later pause can*/
@@ -1368,6 +1554,9 @@ class PlaybackService : MediaSessionService() {
         } else {
             pauseTimeoutJob?.cancel()
             pauseTimeoutJob = null
+            /* Playing again: Media3's notification provider puts
+               the service back in foreground. */
+            foregroundNotificationDetached = false
         }
     }
 
@@ -1673,8 +1862,9 @@ class PlaybackService : MediaSessionService() {
                     builder.setMimeType(resolved.mimeType)
                 }
                 if (offlineUri == null) {
-                    streamCustomCacheKey(updatedTrack.id, resolved.url, resolved.mimeType)
-                        ?.let { builder.setCustomCacheKey(it) }
+                    builder.setCustomCacheKey(
+                        streamCustomCacheKey(updatedTrack.id, resolved.url, resolved.mimeType)
+                    )
                 }
 
                 player?.run {
@@ -1749,7 +1939,9 @@ class PlaybackService : MediaSessionService() {
                 }
                 }
             } catch (e: Exception) {
-                Log.e(TAG, "Error playing track: ${e.message}", e)
+                /* Run-3 #37: class only; messages/throwables on the
+                   playback path can embed the signed stream URI. */
+                Log.e(TAG, "Error playing track: ${e.javaClass.simpleName}")
             } finally {
                 runCatching { if (playLock?.isHeld == true) playLock.release() }
             }
@@ -1812,8 +2004,9 @@ class PlaybackService : MediaSessionService() {
                     builder.setMimeType(resolved.mimeType)
                 }
                 if (offlineAudio == null) {
-                    streamCustomCacheKey(track.id, resolved.url, resolved.mimeType)
-                        ?.let { builder.setCustomCacheKey(it) }
+                    builder.setCustomCacheKey(
+                        streamCustomCacheKey(track.id, resolved.url, resolved.mimeType)
+                    )
                 }
 
                 player?.run {
@@ -2047,6 +2240,50 @@ class PlaybackService : MediaSessionService() {
            platform media session as a trusted controller, not as a
            start-service intent, so they keep working. */
         if (intent?.action == Intent.ACTION_MEDIA_BUTTON) {
+            /* Run-3 #38: a dropped intent must not leave an
+               unsatisfied startForegroundService requirement
+               behind (framework timeout kills/crashes the process).
+               Nothing loaded and no resolve/restore in flight:
+               stop for this start id. Paused/ended with the
+               foreground notification detached by the pause
+               timeout: re-enter foreground with a minimal
+               notification on the same id/channel (Media3 will
+               replace it on the next state sync) and re-arm the
+               pause timeout, preserving the loaded session.
+               Actively playing/buffering or work in flight is
+               already (or about to be) foreground via Media3. */
+            val activePlayer = player
+            val workInFlight = servicePlayJob?.isActive == true ||
+                restoringSessionGuard.get() ||
+                pendingPlayCurrentRequest
+            val nothingToProtect = !workInFlight &&
+                (activePlayer == null ||
+                    activePlayer.mediaItemCount == 0 ||
+                    (activePlayer.playbackState == Player.STATE_IDLE &&
+                        !activePlayer.playWhenReady))
+            if (nothingToProtect) {
+                stopSelf(startId)
+                return START_NOT_STICKY
+            }
+            val pausedNotForeground = !workInFlight && activePlayer != null &&
+                (foregroundNotificationDetached ||
+                    !activePlayer.playWhenReady ||
+                    activePlayer.playbackState == Player.STATE_ENDED ||
+                    activePlayer.playbackState == Player.STATE_IDLE)
+            if (pausedNotForeground) {
+                val title = PlayerQueueManager.currentTrack.value?.title
+                    ?.takeIf { it.isNotBlank() }
+                    ?: getString(R.string.app_name)
+                val notification = NotificationCompat.Builder(this, CHANNEL_ID)
+                    .setSmallIcon(R.drawable.ic_notification)
+                    .setContentTitle(title)
+                    .setOngoing(true)
+                    .setPriority(NotificationCompat.PRIORITY_LOW)
+                    .build()
+                startForeground(NOTIFICATION_ID, notification)
+                foregroundNotificationDetached = false
+                updatePauseTimeout(activePlayer)
+            }
             return START_STICKY
         }
         super.onStartCommand(intent, flags, startId)

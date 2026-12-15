@@ -80,62 +80,19 @@ import com.ayashii.kuro.ui.theme.dominantGradientBackground
 import com.ayashii.kuro.ui.theme.rememberDynamicDominantColor
 import com.ayashii.kuro.viewmodel.MusicViewModel
 
-/* Share text/URL are built only from validated ids: a remote title or id
-   must not inject newlines, extra links, or query parameters into the
-   message sent under the user's identity. */
-private val SHARE_PLAYLIST_ID_REGEX = Regex("^[A-Za-z0-9_-]{2,128}$")
-private val SHARE_VIDEO_ID_REGEX = Regex("^[A-Za-z0-9_-]{6,20}$")
-
-private fun playlistShareUrl(details: PlaylistBrowseDetails): String? {
-    val shareId = details.playlistId
-        ?: details.browseId?.takeIf { it.startsWith("VL") }?.removePrefix("VL")
-    if (!shareId.isNullOrBlank() && SHARE_PLAYLIST_ID_REGEX.matches(shareId)) {
-        return "https://music.youtube.com/playlist?list=$shareId"
-    }
-    val firstTrackId = details.tracks.firstOrNull()?.id
-    return firstTrackId?.takeIf { SHARE_VIDEO_ID_REGEX.matches(it) }
-        ?.let { "https://www.youtube.com/watch?v=$it" }
-}
-
-/* The sheet ellipsizes the remote title, so anything past the visible part
-   must not ride along in shared text: cap it short, strip embedded links
-   (scheme, www., or bare domain), and remove bidi/control/zero-width
-   characters that could disguise the real content (audit run-2 #57).
-   Only the shared text is sanitized; the displayed title is untouched. */
-private const val MAX_SHARE_TITLE_LENGTH = 100
-
-private val SHARE_EMBEDDED_LINK_REGEX = Regex(
-    """(?i)(?:\b(?:https?|ftp)://\S+|\bmailto:\S+|\bwww\.\S+""" +
-        """|\b(?:[a-z0-9-]+\.)+(?:com|net|org|io|co|me|ly|gg|xyz|top|info|site|online|click|link|app|dev|id|tv|cc|biz|pro|vip|live|store|tech|club|work|life|world|today|zip|mov|be|gl|sh|to|ru|cn|tk|ml|ga|cf|gq|pw|ws|social|media|chat|video|music|tube|stream|download|free|win|lol|ninja|rocks)(?:/\S*)?)"""
-)
-
-private fun sanitizeShareTitle(rawTitle: String): String {
-    val withoutControls = buildString(rawTitle.length) {
-        for (ch in rawTitle) {
-            when {
-                ch == '\n' || ch == '\r' || ch == '\t' -> append(' ')
-                ch.isISOControl() ||
-                    ch in '\u200B'..'\u200F' ||
-                    ch in '\u202A'..'\u202E' ||
-                    ch in '\u2060'..'\u2069' ||
-                    ch == '\u061C' ||
-                    ch == '\uFEFF' -> Unit
-                else -> append(ch)
-            }
-        }
-    }
-    val withoutLinks = SHARE_EMBEDDED_LINK_REGEX.replace(withoutControls, " ")
-    val collapsed = withoutLinks.replace(Regex("\\s+"), " ").trim()
-    var capped = collapsed.take(MAX_SHARE_TITLE_LENGTH).trim()
-    if (capped.lastOrNull()?.isHighSurrogate() == true) {
-        capped = capped.dropLast(1).trim()
-    }
-    return capped.ifBlank { "Playlist" }
-}
+/* Share text/URL are built only from validated ids and sanitized text
+   (ShareTextSanitizer, run-3 #25): a remote title or id must not inject
+   extra links or query parameters into the message sent under the
+   user's identity. */
+private fun playlistShareUrl(details: PlaylistBrowseDetails): String? =
+    canonicalPlaylistShareUrl(details.playlistId)
+        ?: details.browseId?.takeIf { it.startsWith("VL") }
+            ?.let { canonicalPlaylistShareUrl(it) }
+        ?: canonicalVideoShareUrl(details.tracks.firstOrNull()?.id)
 
 private fun sharePlaylist(context: Context, details: PlaylistBrowseDetails) {
     val shareUrl = playlistShareUrl(details) ?: return
-    val safeTitle = sanitizeShareTitle(details.title)
+    val safeTitle = sanitizeShareText(details.title, maxLength = 100, fallback = "Playlist")
     runCatching {
         val sendIntent = Intent(Intent.ACTION_SEND).apply {
             putExtra(Intent.EXTRA_TEXT, "$safeTitle - $shareUrl")

@@ -185,8 +185,15 @@ fun TrackOptionsBottomSheet(
                 title = stringResource(R.string.player_share),
                 onClick = {
                     onDismiss()
-                    try {
-                        val shareTemplate = context.getString(R.string.player_share_text, track.title, track.artist, track.url)
+                    /* Run-3 #44: never share the raw remote title/artist
+                       or stored track.url; rebuild the link from a
+                       validated id and sanitize the text, exactly like
+                       FullPlayerSheet. No valid id, no share. */
+                    val shareUrl = canonicalTrackShareUrl(track)
+                    if (shareUrl != null) try {
+                        val safeTitle = sanitizeShareText(track.title, maxLength = 120, fallback = "Unknown Title")
+                        val safeArtist = sanitizeShareText(track.artist, maxLength = 80, fallback = "Unknown Artist")
+                        val shareTemplate = context.getString(R.string.player_share_text, safeTitle, safeArtist, shareUrl)
                         val sendIntent = Intent(Intent.ACTION_SEND).apply {
                             putExtra(Intent.EXTRA_TEXT, shareTemplate)
                             type = "text/plain"

@@ -173,8 +173,8 @@ fun QueueBottomSheet(
                     val lazyListState = rememberLazyListState()
 
                     /* ── Drag reorder (reorderable 3.1.0) ────────────────────────────*/
-                    /* Upcoming segment rebuilt reactively with stable keys (track.id +*/
-                    /* "#n" suffix per duplicate) so rows are reused across*/
+                    /* Upcoming segment rebuilt reactively with stable keys*/
+                    /* ("track:<id>#<n>", run-3 #43) so rows are reused across*/
                     /* reorders/removals and item animations are preserved.*/
                     /* LANE-B: remember keys omit drag state — onMove below reorders the*/
                     /* LOCAL dragOrder buffer, and the ViewModel commit happens ONCE in*/
@@ -366,7 +366,15 @@ private fun buildUpcoming(
         UpcomingEntry(
             queueIndex = qIdx,
             track = t,
-            key = if (n == 1) t.id else "${t.id}#$n",
+            /* Run-3 #43: every key is namespaced and suffixed, including
+               the first occurrence. A raw id could equal a static header
+               key ("up_next_header") or another entry's suffixed key
+               (ids ["x", "x", "x#2"] -> x, x#2, x#2) and crash the
+               LazyColumn with a duplicate key. "track:<id>#<n>" is
+               injective: the last '#' splits off the occurrence number,
+               so no id, however crafted, can collide with a header key
+               or another entry. */
+            key = "track:${t.id}#$n",
             segmentPos = pos
         )
     }
