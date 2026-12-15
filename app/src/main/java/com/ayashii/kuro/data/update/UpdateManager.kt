@@ -16,6 +16,7 @@ import androidx.core.content.FileProvider
 import com.ayashii.kuro.BuildConfig
 import com.ayashii.kuro.R
 import com.ayashii.kuro.data.JsonGuard
+import com.ayashii.kuro.data.remote.hasStrictHttpsShape
 import com.ayashii.kuro.data.remote.readStringCapped
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -25,6 +26,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
@@ -51,6 +53,19 @@ data class UpdateDownloadState(
 class UpdateManager private constructor(private val context: Context) {
 
     private val httpClient = com.ayashii.kuro.data.remote.HttpClientProvider.baseClient
+
+    /* Run-3 #18/#19: the update check must not follow redirects to
+       arbitrary cleartext/private hosts and must have a total deadline
+       so a slow-drip endpoint cannot hold the call indefinitely.
+       Redirects are followed manually in fetchReleaseJson, staying on
+       strict-https api.github.com only. */
+    private val updateCheckClient: OkHttpClient by lazy {
+        httpClient.newBuilder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .callTimeout(30, TimeUnit.SECONDS)
+            .build()
+    }
 
     private val downloadScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val _downloadState = MutableStateFlow(UpdateDownloadState())
@@ -151,25 +166,7 @@ class UpdateManager private constructor(private val context: Context) {
         }
 
         try {
-            val request = Request.Builder()
-                .url(GITHUB_RELEASES_API_URL)
-                .header("Accept", "application/vnd.github+json")
-                .header("User-Agent", "Kuro-Android-App")
-                .build()
-
-            val response = httpClient.newCall(request).execute()
-            if (!response.isSuccessful) {
-                Log.w(TAG, "GitHub API returned ${response.code}")
-                response.close()
-                recordCheckFailure(prefs, now)
-                return@withContext null
-            }
-
-            val bodyString = try {
-                response.body.readStringCapped(MAX_RELEASE_JSON_BYTES)
-            } finally {
-                response.close()
-            } ?: run {
+            val bodyString = fetchReleaseJson() ?: run {
                 recordCheckFailure(prefs, now)
                 return@withContext null
             }
@@ -187,7 +184,7 @@ class UpdateManager private constructor(private val context: Context) {
             val tagName = json.optString("tag_name", "").trim().removePrefix("v").removePrefix("V").trim()
             val releaseNotes = json.optString("body", "").trim()
 
-            if (tagName.isBlank()) {
+            if (!isValidVersionTag(tagName)) {
                 recordCheckFailure(prefs, now)
                 return@withContext null
             }
@@ -323,7 +320,8 @@ class UpdateManager private constructor(private val context: Context) {
             ?: return null
         val apkName = prefs.getString(KEY_CACHED_APK_NAME, null)?.takeIf { it.isNotBlank() }
             ?: return null
-        if (!isNewerVersion(BuildConfig.VERSION_NAME, version) ||
+        if (!isValidVersionTag(version) ||
+            !isNewerVersion(BuildConfig.VERSION_NAME, version) ||
             !isTrustedUpdateDownloadUrl(url) ||
             !isSafeApkFileName(apkName)
         ) {
@@ -338,6 +336,48 @@ class UpdateManager private constructor(private val context: Context) {
             apkSizeBytes = prefs.getLong(KEY_CACHED_APK_SIZE, 0L).takeIf { it > 0L }
         )
     }
+
+
+    /* Fetches the latest-release JSON, manually following at most 3
+       redirects that stay on strict-https api.github.com (run-3 #18).
+       The derived client carries a 30s total callTimeout (run-3 #19),
+       so slow-drip bodies cannot hold the check open. */
+    private fun fetchReleaseJson(): String? {
+        var url = GITHUB_RELEASES_API_URL
+        var hops = 0
+        while (true) {
+            val request = Request.Builder()
+                .url(url)
+                .header("Accept", "application/vnd.github+json")
+                .header("User-Agent", "Kuro-Android-App")
+                .build()
+            updateCheckClient.newCall(request).execute().use { response ->
+                if (response.code in 301..308) {
+                    val location = response.header("Location") ?: return null
+                    if (++hops > 3) return null
+                    val next = response.request.url.resolve(location) ?: return null
+                    if (!next.hasStrictHttpsShape() || next.host != "api.github.com") {
+                        Log.w(TAG, "Refusing update-check redirect to ${next.host}")
+                        return null
+                    }
+                    url = next.toString()
+                    return@use
+                }
+                if (!response.isSuccessful) {
+                    Log.w(TAG, "GitHub API returned ${response.code}")
+                    return null
+                }
+                return response.body.readStringCapped(MAX_RELEASE_JSON_BYTES)
+            }
+        }
+    }
+
+    /* Run-3 #20: the release tag is cached in prefs and shown in the
+       dialog/notification, so bound its length and charset before it
+       is stored or displayed. Real Kuro tags are plain semver. */
+    private fun isValidVersionTag(tag: String): Boolean =
+        tag.length in 1..32 &&
+            tag.matches(Regex("""\d{1,6}(\.\d{1,6}){0,3}([-+][0-9A-Za-z.-]{1,16})?"""))
 
     private fun cleanReleaseNotes(raw: String): String {
         return raw.lines()
@@ -495,32 +535,32 @@ class UpdateManager private constructor(private val context: Context) {
        on one of GitHub's own asset hosts; the APK is additionally
        package/signer/version verified before install regardless. */
     private fun isTrustedUpdateRedirectUrl(url: String): Boolean {
-        return try {
-            val uri = Uri.parse(url)
-            uri.scheme?.lowercase() == "https" &&
-                uri.port == -1 &&
-                uri.userInfo.isNullOrEmpty() &&
-                uri.host?.lowercase() in setOf(
-                    "github.com",
-                    "objects.githubusercontent.com",
-                    "release-assets.githubusercontent.com"
-                )
-        } catch (_: Exception) {
-            false
-        }
+        val parsed = url.toHttpUrlOrNull() ?: return false
+        return parsed.hasStrictHttpsShape() &&
+            parsed.host in setOf(
+                "github.com",
+                "objects.githubusercontent.com",
+                "release-assets.githubusercontent.com"
+            )
     }
 
     /* The download URL comes from the GitHub API response; only the
-       project's own release assets over https may be downloaded. */
+       project's own release assets over https may be downloaded.
+       Run-3 #21: parse canonically with OkHttp so dot-segments cannot
+       escape the owner/repo prefix, and require the strict https
+       shape (443, no userinfo) plus the exact canonical path-segment
+       prefix. Encoded dots are rejected outright. */
     private fun isTrustedUpdateDownloadUrl(url: String): Boolean {
-        return try {
-            val uri = Uri.parse(url)
-            uri.scheme?.lowercase() == "https" &&
-                uri.host?.lowercase() == "github.com" &&
-                uri.path?.startsWith("/ayashiiiyo/kuro/releases/download/") == true
-        } catch (_: Exception) {
-            false
-        }
+        if (url.contains("%2e", ignoreCase = true)) return false
+        val parsed = url.toHttpUrlOrNull() ?: return false
+        if (!parsed.hasStrictHttpsShape() || parsed.host != "github.com") return false
+        val segments = parsed.encodedPathSegments
+        return segments.size > 4 &&
+            segments[0] == "ayashiiiyo" &&
+            segments[1] == "kuro" &&
+            segments[2] == "releases" &&
+            segments[3] == "download" &&
+            segments[4].isNotEmpty()
     }
 
     /* Asset names become a file name in the downloads directory; reject

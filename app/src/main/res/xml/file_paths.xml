@@ -3,18 +3,11 @@
     <!-- Verified update APKs are staged in app-private storage
          (filesDir/updates) before any install intent is built, so the
          file a pending install notification points at cannot be swapped
-         by another app. -->
+         by another app. Run-3 #49: the legacy external-files-path entry
+         is removed, so a stale install notification from an older
+         version can no longer resolve an APK in externally writable
+         storage; the user simply re-checks for the update. -->
     <files-path
         name="internal_updates"
         path="updates/" />
-    <!-- DownloadManager can only write the app-specific external dir;
-         the download is verified, copied to internal_updates, and the
-         external copy deleted. This entry only lets install
-         notifications created by older versions still resolve. The
-         legacy public Download (external-path) entry is gone: it
-         exposed the whole shared directory, where any app could plant
-         or swap an APK at a predictable path. -->
-    <external-files-path
-        name="external_updates"
-        path="Download/" />
 </paths>
