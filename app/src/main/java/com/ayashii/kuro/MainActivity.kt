@@ -104,7 +104,7 @@ import com.ayashii.kuro.data.update.UpdateManager
 import com.ayashii.kuro.ui.components.FullPlayerSheet
 import com.ayashii.kuro.ui.components.MiniPlayer
 import com.ayashii.kuro.ui.components.UpdateDialog
-import com.ayashii.kuro.ui.components.rememberPlaybackProgressRatio
+import com.ayashii.kuro.ui.components.rememberPlaybackProgressRatioState
 import com.ayashii.kuro.ui.motion.KuroFlowEngine
 import com.ayashii.kuro.ui.motion.KuroFlowEngine.kuroFlowPagerTransition
 import com.ayashii.kuro.ui.motion.KuroMotion as FlowMotion
@@ -690,6 +690,7 @@ fun MainAppScreen(viewModel: MusicViewModel, onPageChanged: (Int) -> Unit = {}) 
                             onShuffleClick = { viewModel.toggleShuffle() },
                             onRepeatClick = { viewModel.toggleRepeat() },
                             onFavoriteClick = { viewModel.toggleFavorite(track) },
+                            onDislikeClick = { viewModel.dislikeAndSkip(track) },
                             onDismiss = { viewModel.expandPlayer(false) }
                         )
                     }
@@ -805,19 +806,15 @@ fun MiniPlayerContainer(
     animatedVisibilityScope: AnimatedVisibilityScope? = null,
     modifier: Modifier = Modifier
 ) {
-    /* Position State is read ONLY inside the leaf (rememberPlaybackProgressRatio):*/
-    /* recomposition on every playback tick is confined to the progress bar, not*/
-    /* this container that hosts the hero sharedBounds morph surface.*/
-    val progress = rememberPlaybackProgressRatio(
-        viewModel = viewModel,
-        fallbackProgress = viewModel.getProgress()
-    )
+    /* Progress ratio stays a State end to end and is read only in the
+       MiniPlayer progress bar's drawBehind: the playback tick invalidates
+       that draw, never this container or the hero morph surface. */
+    val progressState = rememberPlaybackProgressRatioState(viewModel)
     MiniPlayer(
         track = track,
         isPlaying = isPlaying,
         isLoading = isLoading,
-        progressProvider = { viewModel.getProgress() },
-        progress = progress,
+        progressState = progressState,
         onPlayPauseClick = { viewModel.togglePlayPause() },
         onSkipNextClick = { viewModel.skipNext() },
         onSkipPreviousClick = { viewModel.skipPrevious() },

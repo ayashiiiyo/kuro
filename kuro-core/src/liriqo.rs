@@ -1,5 +1,6 @@
 use serde::de::{self, IgnoredAny, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
+use std::borrow::Cow;
 use std::fmt;
 use std::marker::PhantomData;
 
@@ -732,7 +733,14 @@ pub fn pack_lyrics(lyrics: &NormalizedLyrics) -> String {
             out.push_str(&end_ms.to_string());
         }
         out.push('\x1F');
-        let clean_txt = line.text.replace(['\x1F', '\n', '\r'], " ");
+        /* Contains-check first: clean lines are borrowed instead of
+           copied by replace(); dirty lines go through the exact
+           same replace, so output is byte-identical either way. */
+        let clean_txt: Cow<str> = if line.text.contains(['\x1F', '\n', '\r']) {
+            Cow::Owned(line.text.replace(['\x1F', '\n', '\r'], " "))
+        } else {
+            Cow::Borrowed(&line.text)
+        };
         out.push_str(&clean_txt);
     }
     out

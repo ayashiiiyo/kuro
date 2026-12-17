@@ -72,6 +72,10 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
            the longer gap after a successful sync. */
         const val SYNC_MIN_START_INTERVAL_MS = 10_000L
         const val SYNC_SUCCESS_THROTTLE_MS = 45_000L
+        /* Genre/mood chip results stay fresh 5 min, matching the
+           repository shelves TTL; pull-to-refresh invalidates them. */
+        const val GENRE_CACHE_TTL_MS = 5 * 60 * 1000L
+        const val GENRE_CACHE_MAX_ENTRIES = 8
     }
 
     /* Pass the application so the repository can run
@@ -712,6 +716,57 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     private var lyricsJob: Job? = null
     private var searchJob: Job? = null
     private var genreJob: Job? = null
+
+    /* Per-chip genre/mood result cache: switching chips and back
+       within the TTL republishes the exact sections/tracks instead
+       of refetching and re-flattening them. Keyed by account
+       generation + language + chip, so an account or language
+       change can never be served the previous entry; refreshHome
+       (pull-to-refresh) and clearAccountScopedState clear it
+       outright. Only non-empty results are stored, so a failed
+       fetch stays retryable. Accessed from the main thread only
+       (loadGenreTracks/refreshHome/clear and the viewModelScope
+       genre job all run there), hence no synchronization. */
+    private class GenreCacheEntry(
+        val sections: List<HomeSection>,
+        val tracks: List<Track>,
+        val storedAtMs: Long
+    )
+
+    private val genreCache = LinkedHashMap<String, GenreCacheEntry>()
+
+    private fun genreCacheKey(genre: String, accountGeneration: Long): String =
+        "$accountGeneration|${settingsManager.language.value}|$genre"
+
+    private fun putGenreCache(
+        key: String,
+        sections: List<HomeSection>,
+        tracks: List<Track>
+    ) {
+        if (sections.isEmpty() && tracks.isEmpty()) return
+        genreCache.remove(key)
+        genreCache[key] = GenreCacheEntry(
+            sections = sections,
+            tracks = tracks,
+            storedAtMs = System.currentTimeMillis()
+        )
+        while (genreCache.size > GENRE_CACHE_MAX_ENTRIES) {
+            genreCache.remove(genreCache.keys.first())
+        }
+    }
+
+    /* Distinct/flatten a genre shelf list off the main thread. The
+       flat track list is built from the original shelves (not the
+       title-deduped sections), exactly as the inline code did. */
+    private suspend fun genreShelvesResult(
+        shelves: List<HomeSection>
+    ): Pair<List<HomeSection>, List<Track>> = withContext(Dispatchers.Default) {
+        shelves.distinctBy { it.title.trim().lowercase() } to
+            shelves.flatMap { it.tracks }
+                .filter { !it.isCollection && !it.isArtistProfile }
+                .distinctBy { it.id }
+    }
+
     private var radioJob: Job? = null
     private var browseDetailsJob: Job? = null
     private var commentsJob: Job? = null
@@ -1306,6 +1361,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         pendingUiFetchForceLyrics = false
         _suggestions.value = emptyList()
         _searchResults.value = emptyList()
+        genreCache.clear()
         _genreTracks.value = emptyList()
         _genreSections.value = emptyList()
         _relatedTracks.value = emptyList()
@@ -1952,6 +2008,11 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     fun refreshHome() {
         if (_isRefreshingHome.value) return
+        /* Pull-to-refresh is the user's explicit freshness signal:
+           cached genre/mood chip results go too, so the next chip
+           tap re-derives its result instead of serving the
+           pre-refresh entry (repository caches keep their own TTL). */
+        genreCache.clear()
         homeLoadGeneration += 1
         val generation = homeLoadGeneration
         val accountGeneration = currentAccountGeneration()
@@ -1989,18 +2050,27 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 ) return@launch
 
                 if (ytmShelves.isNotEmpty() || freshRadio.isNotEmpty()) {
-                    val personalized = personalizeHomeShelves(
-                        shelves = ytmShelves,
-                        rotateTop = true,
-                        freshQuickPickTracks = freshRadio,
-                        seedTrack = seed,
-                        refreshToken = token
-                    )
+                    /* Personalize + flatten off the main thread, like
+                       loadTrending already does: the shelf assembly
+                       walks every track several times and used to run
+                       on Main during pull-to-refresh. */
+                    val (personalized, personalizedTracks) =
+                        withContext(Dispatchers.Default) {
+                            val assembled = personalizeHomeShelves(
+                                shelves = ytmShelves,
+                                rotateTop = true,
+                                freshQuickPickTracks = freshRadio,
+                                seedTrack = seed,
+                                refreshToken = token
+                            )
+                            assembled to assembled.flatMap { it.tracks }
+                                .distinctBy { it.id }
+                        }
                     if (generation == homeLoadGeneration &&
                         isCurrentAccountGeneration(accountGeneration)
                     ) {
                         _homeSections.value = personalized
-                        _trendingTracks.value = personalized.flatMap { it.tracks }.distinctBy { it.id }
+                        _trendingTracks.value = personalizedTracks
                     }
                 } else {
                     val fallback = repository.getTrendingTracks()
@@ -2293,23 +2363,37 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             _isLoadingGenre.value = false
             return
         }
+        val accountGeneration = currentAccountGeneration()
+        val cacheKey = genreCacheKey(genre, accountGeneration)
+        genreCache[cacheKey]?.let { entry ->
+            if (System.currentTimeMillis() - entry.storedAtMs <
+                GENRE_CACHE_TTL_MS
+            ) {
+                /* Fresh chip result: publish synchronously, no clear
+                   flash, no loading state, no fetch. */
+                _genreSections.value = entry.sections
+                _genreTracks.value = entry.tracks
+                _isLoadingGenre.value = false
+                return
+            }
+            genreCache.remove(cacheKey)
+        }
         /* Clear the previous genre/mood results up front so switching moods never*/
         /* shows stale tracks under the new header while the fetch is in flight.*/
         _genreTracks.value = emptyList()
         _genreSections.value = emptyList()
         _isLoadingGenre.value = true
-        val accountGeneration = currentAccountGeneration()
         genreJob = viewModelScope.launch {
             _isLoadingGenre.value = true
             try {
                 if (genre.startsWith("FEmusic_")) {
                     val exploreShelves = repository.getExploreShelves(genre)
                     if (!isCurrentAccountGeneration(accountGeneration)) return@launch
-                    _genreSections.value = exploreShelves.distinctBy { it.title.trim().lowercase() }
-                    val flat = exploreShelves.flatMap { it.tracks }
-                        .filter { !it.isCollection && !it.isArtistProfile }
-                        .distinctBy { it.id }
+                    val (sections, flat) = genreShelvesResult(exploreShelves)
+                    if (!isCurrentAccountGeneration(accountGeneration)) return@launch
+                    _genreSections.value = sections
                     _genreTracks.value = flat
+                    putGenreCache(cacheKey, sections, flat)
                     return@launch
                 }
 
@@ -2322,10 +2406,11 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                     val moodShelves = repository.getHomeShelves(forceRefresh = true, filterParams = matchedToken)
                     if (!isCurrentAccountGeneration(accountGeneration)) return@launch
                     if (moodShelves.isNotEmpty()) {
-                        _genreSections.value = moodShelves.distinctBy { it.title.trim().lowercase() }
-                        _genreTracks.value = moodShelves.flatMap { it.tracks }
-                            .filter { !it.isCollection && !it.isArtistProfile }
-                            .distinctBy { it.id }
+                        val (sections, flat) = genreShelvesResult(moodShelves)
+                        if (!isCurrentAccountGeneration(accountGeneration)) return@launch
+                        _genreSections.value = sections
+                        _genreTracks.value = flat
+                        putGenreCache(cacheKey, sections, flat)
                         return@launch
                     }
                 }
@@ -2339,35 +2424,42 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                     emptyList()
                 }
                 if (!isCurrentAccountGeneration(accountGeneration)) return@launch
-                val combined = ArrayList<Track>(results.size + ytmRadio.size)
-                /* Precomputed dedup keys (efficiency #7): normalize once
-                   per track instead of 4 JNI title cleans per comparison. */
-                val combinedTitleKeys = ArrayList<String>()
-                val combinedArtistKeys = ArrayList<String>()
-                for (t in (results.take(5) + ytmRadio + results.drop(5))) {
-                    val titleKey = com.ayashii.kuro.data.native.KuroNativeCore
-                        .normalizeSongTitleKey(t.title)
-                    val artistKey = com.ayashii.kuro.data.native.KuroNativeCore
-                        .normalizeSongTitleKey(t.artist)
-                    var duplicate = false
-                    for (keptIdx in combined.indices) {
-                        if (com.ayashii.kuro.data.native.KuroNativeCore.isDuplicateOrVariantTrack(
-                                t.id, titleKey, artistKey,
-                                combined[keptIdx].id,
-                                combinedTitleKeys[keptIdx], combinedArtistKeys[keptIdx]
-                            )
-                        ) {
-                            duplicate = true
-                            break
+                /* The quadratic dedup with per-track JNI key
+                   normalization runs on Default, not Main. */
+                val combined = withContext(Dispatchers.Default) {
+                    val deduped = ArrayList<Track>(results.size + ytmRadio.size)
+                    /* Precomputed dedup keys (efficiency #7): normalize once
+                       per track instead of 4 JNI title cleans per comparison. */
+                    val combinedTitleKeys = ArrayList<String>()
+                    val combinedArtistKeys = ArrayList<String>()
+                    for (t in (results.take(5) + ytmRadio + results.drop(5))) {
+                        val titleKey = com.ayashii.kuro.data.native.KuroNativeCore
+                            .normalizeSongTitleKey(t.title)
+                        val artistKey = com.ayashii.kuro.data.native.KuroNativeCore
+                            .normalizeSongTitleKey(t.artist)
+                        var duplicate = false
+                        for (keptIdx in deduped.indices) {
+                            if (com.ayashii.kuro.data.native.KuroNativeCore.isDuplicateOrVariantTrack(
+                                    t.id, titleKey, artistKey,
+                                    deduped[keptIdx].id,
+                                    combinedTitleKeys[keptIdx], combinedArtistKeys[keptIdx]
+                                )
+                            ) {
+                                duplicate = true
+                                break
+                            }
+                        }
+                        if (!duplicate) {
+                            deduped.add(t)
+                            combinedTitleKeys.add(titleKey)
+                            combinedArtistKeys.add(artistKey)
                         }
                     }
-                    if (!duplicate) {
-                        combined.add(t)
-                        combinedTitleKeys.add(titleKey)
-                        combinedArtistKeys.add(artistKey)
-                    }
+                    deduped
                 }
+                if (!isCurrentAccountGeneration(accountGeneration)) return@launch
                 _genreTracks.value = combined
+                putGenreCache(cacheKey, emptyList(), combined)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -2746,6 +2838,28 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         syncWidgetState()
     }
 
+    /* ThumbDown: kirim dislike ke YTM (hanya saat login) lalu langsung
+       skip, tanpa menunggu jaringan. Generation guard sama seperti
+       toggleFavorite: dislike yang dimulai di akun lama tidak boleh
+       terkirim memakai sesi akun berikutnya, dan kegagalan jaringan
+       diam-diam saja (tidak ada rollback UI, skip tetap jalan). */
+    fun dislikeAndSkip(track: Track) {
+        val accountGeneration = currentAccountGeneration()
+        val loggedInAtStart = authState.value != null
+        if (loggedInAtStart) {
+            viewModelScope.launch(Dispatchers.IO) {
+                if (!isCurrentAccountGeneration(accountGeneration)) return@launch
+                runCatching {
+                    repository.setTrackDislikeStatus(
+                        track.id,
+                        expectedGeneration = accountGeneration
+                    )
+                }
+            }
+        }
+        skipNext()
+    }
+
     fun toggleFavorite(track: Track) {
         val accountGeneration = currentAccountGeneration()
         val loggedInAtStart = authState.value != null
@@ -3037,7 +3151,21 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         }
         val accountGeneration = currentAccountGeneration()
         viewModelScope.launch(Dispatchers.IO) {
-            val snapshot = UiStateCache.loadSnapshot(getApplication())
+            val now = System.currentTimeMillis()
+            val recentlyLoaded = lastHomeLoadedAtMs > 0L && (now - lastHomeLoadedAtMs) < 5 * 60 * 1000L
+            /* Home and trending are already populated from a load
+               inside the freshness window: the snapshot could only
+               fill empty state, and loadTrending below is already
+               suppressed by recentlyLoaded, so skip the disk read +
+               JSON parse entirely on this foreground. */
+            val skipSnapshot = recentlyLoaded &&
+                _homeSections.value.isNotEmpty() &&
+                _trendingTracks.value.isNotEmpty()
+            val snapshot = if (skipSnapshot) {
+                null
+            } else {
+                UiStateCache.loadSnapshot(getApplication())
+            }
             /* Run-3 #46: publish the snapshot on Main.immediate with
                the generation recheck inside that block, serialized
                against clearAccountScopedState on the main thread.
@@ -3059,9 +3187,8 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                     startProgressTracking()
                 }
             }
-            val now = System.currentTimeMillis()
-            val recentlyLoaded = lastHomeLoadedAtMs > 0L && (now - lastHomeLoadedAtMs) < 5 * 60 * 1000L
-            val snapshotStale = snapshot == null || (now - snapshot.savedAtMs) > 5 * 60 * 1000L
+            val snapshotStale = !skipSnapshot &&
+                (snapshot == null || (now - snapshot.savedAtMs) > 5 * 60 * 1000L)
             if (isCurrentAccountGeneration(accountGeneration) &&
                 !recentlyLoaded && (snapshotStale || _homeSections.value.isEmpty()) && trendingJob?.isActive != true
             ) {

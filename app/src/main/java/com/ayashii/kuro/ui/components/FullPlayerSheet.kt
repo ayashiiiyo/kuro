@@ -178,6 +178,9 @@ fun FullPlayerSheet(
     onShuffleClick: () -> Unit,
     onRepeatClick: () -> Unit,
     onFavoriteClick: () -> Unit,
+    /* Default aman untuk call site lama/preview: perilaku lama ThumbDown
+       (skip saja) sampai caller menyambungkan dislike sungguhan. */
+    onDislikeClick: () -> Unit = onSkipNextClick,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -782,7 +785,7 @@ fun FullPlayerSheet(
                                 modifier = Modifier
                                     .clickable {
                                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        onSkipNextClick()
+                                        onDislikeClick()
                                     }
                                     .padding(horizontal = 12.dp, vertical = 7.dp),
                                 contentAlignment = Alignment.Center

@@ -13,6 +13,9 @@ import org.json.JSONObject
    - depthExceeds(text, maxDepth): pre-parse nesting scan, cap 128.
    - nodeCountExceeds(text, maxNodes): pre-parse node-budget scan; the
      caller picks the budget sized for its payload.
+   - exceeds(text, maxDepth, maxNodes): both budgets in the one scan;
+     exactly depthExceeds(text, maxDepth) || nodeCountExceeds(text,
+     maxNodes), without walking the text twice.
    - parseObjectOrNull(text, maxDepth): depth check + JSONObject(text),
      returning null on over-nesting, parse failure, or StackOverflowError.
 
@@ -31,6 +34,12 @@ object JsonGuard {
        JSONObject/JSONArray is constructed. */
     fun nodeCountExceeds(text: String, maxNodes: Int): Boolean =
         scanExceeds(text, maxDepth = null, maxNodes = maxNodes)
+
+    /* Both budgets in a single scanExceeds pass. The lexer state and
+       the two counters are independent of which limits are set, so
+       this is exactly the OR of the two single-budget scans above. */
+    fun exceeds(text: String, maxDepth: Int, maxNodes: Int): Boolean =
+        scanExceeds(text, maxDepth = maxDepth, maxNodes = maxNodes)
 
     /* Brackets and value starts inside strings and comments don't
        count. org.json is lenient: it accepts single-quoted and

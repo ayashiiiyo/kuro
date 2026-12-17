@@ -1,5 +1,6 @@
 use crate::sanitizer::clean_title;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 /* Parser caps (audit run-2 findings 62-64). The Kotlin caller already
@@ -105,6 +106,17 @@ pub fn pack_tracks(tracks: &[ParsedTrack]) -> String {
     if tracks.is_empty() {
         return String::new();
     }
+    /* Contains-check first: clean fields (the overwhelmingly
+       common case) are borrowed instead of copied by replace();
+       dirty fields go through the exact same replace, so the
+       packed output is byte-identical either way. */
+    fn clean_field<'a>(s: &'a str, replacement: &str) -> Cow<'a, str> {
+        if s.contains(['\x1F', '\n', '\r']) {
+            Cow::Owned(s.replace(['\x1F', '\n', '\r'], replacement))
+        } else {
+            Cow::Borrowed(s)
+        }
+    }
     let mut out = String::with_capacity(tracks.len().min(MAX_TRACKS) * 128);
     for (idx, t) in tracks
         .iter()
@@ -115,11 +127,11 @@ pub fn pack_tracks(tracks: &[ParsedTrack]) -> String {
         if idx > 0 {
             out.push('\n');
         }
-        let clean_id = t.id.replace(['\x1F', '\n', '\r'], "");
-        let clean_t = t.title.replace(['\x1F', '\n', '\r'], " ");
-        let clean_a = t.artist.replace(['\x1F', '\n', '\r'], " ");
-        let clean_u = t.url.replace(['\x1F', '\n', '\r'], "");
-        let clean_th = t.thumbnail_url.replace(['\x1F', '\n', '\r'], "");
+        let clean_id = clean_field(&t.id, "");
+        let clean_t = clean_field(&t.title, " ");
+        let clean_a = clean_field(&t.artist, " ");
+        let clean_u = clean_field(&t.url, "");
+        let clean_th = clean_field(&t.thumbnail_url, "");
         out.push_str(&clean_id);
         out.push('\x1F');
         out.push_str(&clean_t);
@@ -135,14 +147,99 @@ pub fn pack_tracks(tracks: &[ParsedTrack]) -> String {
     out
 }
 
+/* Soft radio demotion: suspicious items (UGC uploads, covers, live
+   versions, same title by another artist, no album, artist without a
+   browse id) slide down a few places instead of being dropped, so a
+   wrong guess costs a little queue position, never the track. The
+   sort key is index + min(penalty * 4, 10), capping the slide at
+   roughly ten positions however many signals stack. */
+fn title_has_demote_keyword(title: &str) -> bool {
+    /* Cap before lowercasing, like the other title paths. Word-ish
+       boundaries keep "Alive"/"Discover" from matching live/cover. */
+    let lower = cap_chars(title, 512).to_lowercase();
+    for keyword in [
+        "cover", "live", "sped up", "sped-up", "nightcore", "karaoke", "remix",
+    ] {
+        for (idx, _) in lower.match_indices(keyword) {
+            let before_ok = lower[..idx]
+                .chars()
+                .next_back()
+                .map_or(true, |c| !c.is_alphanumeric());
+            let after_ok = lower[idx + keyword.len()..]
+                .chars()
+                .next()
+                .map_or(true, |c| !c.is_alphanumeric());
+            if before_ok && after_ok {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn run_browse_id(run: &serde_json::Value) -> &str {
+    run.pointer("/navigationEndpoint/browseEndpoint/browseId")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+}
+
+fn run_is_album(run: &serde_json::Value) -> bool {
+    if run_browse_id(run).starts_with("MPRE") {
+        return true;
+    }
+    let page_type = run
+        .pointer("/navigationEndpoint/browseEndpoint/browseEndpointContextSupportedConfigs/browseEndpointContextMusicConfig/pageType")
+        .or_else(|| run.pointer("/navigationEndpoint/browseEndpoint/pageType"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    page_type == "MUSIC_PAGE_TYPE_ALBUM"
+}
+
+fn radio_demote_penalty(
+    renderer: &serde_json::Value,
+    raw_title: &str,
+    is_duplicate_title: bool,
+) -> usize {
+    let mut penalty = 0usize;
+    let music_video_type = renderer
+        .pointer("/navigationEndpoint/watchEndpoint/watchEndpointMusicSupportedConfigs/watchEndpointMusicConfig/musicVideoType")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if music_video_type.contains("UGC") {
+        penalty += 3;
+    }
+    if title_has_demote_keyword(raw_title) {
+        penalty += 2;
+    }
+    if is_duplicate_title {
+        penalty += 3;
+    }
+    let runs = renderer
+        .pointer("/longBylineText/runs")
+        .and_then(|r| r.as_array());
+    let has_album = runs.map_or(false, |runs| {
+        runs.iter().take(MAX_RUNS).any(run_is_album)
+    });
+    if !has_album {
+        penalty += 1;
+    }
+    let artist_has_id = runs
+        .and_then(|runs| runs.first())
+        .map_or(false, |run| !run_browse_id(run).is_empty());
+    if !artist_has_id {
+        penalty += 1;
+    }
+    penalty
+}
+
 pub fn parse_automix_radio(json_str: &str, current_video_id: &str) -> Vec<ParsedTrack> {
-    let mut tracks = Vec::new();
+    let mut tracks: Vec<(usize, ParsedTrack)> = Vec::new();
     if !json_within_budget(json_str) {
-        return tracks;
+        return Vec::new();
     }
     let val: serde_json::Value = match serde_json::from_str(json_str) {
         Ok(v) => v,
-        Err(_) => return tracks,
+        Err(_) => return Vec::new(),
     };
 
     let tabs = val
@@ -151,7 +248,7 @@ pub fn parse_automix_radio(json_str: &str, current_video_id: &str) -> Vec<Parsed
 
     let tabs = match tabs {
         Some(t) => t,
-        None => return tracks,
+        None => return Vec::new(),
     };
 
     let mut queue_tab: Option<&serde_json::Value> = None;
@@ -168,10 +265,11 @@ pub fn parse_automix_radio(json_str: &str, current_video_id: &str) -> Vec<Parsed
 
     let items = match items {
         Some(it) => it,
-        None => return tracks,
+        None => return Vec::new(),
     };
 
     let mut seen_keys = HashSet::new();
+    let mut seen_titles = HashSet::new();
 
     for item in items.iter().take(MAX_ITEMS_EXAMINED) {
         if tracks.len() >= MAX_TRACKS {
@@ -222,10 +320,21 @@ pub fn parse_automix_radio(json_str: &str, current_video_id: &str) -> Vec<Parsed
             .chars()
             .filter(|c| c.is_alphanumeric())
             .collect();
+        /* Same normalized title as an earlier accepted item: the dedup
+           below drops same-title+same-artist before seen_titles grows,
+           so a surviving repeat is by a different artist and gets
+           demoted, not dropped. */
+        let is_duplicate_title =
+            !norm_title.is_empty() && seen_titles.contains(&norm_title);
         let key = (norm_title, norm_artist);
-        if !key.0.is_empty() && !seen_keys.insert(key) {
-            continue;
+        if !key.0.is_empty() {
+            if seen_keys.contains(&key) {
+                continue;
+            }
+            seen_titles.insert(key.0.clone());
+            seen_keys.insert(key);
         }
+        let penalty = radio_demote_penalty(renderer, raw_title, is_duplicate_title);
 
         let dur_str = renderer
             .pointer("/lengthText/runs/0/text")
@@ -242,17 +351,24 @@ pub fn parse_automix_radio(json_str: &str, current_video_id: &str) -> Vec<Parsed
             .and_then(|u| u.as_str())
             .unwrap_or("");
 
-        tracks.push(ParsedTrack {
-            id: video_id.to_string(),
-            title: cleaned_title,
-            artist,
-            url: format!("https://www.youtube.com/watch?v={}", video_id),
-            thumbnail_url: upgrade_thumbnail(thumb_url),
-            duration_seconds: dur_sec,
-        });
+        /* Index among accepted items, shifted by the capped penalty. */
+        let sort_key = tracks.len() + (penalty * 4).min(10);
+        tracks.push((
+            sort_key,
+            ParsedTrack {
+                id: video_id.to_string(),
+                title: cleaned_title,
+                artist,
+                url: format!("https://www.youtube.com/watch?v={}", video_id),
+                thumbnail_url: upgrade_thumbnail(thumb_url),
+                duration_seconds: dur_sec,
+            },
+        ));
     }
 
-    tracks
+    /* Stable sort: equal keys keep response order, nothing is dropped. */
+    tracks.sort_by_key(|(sort_key, _)| *sort_key);
+    tracks.into_iter().map(|(_, track)| track).collect()
 }
 
 pub fn parse_ytm_search(json_str: &str) -> Vec<ParsedTrack> {
@@ -875,6 +991,160 @@ mod tests {
         assert_eq!(parse_ytm_search(&json).len(), 1);
         json.push_str(&" ".repeat(MAX_INNERTUBE_JSON_BYTES));
         assert!(parse_ytm_search(&json).is_empty());
+    }
+
+    fn radio_item(
+        id: &str,
+        title: &str,
+        artist: &str,
+        music_video_type: &str,
+        with_album: bool,
+        artist_browse: bool,
+    ) -> serde_json::Value {
+        let mut runs = vec![if artist_browse {
+            serde_json::json!({
+                "text": artist,
+                "navigationEndpoint": {"browseEndpoint": {"browseId": "UCartist123"}}
+            })
+        } else {
+            serde_json::json!({"text": artist})
+        }];
+        if with_album {
+            runs.push(serde_json::json!({"text": " • "}));
+            runs.push(serde_json::json!({
+                "text": "The Album",
+                "navigationEndpoint": {"browseEndpoint": {
+                    "browseId": "MPREb_album123",
+                    "browseEndpointContextSupportedConfigs": {
+                        "browseEndpointContextMusicConfig": {
+                            "pageType": "MUSIC_PAGE_TYPE_ALBUM"
+                        }
+                    }
+                }}
+            }));
+        }
+        serde_json::json!({"playlistPanelVideoRenderer": {
+            "videoId": id,
+            "title": {"runs": [{"text": title}]},
+            "longBylineText": {"runs": runs},
+            "lengthText": {"runs": [{"text": "3:30"}]},
+            "navigationEndpoint": {"watchEndpoint": {
+                "videoId": id,
+                "watchEndpointMusicSupportedConfigs": {
+                    "watchEndpointMusicConfig": {"musicVideoType": music_video_type}
+                }
+            }}
+        }})
+    }
+
+    fn clean_radio_item(i: usize) -> serde_json::Value {
+        radio_item(
+            &format!("clean{:06}", i),
+            &format!("Song {}", i),
+            "Clean Artist",
+            "MUSIC_VIDEO_TYPE_ATV",
+            true,
+            true,
+        )
+    }
+
+    fn automix_from_items(items: Vec<serde_json::Value>) -> String {
+        serde_json::json!({"contents": {"singleColumnMusicWatchNextResultsRenderer": {
+            "tabbedRenderer": {"watchNextTabbedResultsRenderer": {"tabs": [
+                {"tabRenderer": {"content": {"musicQueueRenderer": {"content": {
+                    "playlistPanelRenderer": {"contents": items}
+                }}}}}
+            ]}}
+        }}})
+        .to_string()
+    }
+
+    #[test]
+    fn test_radio_demotes_ugc_and_cover() {
+        let mut items = vec![
+            radio_item(
+                "ugc00000001",
+                "Alpha",
+                "Uploader",
+                "MUSIC_VIDEO_TYPE_UGC",
+                true,
+                true,
+            ),
+            radio_item(
+                "cover000001",
+                "Beta (Cover)",
+                "Cover Artist",
+                "MUSIC_VIDEO_TYPE_ATV",
+                true,
+                true,
+            ),
+        ];
+        items.extend((2..=13).map(clean_radio_item));
+        let tracks = parse_automix_radio(&automix_from_items(items), "current0000");
+        assert_eq!(tracks.len(), 14);
+        let titles: Vec<&str> = tracks.iter().map(|t| t.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            [
+                "Song 2", "Song 3", "Song 4", "Song 5", "Song 6", "Song 7", "Song 8",
+                "Beta (Cover)", "Song 9", "Alpha", "Song 10", "Song 11", "Song 12",
+                "Song 13",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_radio_demotion_window_is_capped() {
+        /* Every signal at once: UGC + cover keyword + no album + artist
+           without browse id. Penalty 7 would shift 28 uncapped. */
+        let mut items = vec![radio_item(
+            "worst000001",
+            "Gamma (Cover)",
+            "No Id Artist",
+            "MUSIC_VIDEO_TYPE_UGC",
+            false,
+            false,
+        )];
+        items.extend((1..=15).map(clean_radio_item));
+        let tracks = parse_automix_radio(&automix_from_items(items), "current0000");
+        assert_eq!(tracks.len(), 16);
+        let pos = tracks.iter().position(|t| t.id == "worst000001").unwrap();
+        assert!(pos <= 10, "demoted item slid to position {}", pos);
+        let clean_titles: Vec<&str> = tracks
+            .iter()
+            .filter(|t| t.id != "worst000001")
+            .map(|t| t.title.as_str())
+            .collect();
+        let expected: Vec<String> = (1..=15).map(|i| format!("Song {}", i)).collect();
+        assert_eq!(clean_titles, expected);
+    }
+
+    #[test]
+    fn test_radio_demotes_duplicate_title_other_artist() {
+        let mut items = vec![
+            radio_item(
+                "delta000001",
+                "Delta",
+                "Artist One",
+                "MUSIC_VIDEO_TYPE_ATV",
+                true,
+                true,
+            ),
+            radio_item(
+                "delta000002",
+                "Delta",
+                "Artist Two",
+                "MUSIC_VIDEO_TYPE_ATV",
+                true,
+                true,
+            ),
+        ];
+        items.extend((2..=12).map(clean_radio_item));
+        let tracks = parse_automix_radio(&automix_from_items(items), "current0000");
+        assert_eq!(tracks.len(), 13);
+        assert_eq!(tracks[0].artist, "Artist One");
+        let pos = tracks.iter().position(|t| t.artist == "Artist Two").unwrap();
+        assert_eq!(pos, 10);
     }
 
     #[test]

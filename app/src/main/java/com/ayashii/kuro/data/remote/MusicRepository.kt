@@ -6,6 +6,7 @@ import android.util.Log
 import android.util.LruCache
 import com.ayashii.kuro.KuroApp
 import com.ayashii.kuro.data.JsonGuard
+import com.ayashii.kuro.data.cache.HistoryStore
 import com.ayashii.kuro.data.model.ArtworkUrls
 import com.ayashii.kuro.data.model.CommentsResult
 import com.ayashii.kuro.data.model.HomeSection
@@ -70,6 +71,13 @@ class MusicRepository {
     private val HOME_CACHE_TTL = 5 * 60 * 1000L
     private val HOME_REFRESH_CACHE_TTL = 2 * 60 * 1000L
     private val SEARCH_CACHE_TTL = 5 * 60 * 1000L
+    /* Per-params search components, suggestions and mood/explore
+       shelves share the same 5 min freshness window as the merged
+       search/home caches, so no layer can serve content older than
+       the window the UI already promises. */
+    private val SEARCH_COMPONENT_CACHE_TTL = 5 * 60 * 1000L
+    private val SUGGESTIONS_CACHE_TTL = 5 * 60 * 1000L
+    private val SHELVES_CACHE_TTL = 5 * 60 * 1000L
     private val RADIO_CACHE_TTL = 30 * 60 * 1000L
 
     /* Run-3 #17: thread-safe countdown shared by every fetch in
@@ -149,6 +157,13 @@ class MusicRepository {
         private const val MAX_HOME_SECTIONS_PER_RESPONSE = 24
         private const val MAX_HOME_SECTIONS_EXAMINED = 64
         private const val MAX_HOME_SECTIONS_TOTAL = 64
+        /* Continuation paging stops once 12 sections are in hand:
+           the home UI renders at most 6 shelves (MAX_HOME_SHELVES),
+           so 12 already gives personalization a 2x pool for dedup
+           and shelf rotation. Paging on toward the 64 cap only
+           downloaded shelves that could never be shown. The initial
+           response and the explore rails are unaffected. */
+        private const val MAX_HOME_SECTIONS_BEFORE_CONTINUATION = 12
         private const val MAX_HOME_ITEMS_PER_SHELF = 96
         private const val MAX_HOME_TRACKS_PER_SHELF = 48
         private const val MAX_SEARCH_TRACKS = 256
@@ -211,6 +226,14 @@ class MusicRepository {
         /* (normalized to "4:5") is still rejected as junk.*/
         private val DURATION_TEXT_REGEX = Regex("^\\d{1,3}:\\d{2}(?::\\d{2})?$")
 
+        /* Radio fallback demote (cermin penalti Rust): kata kunci judul
+           varian yang biasanya bukan rekaman studio aslinya. Tokenisasi
+           per kata supaya "alive"/"discover" tidak ikut kena "live"/"cover". */
+        private val RADIO_TITLE_TOKEN_SPLIT_REGEX = Regex("[^\\p{L}\\p{N}]+")
+        private val RADIO_TITLE_KEYWORDS = setOf(
+            "cover", "live", "nightcore", "karaoke", "remix"
+        )
+
         private val METADATA_TYPE_LABELS = setOf(
             "song", "video", "lagu", "video musik", "music video", "single",
             "album", "ep", "episode", "podcast", "playlist", "artist", "artis",
@@ -238,6 +261,32 @@ class MusicRepository {
         private var homeCache: HomeCacheEntry? = null
         private val homeCacheLock = Any()
         private val searchCache = LruCache<String, Pair<List<Track>, Long>>(30)
+        /* Per-params search components (songs/general/videos plus the
+           category filters), keyed by account generation + gl +
+           normalized query + params. searchTracks fires three of
+           these per query and searchByCategoryFilter re-asks for one
+           of them, so sharing the components means switching to the
+           Songs/Videos chip (or back) within the TTL costs no extra
+           /search POST. 12 entries = four full queries' components.
+           Only non-empty results are stored: an empty component is
+           usually a failed request and must stay retryable. */
+        private val searchComponentCache =
+            LruCache<String, Pair<List<Track>, Long>>(12)
+        /* Suggestions keyed by account generation + hl/gl + normalized
+           query: they embed the account's search history, so the
+           generation in the key (plus eviction in invalidateHomeCache
+           on account/language change) keeps one account's history
+           suggestions from ever being served to the next. */
+        private val suggestionsCache =
+            LruCache<String, Pair<List<String>, Long>>(20)
+        /* Mood (filterParams) and explore (browseId) shelves, keyed
+           by the home cache key (language/region + account) plus the
+           params/browseId. Only the last few chips are kept: tapping
+           back to a recent mood/explore within the TTL is free,
+           without retaining every shelf list the user ever opened.
+           Only non-empty results are stored. */
+        private val shelvesCache =
+            LruCache<String, Pair<List<HomeSection>, Long>>(3)
         /* Slightly larger pool so an ongoing playlist fetch doesn't evict the*/
         /* radio queue entries of the currently playing track.*/
         private val radioCache = LruCache<String, Pair<List<Track>, Long>>(100)
@@ -322,8 +371,11 @@ class MusicRepository {
        null on any rejection, which every call site already treats
        as a fetch failure. */
     private fun parseInnerTubeJson(text: String): org.json.JSONObject? {
-        if (text.isBlank() || JsonGuard.depthExceeds(text)) return null
-        if (JsonGuard.nodeCountExceeds(text, MAX_JSON_NODES)) return null
+        /* One combined scan for depth + node budget instead of two
+           passes over a multi-MB body. */
+        if (text.isBlank() ||
+            JsonGuard.exceeds(text, JsonGuard.MAX_JSON_DEPTH, MAX_JSON_NODES)
+        ) return null
         return try {
             org.json.JSONObject(text)
         } catch (_: Exception) {
@@ -436,6 +488,18 @@ class MusicRepository {
         }
         synchronized(searchCache) {
             searchCache.evictAll()
+        }
+        synchronized(searchComponentCache) {
+            searchComponentCache.evictAll()
+        }
+        /* Suggestions carry account search history and mood/explore
+           shelves are account/language-scoped: neither survives an
+           account or language change. */
+        synchronized(suggestionsCache) {
+            suggestionsCache.evictAll()
+        }
+        synchronized(shelvesCache) {
+            shelvesCache.evictAll()
         }
         synchronized(radioCache) {
             radioCache.evictAll()
@@ -943,6 +1007,24 @@ class MusicRepository {
        caller's job is cancelled (efficiency #3); previously a cancelled
        search kept downloading and parsing until execute() returned. */
     private suspend fun searchYouTubeMusicByParams(query: String, params: String?, generation: Long? = accountGenerationOrNull()): List<Track> {
+        /* Component cache shared by searchTracks (songs/general/
+           videos) and searchByCategoryFilter (one params set), so a
+           filter-chip switch within the TTL reuses the component the
+           full search already fetched instead of a new /search POST.
+           The key binds account generation + gl + normalized query +
+           params; hl is fixed "en" in the payload below. */
+        val (_, glCode) = resolveHlGl()
+        val componentKey = "${generation ?: -1L}|$glCode|" +
+            "${query.trim().lowercase()}|${params.orEmpty()}"
+        synchronized(searchComponentCache) {
+            searchComponentCache.get(componentKey)?.let { (cached, storedAtMs) ->
+                if (System.currentTimeMillis() - storedAtMs <
+                    SEARCH_COMPONENT_CACHE_TTL
+                ) {
+                    return cached
+                }
+            }
+        }
         return try {
             val auth = com.ayashii.kuro.data.auth.AuthManager.getInstance()
             val origin = "https://music.youtube.com"
@@ -953,7 +1035,6 @@ class MusicRepository {
                     put("client", org.json.JSONObject().apply {
                         put("clientName", YTM_CLIENT_NAME)
                         put("clientVersion", YTM_CLIENT_VERSION)
-                        val (_, glCode) = resolveHlGl()
                         put("hl", "en")
                         put("gl", glCode)
                         if (!visitorData.isNullOrBlank()) {
@@ -1004,8 +1085,22 @@ class MusicRepository {
                 com.ayashii.kuro.data.native.KuroNativeCore.parseYtmSearch(jsonStr)
                     ?.let { sanitizeTracks(it, MAX_SEARCH_TRACKS) }
             } else null
-            nativeParsed ?: parseInnerTubeJson(jsonStr)?.let { parseYtmSearchTracks(it) }
+            val parsed = nativeParsed
+                ?: parseInnerTubeJson(jsonStr)?.let { parseYtmSearchTracks(it) }
                 ?: emptyList()
+            /* Only non-empty components are cached, and only while the
+               initiating account is still current, so a failed/empty
+               component stays retryable and a previous account's
+               results never repopulate the cache after a switch. */
+            if (parsed.isNotEmpty() && isGenerationCurrent(generation)) {
+                synchronized(searchComponentCache) {
+                    searchComponentCache.put(
+                        componentKey,
+                        Pair(parsed, System.currentTimeMillis())
+                    )
+                }
+            }
+            parsed
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -1184,10 +1279,26 @@ class MusicRepository {
         /* Suggestions include the account's search history; bind the whole
            fetch to the initiating session. */
         val generation = accountGenerationOrNull()
+        val (hlCode, glCode) = resolveHlGl()
+        /* Retyping/backspacing to a recent prefix within the TTL is
+           served from cache instead of another suggestions POST. The
+           key carries the account generation (history suggestions are
+           account-scoped) plus hl/gl; invalidateHomeCache also evicts
+           the whole cache on account/language change. */
+        val suggestionsKey = "${generation ?: -1L}|$hlCode|$glCode|" +
+            query.trim().lowercase()
+        synchronized(suggestionsCache) {
+            suggestionsCache.get(suggestionsKey)?.let { (cached, storedAtMs) ->
+                if (System.currentTimeMillis() - storedAtMs <
+                    SUGGESTIONS_CACHE_TTL
+                ) {
+                    return@withContext cached
+                }
+            }
+        }
         try {
             val auth = com.ayashii.kuro.data.auth.AuthManager.getInstance()
             val origin = "https://music.youtube.com"
-            val (hlCode, glCode) = resolveHlGl()
             val payload = org.json.JSONObject().apply {
                 put("context", org.json.JSONObject().apply {
                     put("client", org.json.JSONObject().apply {
@@ -1266,6 +1377,12 @@ class MusicRepository {
                         }
                     }
                     if (out.isNotEmpty() && isGenerationCurrent(generation)) {
+                        synchronized(suggestionsCache) {
+                            suggestionsCache.put(
+                                suggestionsKey,
+                                Pair(out, System.currentTimeMillis())
+                            )
+                        }
                         return@withContext out
                     }
                 }
@@ -1310,6 +1427,24 @@ class MusicRepository {
                 }
             }
         }
+        /* Mood shelves live in the small shelvesCache instead of the
+           home cache. The mood caller passes forceRefresh = true only
+           to bypass the (unfiltered) home cache, so the shelves TTL
+           still applies here: re-tapping a recent mood chip within
+           5 min costs no browse round trip. The key binds the home
+           cache key (language/region + account generation and
+           fingerprint) plus the filter params. */
+        val moodShelvesKey = filterParams?.takeIf { it.isNotBlank() }
+            ?.let { "mood|$cacheKey|$it" }
+        if (moodShelvesKey != null) {
+            synchronized(shelvesCache) {
+                shelvesCache.get(moodShelvesKey)?.let { (cached, storedAtMs) ->
+                    if (now - storedAtMs < SHELVES_CACHE_TTL) {
+                        return@withContext cached
+                    }
+                }
+            }
+        }
         if (forceRefresh && !com.ayashii.kuro.data.auth.AuthManager.getInstance().isLoggedIn()) {
             cachedVisitorData = null
             lastVisitorDataFailureAtMs = -VISITOR_DATA_FAILURE_BACKOFF_MS
@@ -1323,9 +1458,17 @@ class MusicRepository {
                its entry carries the shorter refresh TTL and the
                explore rails return on the next real load; a forced
                reload that fetched explore stores a full entry.
-               Mood-filtered shelves are different content and stay
-               uncached. The timestamp is taken at completion, not
-               fetch start. */
+               Mood-filtered shelves are different content and go to
+               the shelvesCache below, never the home cache. The
+               timestamp is taken at completion, not fetch start. */
+            if (moodShelvesKey != null && isGenerationCurrent(generation)) {
+                synchronized(shelvesCache) {
+                    shelvesCache.put(
+                        moodShelvesKey,
+                        Pair(ytmShelves, System.currentTimeMillis())
+                    )
+                }
+            }
             if (filterParams.isNullOrBlank() && isGenerationCurrent(generation)) {
                 synchronized(homeCacheLock) {
                     homeCache = HomeCacheEntry(
@@ -1642,6 +1785,137 @@ class MusicRepository {
         emptyList()
     }
 
+    /* Demote lunak radio (cermin penalti Rust, tidak membuang track):
+       urutan asli YTM/NewPipe dipertahankan sebisa mungkin, track
+       berpenalti hanya digeser mundur sejauh min(penalti * 4, 10)
+       posisi. Sort stabil dengan tie-break index asli. */
+    private fun demoteRadioTracks(tracks: List<Track>, basePenalties: List<Int>): List<Track> {
+        if (tracks.size <= 1) return tracks
+        val seenArtistsByTitle = HashMap<String, HashSet<String>>()
+        val ranked = tracks.mapIndexed { index, track ->
+            var penalty = basePenalties.getOrElse(index) { 0 }.coerceAtLeast(0)
+            val titleKey = com.ayashii.kuro.data.native.KuroNativeCore
+                .normalizeSongTitleKey(track.title)
+            val artistKey = com.ayashii.kuro.data.native.KuroNativeCore
+                .normalizeSongTitleKey(track.artist)
+            if (titleKey.isNotEmpty()) {
+                val seenArtists = seenArtistsByTitle[titleKey]
+                /* Dup judul sama artis beda: kemunculan berikutnya yang
+                   didemote, kemunculan pertama menjaga posisi YTM-nya. */
+                if (seenArtists != null && seenArtists.any { it != artistKey }) {
+                    penalty += 3
+                }
+                seenArtistsByTitle.getOrPut(titleKey) { HashSet() }.add(artistKey)
+            }
+            Triple(index, index + minOf(penalty * 4, 10), track)
+        }
+        return ranked
+            .sortedWith(compareBy({ it.second }, { it.first }))
+            .map { it.third }
+    }
+
+    private fun radioTitleKeywordPenalty(title: String): Int {
+        val tokens = title.lowercase()
+            .split(RADIO_TITLE_TOKEN_SPLIT_REGEX)
+            .filter { it.isNotEmpty() }
+        for (i in tokens.indices) {
+            val token = tokens[i]
+            if (token in RADIO_TITLE_KEYWORDS) return 2
+            /* "sped up" dan "sped-up" sama-sama ter-tokenisasi sped+up. */
+            if (token == "sped" && tokens.getOrNull(i + 1) == "up") return 2
+        }
+        return 0
+    }
+
+    private fun runBrowseId(run: org.json.JSONObject?): String =
+        run?.optJSONObject("navigationEndpoint")
+            ?.optJSONObject("browseEndpoint")
+            ?.optString("browseId", "")
+            .orEmpty()
+
+    /* Album di longByline runs, sama seperti Rust: browseId MPRE...
+       atau pageType MUSIC_PAGE_TYPE_ALBUM pada browseEndpoint run. */
+    private fun longBylineHasAlbum(runs: org.json.JSONArray?): Boolean {
+        if (runs == null) return false
+        for (i in 0 until minOf(runs.length(), MAX_RUNS_EXAMINED)) {
+            val run = runs.optJSONObject(i) ?: continue
+            if (runBrowseId(run).startsWith("MPRE")) return true
+            val browseEndpoint = run.optJSONObject("navigationEndpoint")
+                ?.optJSONObject("browseEndpoint")
+            val pageType = browseEndpoint
+                ?.optJSONObject("browseEndpointContextSupportedConfigs")
+                ?.optJSONObject("browseEndpointContextMusicConfig")
+                ?.optString("pageType", "")
+                .orEmpty()
+                .ifBlank { browseEndpoint?.optString("pageType", "").orEmpty() }
+            if (pageType == "MUSIC_PAGE_TYPE_ALBUM") return true
+        }
+        return false
+    }
+
+    private fun playlistPanelMusicVideoType(renderer: org.json.JSONObject): String {
+        val endpoints = listOfNotNull(
+            renderer.optJSONObject("navigationEndpoint"),
+            renderer.optJSONObject("title")
+                ?.optJSONArray("runs")
+                ?.optJSONObject(0)
+                ?.optJSONObject("navigationEndpoint")
+        )
+        for (endpoint in endpoints) {
+            val watchEndpoint = endpoint.optJSONObject("watchEndpoint") ?: continue
+            val direct = watchEndpoint.optString("musicVideoType", "")
+            if (direct.isNotBlank()) return direct
+            val configured = watchEndpoint
+                .optJSONObject("watchEndpointMusicSupportedConfigs")
+                ?.optJSONObject("watchEndpointMusicConfig")
+                ?.optString("musicVideoType", "")
+                .orEmpty()
+            if (configured.isNotBlank()) return configured
+        }
+        return ""
+    }
+
+    /* Dedup lunak terhadap seed/recent: varian (judul ternormalisasi
+       sama, artis dan id beda) dari 10 track terakhir yang diputar
+       digeser mundur maks 10 posisi. Hanya daftar radio yang lewat
+       sini; queue playlist user tidak disentuh. Context null atau
+       HistoryStore gagal dibaca = daftar dikembalikan apa adanya. */
+    private fun demoteRadioAgainstRecent(tracks: List<Track>, generation: Long?): List<Track> {
+        if (tracks.size <= 1) return tracks
+        if (!isGenerationCurrent(generation)) return tracks
+        val context = appContext ?: KuroApp.applicationContextOrNull() ?: return tracks
+        val recent = runCatching {
+            HistoryStore.getInstance(context).recentlyPlayed.value.take(10)
+        }.getOrDefault(emptyList<Track>())
+        if (recent.isEmpty()) return tracks
+        val recentKeys = recent.map { recentTrack ->
+            Triple(
+                recentTrack.id,
+                com.ayashii.kuro.data.native.KuroNativeCore
+                    .normalizeSongTitleKey(recentTrack.title),
+                com.ayashii.kuro.data.native.KuroNativeCore
+                    .normalizeSongTitleKey(recentTrack.artist)
+            )
+        }
+        val ranked = tracks.mapIndexed { index, track ->
+            val titleKey = com.ayashii.kuro.data.native.KuroNativeCore
+                .normalizeSongTitleKey(track.title)
+            val artistKey = com.ayashii.kuro.data.native.KuroNativeCore
+                .normalizeSongTitleKey(track.artist)
+            val isRecentVariant = titleKey.isNotEmpty() && artistKey.isNotEmpty() &&
+                recentKeys.any { (recentId, recentTitleKey, recentArtistKey) ->
+                    recentId != track.id &&
+                        recentTitleKey == titleKey &&
+                        recentArtistKey.isNotEmpty() &&
+                        recentArtistKey != artistKey
+                }
+            Triple(index, index + if (isRecentVariant) 10 else 0, track)
+        }
+        return ranked
+            .sortedWith(compareBy({ it.second }, { it.first }))
+            .map { it.third }
+    }
+
     suspend fun getRadioTracks(videoId: String, tunerSetting: String? = null, forceRefresh: Boolean = false): List<Track> {
         if (!isValidRemoteId(videoId)) return emptyList()
         val generation = accountGenerationOrNull()
@@ -1738,8 +2012,9 @@ class MusicRepository {
             val nativeParsed = com.ayashii.kuro.data.native.KuroNativeCore.parseAutomix(jsonStr, videoId)
                 ?.let { sanitizeTracks(it, 50) }
             if (nativeParsed != null && nativeParsed.isNotEmpty()) {
-                if (isGenerationCurrent(generation)) synchronized(radioCache) { radioCache.put(cacheKey, Pair(nativeParsed, now)) }
-                return@withContext nativeParsed
+                val demotedNative = demoteRadioAgainstRecent(nativeParsed, generation)
+                if (isGenerationCurrent(generation)) synchronized(radioCache) { radioCache.put(cacheKey, Pair(demotedNative, now)) }
+                return@withContext demotedNative
             }
 
             val json = parseInnerTubeJson(jsonStr)
@@ -1769,6 +2044,7 @@ class MusicRepository {
                 ?.optJSONObject("playlistPanelRenderer")?.optJSONArray("contents") ?: org.json.JSONArray()
 
             val radioList = mutableListOf<Track>()
+            val radioPenalties = mutableListOf<Int>()
             for (i in 0 until minOf(items.length(), MAX_WATCH_QUEUE_ITEMS_EXAMINED)) {
                 if (radioList.size >= 50) break
                 val rawItem = items.optJSONObject(i) ?: continue
@@ -1779,7 +2055,8 @@ class MusicRepository {
                 if (vid.isBlank() || vid.length > MAX_TRACK_ID_CHARS || vid == videoId) continue
 
                 val t = r.optJSONObject("title")?.optJSONArray("runs")?.optJSONObject(0)?.optString("text", "") ?: ""
-                val a = r.optJSONObject("longBylineText")?.optJSONArray("runs")?.optJSONObject(0)?.optString("text", "Unknown Artist") ?: "Unknown Artist"
+                val bylineRuns = r.optJSONObject("longBylineText")?.optJSONArray("runs")
+                val a = bylineRuns?.optJSONObject(0)?.optString("text", "Unknown Artist") ?: "Unknown Artist"
                 val durStr = r.optJSONObject("lengthText")?.optJSONArray("runs")?.optJSONObject(0)?.optString("text", "") ?: ""
                 val durSec = parseDurationToSeconds(durStr)
 
@@ -1787,6 +2064,17 @@ class MusicRepository {
                 val thumbUrl = if (thumbs != null && thumbs.length() > 0) {
                     thumbs.optJSONObject(thumbs.length() - 1)?.optString("url", "") ?: ""
                 } else ""
+
+                /* Penalti demote lunak, sama seperti Rust: UGC 3, kata
+                   kunci judul 2, tanpa album 1, artis tanpa browseId 1.
+                   Dup judul sama artis beda (+3) dihitung di
+                   demoteRadioTracks karena butuh seluruh daftar. */
+                var penalty = radioTitleKeywordPenalty(t)
+                if (playlistPanelMusicVideoType(r).contains("UGC", ignoreCase = true)) {
+                    penalty += 3
+                }
+                if (!longBylineHasAlbum(bylineRuns)) penalty += 1
+                if (runBrowseId(bylineRuns?.optJSONObject(0)).isBlank()) penalty += 1
 
                 sanitizeTrack(
                     Track(
@@ -1797,16 +2085,29 @@ class MusicRepository {
                         thumbnailUrl = upgradeThumbnailUrl(thumbUrl),
                         durationSeconds = durSec
                     )
-                )?.let { radioList.add(it) }
+                )?.let { sanitized ->
+                    radioList.add(sanitized)
+                    radioPenalties.add(penalty)
+                }
             }
             if (radioList.isNotEmpty()) {
-                if (isGenerationCurrent(generation)) synchronized(radioCache) { radioCache.put(cacheKey, Pair(radioList, now)) }
-                return@withContext radioList
+                val demotedRadio = demoteRadioAgainstRecent(
+                    demoteRadioTracks(radioList, radioPenalties),
+                    generation
+                )
+                if (isGenerationCurrent(generation)) synchronized(radioCache) { radioCache.put(cacheKey, Pair(demotedRadio, now)) }
+                return@withContext demotedRadio
             }
         } catch (e: Exception) {
             Log.e("MusicRepository", "getRadioTracks error: ${e.message}")
         }
-        val npRelated = fetchNewPipeRelatedTracks(videoId).take(50)
+        /* Jalur NewPipe tidak punya musicVideoType/album/browseId:
+           hanya penalti kata kunci judul + dup judul. */
+        val npRaw = fetchNewPipeRelatedTracks(videoId).take(50)
+        val npRelated = demoteRadioAgainstRecent(
+            demoteRadioTracks(npRaw, npRaw.map { radioTitleKeywordPenalty(it.title) }),
+            generation
+        )
         if (npRelated.isNotEmpty()) {
             if (isGenerationCurrent(generation)) synchronized(radioCache) { radioCache.put(cacheKey, Pair(npRelated, now)) }
         }
@@ -1943,10 +2244,35 @@ class MusicRepository {
         val generation = accountGenerationOrNull()
         try {
             if (!isValidRemoteId(browseId)) return@withContext emptyList()
+            /* Shares the mood shelvesCache (LRU 3, 5 min): re-tapping a
+               recent explore chip is free, only non-empty results are
+               stored, and the key binds language/region + account
+               (via the home cache key) plus the browseId. */
+            val exploreShelvesKey = "explore|${homeCacheKey(generation)}|$browseId"
+            synchronized(shelvesCache) {
+                shelvesCache.get(exploreShelvesKey)?.let { (cached, storedAtMs) ->
+                    if (System.currentTimeMillis() - storedAtMs <
+                        SHELVES_CACHE_TTL
+                    ) {
+                        return@withContext cached
+                    }
+                }
+            }
             val json = postYtmBrowse(browseId, allowAnonymous = true, generation = generation)
                 ?: return@withContext emptyList()
             if (!isGenerationCurrent(generation)) return@withContext emptyList()
-            parseYtmSections(json, "Explore")
+            val shelves = parseYtmSections(json, "Explore")
+            if (shelves.isNotEmpty() && isGenerationCurrent(generation)) {
+                synchronized(shelvesCache) {
+                    shelvesCache.put(
+                        exploreShelvesKey,
+                        Pair(shelves, System.currentTimeMillis())
+                    )
+                }
+            }
+            shelves
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.e("MusicRepository", "getExploreShelves($browseId) error: ${e.message}")
             emptyList()
@@ -1961,7 +2287,13 @@ class MusicRepository {
             val client = HttpClientProvider.apiClient
             val (hlCode, glCode) = resolveHlGl()
             val visitorData = ensureVisitorData()
-            fun fetchBrowse(browseId: String, continuation: String? = null, params: String? = null): org.json.JSONObject? {
+            /* Suspend + cancellable Call: cancelling the home load
+               (newer load, account switch, chip switch) now stops the
+               in-flight browse request instead of letting it download
+               and parse a full DOM nobody will render. Both call
+               sites are already inside coroutineScope, so propagation
+               changes no result on the non-cancelled path. */
+            suspend fun fetchBrowse(browseId: String, continuation: String? = null, params: String? = null): org.json.JSONObject? {
                 val payload = org.json.JSONObject().apply {
                     put("context", org.json.JSONObject().apply {
                         put("client", org.json.JSONObject().apply {
@@ -2002,8 +2334,9 @@ class MusicRepository {
                 }
                 reqBuilder.post(payload.toString().toRequestBody("application/json".toMediaType()))
 
+                coroutineContext.ensureActive()
                 client
-                    .executeWithValidatedRedirects(
+                    .executeCancellableWithValidatedRedirects(
                         reqBuilder.build(),
                         TrustedHosts::isInnerTubeUrl
                     ).use { resp ->
@@ -2025,10 +2358,22 @@ class MusicRepository {
                 val exploreDeferred = if (filterParams.isNullOrBlank() && !skipExplore) {
                     async { fetchBrowse("FEmusic_explore") }
                 } else null
-                val homeJson = homeDeferred.await()
-                val exploreJson = exploreDeferred?.await()
+                var homeJson = homeDeferred.await()
+                var exploreJson = exploreDeferred?.await()
 
                 val defaultHomeTitle = getLocString(com.ayashii.kuro.R.string.home_quick_picks_title, "Quick Picks")
+                /* Extract the explore shelves up front and drop the
+                   explore DOM before the continuation loop: the parsed
+                   shelves are appended after the loop exactly as
+                   before (output order unchanged), but the multi-MB
+                   JSONObject tree no longer stays reachable through
+                   up to 3 continuation round trips. */
+                val exploreShelves = if (exploreJson != null) {
+                    parseYtmSections(exploreJson, getLocString(com.ayashii.kuro.R.string.home_trending_shelf_title, "Trending Songs"))
+                } else {
+                    emptyList()
+                }
+                exploreJson = null
                 if (homeJson != null) {
                     if (filterParams.isNullOrBlank() && isGenerationCurrent(generation)) {
                         extractHomeMoodChips(homeJson)
@@ -2049,6 +2394,9 @@ class MusicRepository {
                         ?.optJSONObject("nextContinuationData")
                         ?.optString("continuation")
                         ?.takeIf { it.isNotBlank() && it.length <= MAX_CONTINUATION_TOKEN_CHARS }
+                    /* Sections, chips and token are extracted; release
+                       the home DOM before paging continuations. */
+                    homeJson = null
                     val maxContPages = if (skipExplore) {
                         MAX_CONT_PAGES_REFRESH
                     } else if (filterParams.isNullOrBlank()) {
@@ -2057,13 +2405,17 @@ class MusicRepository {
                         3
                     }
                     var contPages = 0
+                    /* Stop paging once 12 sections are in hand (UI
+                       renders 6): further pages only added shelves
+                       personalization could never surface. */
                     while (homeCont != null && contPages < maxContPages &&
-                        result.size < MAX_HOME_SECTIONS_TOTAL
+                        result.size < MAX_HOME_SECTIONS_BEFORE_CONTINUATION
                     ) {
-                        val nextHomeJson = fetchBrowse("FEmusic_home", homeCont) ?: break
-                        val contSecList = nextHomeJson.optJSONObject("continuationContents")
+                        var nextHomeJson: org.json.JSONObject? =
+                            fetchBrowse("FEmusic_home", homeCont) ?: break
+                        var contSecList = nextHomeJson?.optJSONObject("continuationContents")
                             ?.optJSONObject("sectionListContinuation")
-                        val contSections = contSecList?.optJSONArray("contents")
+                        var contSections = contSecList?.optJSONArray("contents")
                         if (contSections != null) {
                             result.addAll(
                                 parseYtmSectionsArray(contSections, defaultHomeTitle)
@@ -2075,14 +2427,22 @@ class MusicRepository {
                             ?.optJSONObject("nextContinuationData")
                             ?.optString("continuation")
                             ?.takeIf { it.isNotBlank() && it.length <= MAX_CONTINUATION_TOKEN_CHARS }
+                        /* Release this page's DOM before the next
+                           fetch allocates its own. */
+                        contSections = null
+                        contSecList = null
+                        nextHomeJson = null
                         contPages++
                     }
                 }
-                if (exploreJson != null && result.size < MAX_HOME_SECTIONS_TOTAL) {
-                    val exploreShelves = parseYtmSections(exploreJson, getLocString(com.ayashii.kuro.R.string.home_trending_shelf_title, "Trending Songs"))
+                if (exploreShelves.isNotEmpty() &&
+                    result.size < MAX_HOME_SECTIONS_TOTAL
+                ) {
                     result.addAll(exploreShelves.take(MAX_HOME_SECTIONS_TOTAL - result.size))
                 }
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.e("MusicRepository", "fetchYouTubeMusicShelves error: ${e.message}")
         }
@@ -2801,6 +3161,63 @@ class MusicRepository {
             }
         } catch (e: Exception) {
             Log.e("MusicRepository", "Failed to sync like status to YTM: ${e.message}")
+            false
+        }
+    }
+
+    /* Dislike ke YTM, pola persis setTrackLikeStatus: hanya saat login
+       (cookie ada), generation guard, auth + redirect tervalidasi yang
+       sama, dan kegagalan diam-diam (return false, tanpa UI error). */
+    suspend fun setTrackDislikeStatus(
+        videoId: String,
+        expectedGeneration: Long? = accountGenerationOrNull()
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (videoId.isBlank()) return@withContext false
+        val auth = com.ayashii.kuro.data.auth.AuthManager.getInstance()
+        val cookie = auth.getCookie()
+        if (cookie.isNullOrBlank()) return@withContext false
+        if (!isGenerationCurrent(expectedGeneration)) return@withContext false
+
+        try {
+            val origin = "https://music.youtube.com"
+            val endpoint = "like/dislike"
+
+            val payload = org.json.JSONObject().apply {
+                put("context", org.json.JSONObject().apply {
+                    put("client", org.json.JSONObject().apply {
+                        put("clientName", YTM_CLIENT_NAME)
+                        put("clientVersion", YTM_CLIENT_VERSION)
+                        val (hlCode, glCode) = resolveHlGl()
+                        put("hl", hlCode)
+                        put("gl", glCode)
+                    })
+                })
+                put("target", org.json.JSONObject().apply {
+                    put("videoId", videoId)
+                })
+            }
+
+            val reqBuilder = okhttp3.Request.Builder()
+                .url("$origin/youtubei/v1/$endpoint")
+                .header("Content-Type", "application/json")
+                .header("User-Agent", YTM_USER_AGENT)
+                .header("Origin", origin)
+                .header("Referer", "$origin/")
+                .header("X-Origin", origin)
+                .header("X-YouTube-Client-Name", "67")
+                .header("X-YouTube-Client-Version", YTM_CLIENT_VERSION)
+
+            if (!auth.applyAuthToRequest(reqBuilder, payload, origin, expectedGeneration, "$origin/youtubei/v1/$endpoint")) {
+                return@withContext false
+            }
+            val reqBody = payload.toString().toRequestBody("application/json".toMediaType())
+            val req = reqBuilder.post(reqBody).build()
+
+            HttpClientProvider.apiClient.executeWithValidatedRedirects(req, TrustedHosts::isInnerTubeUrl).use { resp ->
+                resp.isSuccessful
+            }
+        } catch (e: Exception) {
+            Log.e("MusicRepository", "Failed to sync dislike status to YTM: ${e.message}")
             false
         }
     }
