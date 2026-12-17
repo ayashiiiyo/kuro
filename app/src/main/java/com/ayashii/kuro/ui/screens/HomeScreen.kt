@@ -4,27 +4,17 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.AnimationSpec
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.scaleIn
-import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.gestures.snapping.rememberSnapFlingBehavior
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -34,30 +24,21 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.KeyboardArrowRight
-import androidx.compose.material.icons.filled.MoreVert
-import androidx.compose.animation.core.animateDpAsState
-import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.outlined.History
-import androidx.compose.material.icons.outlined.Mood
-import androidx.compose.material.icons.outlined.NewReleases
-import androidx.compose.material.icons.outlined.TrendingUp
-import com.ayashii.kuro.data.model.PlaylistBrowseDetails
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -69,7 +50,6 @@ import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -78,21 +58,19 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalHapticFeedback
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -102,9 +80,9 @@ import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.ayashii.kuro.R
 import com.ayashii.kuro.data.auth.UserAccount
+import com.ayashii.kuro.data.model.ArtworkUrls
 import com.ayashii.kuro.data.model.HomeSection
 import com.ayashii.kuro.data.model.HomeSectionType
-import com.ayashii.kuro.data.model.ArtworkUrls
 import com.ayashii.kuro.data.model.Track
 import com.ayashii.kuro.ui.components.AddToPlaylistDialog
 import com.ayashii.kuro.ui.components.LoginWebViewDialog
@@ -115,20 +93,17 @@ import com.ayashii.kuro.ui.components.SettingsDialog
 import com.ayashii.kuro.ui.components.TrackItem
 import com.ayashii.kuro.ui.components.TrackOptionsBottomSheet
 import com.ayashii.kuro.ui.components.rememberReducedMotion
-import com.ayashii.kuro.ui.theme.KuroAppTheme
-import com.ayashii.kuro.ui.theme.KuroRadius
-import com.ayashii.kuro.ui.theme.KuroSpacing
 import com.ayashii.kuro.ui.motion.KuroFlowEngine.kuroElasticPress
-import com.ayashii.kuro.ui.motion.KuroMotion as MotionTokens
 import com.ayashii.kuro.ui.motion.KuroMotion
+import com.ayashii.kuro.ui.motion.KuroMotion as MotionTokens
 import com.ayashii.kuro.ui.motion.rememberReduceMotion
-import com.ayashii.kuro.ui.theme.PureBlack
+import com.ayashii.kuro.ui.theme.ArtworkBucket
+import com.ayashii.kuro.ui.theme.KuroAppTheme
+import com.ayashii.kuro.ui.theme.KuroIcons
+import com.ayashii.kuro.ui.theme.KuroSpacing
 import com.ayashii.kuro.ui.theme.PureWhite
 import com.ayashii.kuro.ui.theme.Typography
-import com.ayashii.kuro.ui.theme.ArtworkBucket
 import com.ayashii.kuro.ui.theme.artworkUrl
-import com.ayashii.kuro.ui.theme.dominantGradientBackground
-import com.ayashii.kuro.ui.theme.rememberDynamicDominantColor
 import com.ayashii.kuro.viewmodel.MusicViewModel
 
 /**
@@ -219,19 +194,16 @@ fun HomeScreen(
        Loading, ganti genre/tab, dan rotasi. */
     var homeStaggerPlayed by rememberSaveable { mutableStateOf(false) }
     var selectedGenre by rememberSaveable { mutableStateOf("Semua") }
-    /* Stable chip list: genre keys are static, only labels resolve from resources.*/
-    /* remember() avoids building a new List (and invalidating remember(visibleMoodChips))*/
-    /* on every recomposition.*/
     val genreChips = remember {
         listOf(
-            "Semua" to R.string.home_genre_all,
-            "Energize" to R.string.home_genre_energize,
-            "Relax" to R.string.home_genre_relax,
-            "Workout" to R.string.home_genre_workout,
-            "Focus" to R.string.home_genre_focus,
-            "Feel good" to R.string.home_genre_feel_good,
-            "Sad" to R.string.home_genre_sad,
-            "Romance" to R.string.home_genre_romance
+            Triple("Semua", R.string.home_genre_all, KuroIcons.Grid),
+            Triple("Energize", R.string.home_genre_energize, KuroIcons.Bolt),
+            Triple("Relax", R.string.home_genre_relax, KuroIcons.Moon),
+            Triple("Workout", R.string.home_genre_workout, KuroIcons.Workout),
+            Triple("Focus", R.string.home_genre_focus, KuroIcons.Focus),
+            Triple("Feel good", R.string.home_genre_feel_good, KuroIcons.Smile),
+            Triple("Sad", R.string.home_genre_sad, KuroIcons.Rain),
+            Triple("Romance", R.string.home_genre_romance, KuroIcons.Heart)
         )
     }
     val genreRowState = rememberLazyListState()
@@ -246,20 +218,6 @@ fun HomeScreen(
 
     val colors = KuroAppTheme.colors
 
-    val ambientImageUrl = remember(currentTrack?.id, homeSections, trendingTracks, selectedGenre) {
-        currentTrack?.artworkUrl(ArtworkBucket.SMALL)
-            ?: homeSections.firstOrNull()?.tracks?.firstOrNull()?.artworkUrl(ArtworkBucket.SMALL)
-            ?: trendingTracks.firstOrNull()?.artworkUrl(ArtworkBucket.SMALL)
-    }
-    /* State warna dominan: hanya dibaca di leaf background di bawah
-       (fase draw), supaya tween 450ms tidak me-recompose seluruh Home
-       per frame (audit efisiensi #2). */
-    val dominantAmbientState = rememberDynamicDominantColor(
-        imageUrl = ambientImageUrl,
-        defaultColor = colors.card,
-        reduceMotion = reduceMotion
-    )
-
     val onSmartItemTap: (Track, List<Track>) -> Unit = { item, sectionTracks ->
         if (item.isCollection || item.isArtistProfile) {
             viewModel.openBrowseItemDetails(item)
@@ -272,30 +230,7 @@ fun HomeScreen(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .dominantGradientBackground(dominantAmbientState) { dominantAmbient ->
-                    val moodBoost = when (selectedGenre) {
-                        "Feel good" -> Color(0xFF4C3A1E)
-                        "Relax" -> Color(0xFF1D353A)
-                        "Sad" -> Color(0xFF1E263B)
-                        "Energize" -> Color(0xFF3F1F2B)
-                        "Romance" -> Color(0xFF3A1F33)
-                        "Focus" -> Color(0xFF202D2A)
-                        "Workout" -> Color(0xFF3B241E)
-                        else -> dominantAmbient
-                    }
-                    val blended = if (selectedGenre == "Semua") {
-                        dominantAmbient
-                    } else {
-                        lerp(dominantAmbient, moodBoost, 0.35f)
-                    }
-                    val topAmbientTint =
-                        blended.copy(alpha = if (colors.isDark) 0.20f else 0.08f)
-                    Brush.verticalGradient(
-                        0.0f to topAmbientTint,
-                        0.28f to colors.background,
-                        1.0f to colors.background
-                    )
-                }
+                .background(colors.background)
                 .statusBarsPadding()
                 .padding(top = KuroSpacing.sm)
         ) {
@@ -306,126 +241,54 @@ fun HomeScreen(
                 onProfileClick = { showProfileMenu = true }
             )
 
-            val visibleMoodChips = remember(selectedGenre, genreChips) {
-                if (selectedGenre == "Semua") {
-                    genreChips.filter { it.first != "Semua" }
-                } else {
-                    genreChips
-                }
-            }
-
-            LaunchedEffect(selectedGenre, visibleMoodChips, reduceMotion) {
-                val selectedIndex = visibleMoodChips.indexOfFirst { it.first == selectedGenre }
-                if (selectedIndex >= 0) {
-                    /* Reduce motion: chip terpilih langsung terlihat,
-                       tanpa auto-scroll beranimasi. Scroll manual tetap
-                       mengikuti jari. */
-                    if (reduceMotion) {
-                        genreRowState.scrollToItem(selectedIndex)
-                    } else {
-                        genreRowState.animateScrollToItem(selectedIndex)
-                    }
-                }
+            LaunchedEffect(selectedGenre, reduceMotion) {
+                val index = genreChips.indexOfFirst { it.first == selectedGenre }
+                val target = index.coerceAtLeast(0)
+                if (reduceMotion) genreRowState.scrollToItem(target)
+                else genreRowState.animateScrollToItem(target)
             }
 
             LazyRow(
                 state = genreRowState,
-                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
+                contentPadding = PaddingValues(horizontal = 16.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .nestedScroll(shelfNestedScroll)
+                modifier = Modifier.fillMaxWidth().nestedScroll(shelfNestedScroll)
             ) {
-                items(visibleMoodChips, key = { it.first }) { (genreKey, genreLabelRes) ->
-                    val genreLabel = stringResource(genreLabelRes)
-                    val isResetChip = genreKey == "Semua"
-                    val isSelected = !isResetChip && selectedGenre == genreKey
-                    /* Warna effects 150ms + skala spring tipis saat
-                       terpilih; skala di graphicsLayer (tanpa relayout
-                       LazyRow). Reduce motion: snap, skala tetap 1. */
-                    val chipColorSpec: AnimationSpec<Color> =
-                        if (reduceMotion) snap() else MotionTokens.fastEffects()
-                    val chipScaleSpec: AnimationSpec<Float> =
-                        if (reduceMotion) snap() else MotionTokens.fastSpring()
-                    val chipScaleState = animateFloatAsState(
-                        targetValue = if (isSelected && !reduceMotion) 1.05f else 1f,
-                        animationSpec = chipScaleSpec,
-                        label = "home_chip_scale"
+                items(genreChips, key = { it.first }) { (key, label, icon) ->
+                    val selected = selectedGenre == key
+                    val chipColor by animateColorAsState(
+                        targetValue = if (selected) colors.accent
+                            else if (colors.isDark) PureWhite.copy(alpha = 0.075f) else PureWhite,
+                        animationSpec = if (reduceMotion) snap() else MotionTokens.fastEffects(),
+                        label = "mood"
                     )
-                    val chipBg by animateColorAsState(
-                        targetValue = when {
-                            isSelected -> colors.accent
-                            colors.isDark -> PureWhite.copy(alpha = 0.14f)
-                            else -> colors.card.copy(alpha = 0.9f)
-                        },
-                        animationSpec = chipColorSpec,
-                        label = "home_chip_bg"
-                    )
-                    val chipBorder by animateColorAsState(
-                        targetValue = when {
-                            isSelected -> colors.accent
-                            colors.isDark -> PureWhite.copy(alpha = 0.14f)
-                            else -> colors.border.copy(alpha = 0.6f)
-                        },
-                        animationSpec = chipColorSpec,
-                        label = "home_chip_border"
-                    )
-                    val chipContent by animateColorAsState(
-                        targetValue = if (isSelected) colors.background else colors.textPrimary,
-                        animationSpec = chipColorSpec,
-                        label = "home_chip_content"
-                    )
+                    val ink = if (selected) colors.background else colors.textPrimary
                     Box(
-                        modifier = Modifier
-                            .height(KuroSpacing.huge)
-                            .clickable {
-                                if (isResetChip || isSelected) {
-                                    if (selectedGenre != "Semua") {
-                                        selectedGenre = "Semua"
-                                        if (homeSections.isEmpty() && trendingTracks.isEmpty()) {
-                                            viewModel.loadTrending()
-                                        }
-                                    }
-                                } else {
-                                    selectedGenre = genreKey
-                                    viewModel.loadGenreTracks(genreKey)
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier.heightIn(min = 48.dp).selectable(
+                            selected = selected, role = Role.Tab,
+                            onClick = {
+                                if (selectedGenre != "Semua" && (selected || key == "Semua")) {
+                                    selectedGenre = "Semua"
+                                    if (homeSections.isEmpty() && trendingTracks.isEmpty()) viewModel.loadTrending()
+                                } else if (!selected) {
+                                    selectedGenre = key
+                                    viewModel.loadGenreTracks(key)
                                 }
-                            },
-                        contentAlignment = Alignment.Center
+                            }
+                        )
                     ) {
-                        Box(
+                        Row(
                             modifier = Modifier
-                                .height(36.dp)
-                                .graphicsLayer {
-                                    val chipScale = chipScaleState.value
-                                    scaleX = chipScale
-                                    scaleY = chipScale
-                                }
-                                .clip(RoundedCornerShape(KuroRadius.full))
-                                .background(chipBg)
-                                .border(1.dp, chipBorder, RoundedCornerShape(KuroRadius.full))
-                                .padding(horizontal = KuroSpacing.md),
-                            contentAlignment = Alignment.Center
+                                .background(chipColor, CircleShape)
+                                .border(1.dp, if (selected) Color.Transparent else colors.textPrimary.copy(0.09f), CircleShape)
+                                .padding(horizontal = 13.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                        if (isResetChip) {
-                            Icon(
-                                imageVector = Icons.Default.Close,
-                                contentDescription = genreLabel,
-                                tint = chipContent,
-                                modifier = Modifier.size(16.dp)
-                            )
-                        } else {
-                            Text(
-                                text = genreLabel,
-                                style = Typography.labelLarge.copy(
-                                    fontSize = 14.sp,
-                                    fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium
-                                ),
-                                color = chipContent,
-                                maxLines = 1,
-                                softWrap = false
-                            )
-                        }
+                            Icon(icon, null, Modifier.size(17.dp), tint = ink)
+                            Text(stringResource(label), style = Typography.labelLarge.copy(lineHeight = 18.sp),
+                                color = ink, maxLines = 1, softWrap = false)
                         }
                     }
                 }
@@ -449,9 +312,9 @@ fun HomeScreen(
             ) {
                 val activeGenreLabel = when (selectedGenre) {
                     "Semua" -> ""
-                    "FEmusic_new_releases" -> "New releases"
-                    "FEmusic_charts" -> "Charts"
-                    "FEmusic_moods_and_genres" -> "Moods & genres"
+                    "FEmusic_new_releases" -> stringResource(R.string.home_releases)
+                    "FEmusic_charts" -> stringResource(R.string.search_cat_charts)
+                    "FEmusic_moods_and_genres" -> stringResource(R.string.home_genres)
                     else -> genreChips.firstOrNull { it.first == selectedGenre }
                         ?.let { stringResource(it.second) } ?: selectedGenre
                 }
@@ -496,6 +359,11 @@ fun HomeScreen(
                         sections = contentState.sections,
                         listState = if (selectedGenre == "Semua") mainListState else genreListState,
                         currentTrackId = currentTrack?.id,
+                        isPlaying = isPlaybackPlaying,
+                        onPlayPause = { viewModel.togglePlayPause() },
+                        favoriteIds = favoriteIds,
+                        onFavorite = { viewModel.toggleFavorite(it) },
+                        showSpotlight = selectedGenre == "Semua",
                         shelfNestedScroll = shelfNestedScroll,
                         onItemTap = onSmartItemTap,
                         onPlayImmediately = { item, tracks -> viewModel.playHomeItem(item, tracks) },
@@ -535,19 +403,33 @@ fun HomeScreen(
                             item { Spacer(modifier = Modifier.height(130.dp)) }
                         }
                     }
-                    HomeUiState.Empty -> Box(
-                        modifier = Modifier.fillMaxSize(),
-                        contentAlignment = Alignment.Center
+                    HomeUiState.Empty -> Column(
+                        modifier = Modifier.fillMaxSize().padding(horizontal = 24.dp)
+                            .padding(bottom = if (currentTrack != null) 80.dp else 0.dp),
+                        verticalArrangement = Arrangement.Center,
+                        horizontalAlignment = Alignment.CenterHorizontally
                     ) {
+                        Icon(KuroIcons.Record, null, Modifier.size(52.dp), tint = colors.accent)
+                        Spacer(Modifier.height(16.dp))
                         Text(
-                            text = if (selectedGenre == "Semua") {
-                                stringResource(R.string.home_empty)
-                            } else {
-                                stringResource(R.string.home_no_songs_genre, activeGenreLabel)
-                            },
-                            style = Typography.bodyMedium,
-                            color = colors.textMuted
+                            if (selectedGenre == "Semua") stringResource(R.string.home_empty)
+                            else stringResource(R.string.home_no_songs_genre, activeGenreLabel),
+                            style = Typography.titleLarge, color = colors.textPrimary, textAlign = TextAlign.Center
                         )
+                        Text(stringResource(R.string.home_empty_hint), style = Typography.bodyMedium,
+                            color = colors.textSecondary, textAlign = TextAlign.Center)
+                        Spacer(Modifier.height(16.dp))
+                        Row {
+                            androidx.compose.material3.Button(
+                                onClick = {
+                                    if (selectedGenre == "Semua") viewModel.refreshHome()
+                                    else viewModel.loadGenreTracks(selectedGenre)
+                                }
+                            ) { Text(stringResource(R.string.action_retry)) }
+                            androidx.compose.material3.TextButton(onClick = onOpenSearchTab) {
+                                Text(stringResource(R.string.tab_search), color = colors.accent)
+                            }
+                        }
                     }
                 }
             }
@@ -615,7 +497,7 @@ fun HomeScreen(
             title = {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(
-                        imageVector = Icons.Outlined.History,
+                        imageVector = KuroIcons.History,
                         contentDescription = null,
                         tint = colors.textPrimary,
                         modifier = Modifier.size(24.dp)
@@ -766,65 +648,19 @@ private fun HomeTopBar(
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            AccountTopButton(
-                account = currentAccount,
-                onClick = onProfileClick
-            )
-            Spacer(modifier = Modifier.width(KuroSpacing.md))
-            Column {
-                val hour = remember { java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY) }
-                Text(
-                    text = stringResource(
-                        when (hour) {
-                            in 5..10 -> R.string.greeting_morning
-                            in 11..14 -> R.string.greeting_afternoon
-                            in 15..18 -> R.string.greeting_evening
-                            else -> R.string.greeting_night
-                        }
-                    ),
-                    style = Typography.headlineMedium.copy(
-                        fontSize = 20.sp,
-                        fontWeight = FontWeight.SemiBold
-                    ),
-                    color = colors.textPrimary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Text(
-                    text = "Kuro",
-                    style = Typography.bodySmall.copy(fontSize = 12.sp),
-                    color = colors.textMuted,
-                    maxLines = 1
-                )
-            }
+        Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+            Icon(KuroIcons.Wave, null, Modifier.size(30.dp), tint = colors.accent)
+            Spacer(Modifier.width(8.dp))
+            Text("Kuro", style = Typography.headlineLarge.copy(letterSpacing = (-1).sp),
+                color = colors.textPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
-
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            IconButton(
-                onClick = onRecentsClick,
-                modifier = Modifier.size(KuroSpacing.huge)
-            ) {
-                Icon(
-                    imageVector = Icons.Outlined.History,
-                    contentDescription = "History",
-                    tint = colors.textPrimary,
-                    modifier = Modifier.size(24.dp)
-                )
-            }
-            Spacer(modifier = Modifier.width(2.dp))
-            IconButton(
-                onClick = onSearchClick,
-                modifier = Modifier.size(KuroSpacing.huge)
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Search,
-                    contentDescription = "Search",
-                    tint = colors.textPrimary,
-                    modifier = Modifier.size(24.dp)
-                )
-            }
+        IconButton(onClick = onRecentsClick) {
+            Icon(KuroIcons.History, stringResource(R.string.home_recently_played), tint = colors.textPrimary)
         }
+        IconButton(onClick = onSearchClick) {
+            Icon(KuroIcons.Search, stringResource(R.string.tab_search), tint = colors.textPrimary)
+        }
+        AccountTopButton(account = currentAccount, onClick = onProfileClick)
     }
 }
 
@@ -848,25 +684,27 @@ fun AccountTopButton(
         ?: account?.email?.trim()?.take(1)?.uppercase()
         ?: "K"
 
+    val profile = stringResource(R.string.home_profile)
     val haptic = LocalHapticFeedback.current
     val interaction = remember { MutableInteractionSource() }
     Box(
         modifier = Modifier
-            .size(KuroSpacing.huge)
+            .size(48.dp)
+            .semantics { contentDescription = profile }
             .kuroElasticPress(interaction, pressedScale = 0.92f)
             .clip(CircleShape)
-            .background(if (!showPhoto) colors.accent else colors.card)
-            .border(1.dp, colors.border, CircleShape)
             .clickable(interactionSource = interaction, indication = null) {
                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                 onClick()
-            },
+            }
+            .padding(6.dp)
+            .background(if (showPhoto) colors.card else colors.accent, CircleShape),
         contentAlignment = Alignment.Center
     ) {
         if (showPhoto) {
             AsyncImage(
                 model = validatedAvatarUrl,
-                contentDescription = "Account Profile",
+                contentDescription = null,
                 contentScale = ContentScale.Crop,
                 onError = { avatarLoadFailed = true },
                 modifier = Modifier

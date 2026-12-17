@@ -343,4 +343,12 @@ You</string>
     <string name="widget_repeat_one">Repeat one</string>
     <string name="widget_repeat_all">Repeat all</string>
     <string name="widget_repeat_off">Repeat off</string>
+    <string name="home_shortcuts">Quick access</string>
+    <string name="home_explore">Explore</string>
+    <string name="home_releases">New releases</string>
+    <string name="home_genres">Moods and genres</string>
+    <string name="home_profile">Profile and settings</string>
+    <string name="home_output">Audio output</string>
+    <string name="home_empty_hint">Refresh or search for a song you like.</string>
+    <string name="home_add_favorite">Add to favorites</string>
 </resources>

@@ -1,93 +1,41 @@
 package com.ayashii.kuro.ui.screens
 
-import androidx.activity.compose.BackHandler
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.scaleIn
-import androidx.compose.animation.scaleOut
-import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.gestures.snapping.rememberSnapFlingBehavior
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.width
-import androidx.compose.ui.platform.LocalConfiguration
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.KeyboardArrowRight
-import androidx.compose.material.icons.filled.MoreVert
-import androidx.compose.animation.core.animateDpAsState
-import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.outlined.History
-import androidx.compose.material.icons.outlined.Mood
-import androidx.compose.material.icons.outlined.NewReleases
-import androidx.compose.material.icons.outlined.TrendingUp
-import com.ayashii.kuro.data.model.PlaylistBrowseDetails
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
-import androidx.compose.material3.pulltorefresh.PullToRefreshBox
-import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.geometry.CornerRadius
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
-import androidx.compose.ui.input.nestedscroll.NestedScrollSource
-import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
@@ -95,39 +43,23 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.ayashii.kuro.R
-import com.ayashii.kuro.data.auth.UserAccount
-import com.ayashii.kuro.data.model.HomeSection
-import com.ayashii.kuro.data.model.HomeSectionType
 import com.ayashii.kuro.data.model.ArtworkUrls
 import com.ayashii.kuro.data.model.Track
-import com.ayashii.kuro.ui.components.AddToPlaylistDialog
-import com.ayashii.kuro.ui.components.LoginWebViewDialog
-import com.ayashii.kuro.ui.components.PlaylistDetailSheet
-import com.ayashii.kuro.ui.components.ProfileMenuSheet
-import com.ayashii.kuro.ui.components.QueueBottomSheet
-import com.ayashii.kuro.ui.components.SettingsDialog
-import com.ayashii.kuro.ui.components.TrackItem
-import com.ayashii.kuro.ui.components.TrackOptionsBottomSheet
-import com.ayashii.kuro.ui.components.rememberReducedMotion
-import com.ayashii.kuro.ui.theme.KuroAppTheme
-import com.ayashii.kuro.ui.theme.KuroRadius
-import com.ayashii.kuro.ui.theme.KuroSpacing
 import com.ayashii.kuro.ui.motion.KuroFlowEngine.kuroElasticPress
 import com.ayashii.kuro.ui.motion.KuroMotion as MotionTokens
-import com.ayashii.kuro.ui.motion.KuroMotion
+import com.ayashii.kuro.ui.theme.ArtworkBucket
+import com.ayashii.kuro.ui.theme.KuroAppTheme
+import com.ayashii.kuro.ui.theme.KuroIcons
+import com.ayashii.kuro.ui.theme.KuroRadius
+import com.ayashii.kuro.ui.theme.KuroSpacing
 import com.ayashii.kuro.ui.theme.PureBlack
 import com.ayashii.kuro.ui.theme.PureWhite
 import com.ayashii.kuro.ui.theme.Typography
-import com.ayashii.kuro.ui.theme.ArtworkBucket
 import com.ayashii.kuro.ui.theme.artworkUrl
-import com.ayashii.kuro.ui.theme.dominantGradientBackground
-import com.ayashii.kuro.ui.theme.rememberDynamicDominantColor
-import com.ayashii.kuro.viewmodel.MusicViewModel
 
 private fun formatMixBadgeLabel(artist: String): String {
     val clean = artist.trim().ifBlank { "Kuro" }
@@ -145,166 +77,58 @@ private fun formatMixBadgeLabel(artist: String): String {
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun SpeedDialGridPage(
+    columns: Int,
     tracks: List<Track>,
     currentTrackId: String?,
     onTrackClick: (Track) -> Unit,
     onLongClick: (Track) -> Unit
 ) {
     val colors = KuroAppTheme.colors
-    val rows = tracks.chunked(2)
-
-    /* Lebar halaman = lebar layar - padding tepi 16dp x2. Tidak boleh
-       fillMaxWidth: di dalam LazyRow constraint lebarnya tak terbatas,
-       tile jadi melebar keluar layar dan section terlihat kosong. */
-    val pageWidth = (LocalConfiguration.current.screenWidthDp - 32).dp
-    Column(
-        modifier = Modifier.width(pageWidth),
-        verticalArrangement = Arrangement.spacedBy(KuroSpacing.sm)
-    ) {
-        rows.forEach { rowItems ->
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(KuroSpacing.sm)
-            ) {
-                rowItems.forEach { track ->
-                    val isPlaying = currentTrackId == track.id
-                    val tileShape = RoundedCornerShape(KuroRadius.xl)
-                    val tileInteraction = remember { MutableInteractionSource() }
-                    /* Warna dominan artwork digelapkan ke card: tile terasa
-                       menyatu dengan artwork, bukan kotak ditempel di atas abu.
-                       State-nya hanya dibaca di leaf background tile (fase
-                       draw) dan ekstraksinya memakai varian SMALL yang sama
-                       dengan gambar tile, ter-dedupe + terbatas konkurensinya
-                       di DynamicThemeHelper (audit efisiensi #2). */
-                    val dominantState = rememberDynamicDominantColor(
-                        imageUrl = track.artworkUrl(ArtworkBucket.SMALL),
-                        defaultColor = colors.card
-                    )
-
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(KuroSpacing.giant)
-                            .clip(tileShape)
-                            .dominantGradientBackground(dominantState) { dominant ->
-                                Brush.horizontalGradient(
-                                    listOf(lerp(dominant, colors.card, 0.55f), colors.card)
-                                )
-                            }
-                            .border(
-                                width = 1.dp,
-                                color = colors.border.copy(alpha = 0.35f),
-                                shape = tileShape
-                            )
-                            .combinedClickable(
-                                interactionSource = tileInteraction,
-                                indication = null,
-                                onClick = { onTrackClick(track) },
-                                onLongClick = { onLongClick(track) }
-                            )
+    val shape = RoundedCornerShape(15.dp)
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        tracks.chunked(columns).forEach { pair ->
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                pair.forEach { track ->
+                    val active = track.id == currentTrackId
+                    val surface = colors.card
+                    Row(
+                        modifier = Modifier.weight(1f)
+                            .clip(shape)
+                            .background(if (active) lerp(surface, colors.accent, 0.09f) else surface)
+                            .border(1.dp, if (active) colors.accent.copy(0.52f)
+                                else colors.textPrimary.copy(0.06f), shape)
+                            .combinedClickable(onClick = { onTrackClick(track) }, onLongClick = { onLongClick(track) })
+                            .heightIn(min = 60.dp)
+                            .padding(start = 6.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Row(
-                            modifier = Modifier.fillMaxSize(),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            /* Artwork full-bleed menempel tepi kiri, tanpa inset;
-                               sudut kirinya mengikuti radius tile lewat clip. */
-                            Box(
-                                modifier = Modifier
-                                    .size(KuroSpacing.giant)
-                                    .background(colors.surface)
-                            ) {
-                                AsyncImage(
-                                    model = ArtworkUrls.sanitizedArtworkUrl(track.artworkUrl(ArtworkBucket.SMALL)),
-                                    contentDescription = track.title,
-                                    contentScale = ContentScale.Crop,
-                                    modifier = Modifier.fillMaxSize()
-                                )
-                                /* Tepi kanan artwork memudar ke warna tile. */
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .dominantGradientBackground(dominantState) { dominant ->
-                                            Brush.horizontalGradient(
-                                                0.55f to Color.Transparent,
-                                                1.0f to lerp(dominant, colors.card, 0.55f)
-                                            )
-                                        }
-                                )
-                                if (isPlaying) {
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxSize()
-                                            .background(PureBlack.copy(alpha = 0.52f)),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Default.PlayArrow,
-                                            contentDescription = "Playing",
-                                            tint = PureWhite,
-                                            modifier = Modifier.size(22.dp)
-                                        )
-                                    }
-                                }
-                            }
-
-                            Column(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .padding(horizontal = KuroSpacing.md),
-                                verticalArrangement = Arrangement.Center
-                            ) {
-                                Text(
-                                    text = track.title,
-                                    style = Typography.labelLarge.copy(
-                                        fontWeight = FontWeight.SemiBold,
-                                        fontSize = 14.sp,
-                                        lineHeight = 18.sp
-                                    ),
-                                    color = colors.textPrimary,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                if (track.artist.isNotBlank()) {
-                                    Spacer(modifier = Modifier.height(KuroSpacing.xxs))
-                                    Text(
-                                        text = track.artist,
-                                        style = Typography.bodySmall.copy(fontSize = 12.sp, lineHeight = 16.sp),
-                                        color = colors.textSecondary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                            }
-
-                            if (track.isCollection || track.isArtistProfile) {
-                                Icon(
-                                    imageVector = Icons.Default.KeyboardArrowRight,
-                                    contentDescription = null,
-                                    tint = colors.textMuted,
-                                    modifier = Modifier
-                                        .padding(end = KuroSpacing.sm)
-                                        .size(16.dp)
-                                )
+                        Box(Modifier.size(44.dp)
+                            .clip(if (track.isArtistProfile) CircleShape else RoundedCornerShape(10.dp))
+                            .background(colors.border), contentAlignment = Alignment.Center) {
+                            Icon(KuroIcons.Record, null, tint = colors.textSecondary)
+                            AsyncImage(model = track.artworkUrl(ArtworkBucket.SMALL),
+                                contentDescription = null, contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize())
+                            if (active) {
+                                Box(Modifier.fillMaxSize().background(PureBlack.copy(0.55f)))
+                                Icon(KuroIcons.Wave, stringResource(R.string.player_now_playing),
+                                    Modifier.size(21.dp), tint = PureWhite)
                             }
                         }
-
-                        /* Signature: hairline putih tipis penanda yang berbunyi. */
-                        if (isPlaying) {
-                            Box(
-                                modifier = Modifier
-                                    .align(Alignment.BottomStart)
-                                    .fillMaxWidth()
-                                    .height(2.dp)
-                                    .background(colors.accent)
-                            )
+                        Spacer(Modifier.width(9.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(track.title, style = Typography.labelLarge.copy(lineHeight = 18.sp,
+                                fontWeight = FontWeight.SemiBold), color = if (active) colors.accent else colors.textPrimary,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            if (track.artist.isNotBlank()) {
+                                Spacer(Modifier.height(2.dp))
+                                Text(track.artist, style = Typography.bodySmall.copy(lineHeight = 16.sp),
+                                    color = colors.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
                         }
                     }
                 }
-
-                repeat((2 - rowItems.size).coerceAtLeast(0)) {
-                    Spacer(modifier = Modifier.weight(1f))
-                }
+                if (pair.size < columns) Spacer(Modifier.weight(1f))
             }
         }
     }
@@ -353,8 +177,8 @@ internal fun WideVideoMusicCard(
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
-                        painter = painterResource(R.drawable.ic_kuro_play),
-                        contentDescription = "Playing",
+                        imageVector = KuroIcons.Wave,
+                        contentDescription = stringResource(R.string.player_now_playing),
                         tint = PureWhite,
                         modifier = Modifier.size(28.dp)
                     )
@@ -390,7 +214,7 @@ internal fun HomeExploreQuickRow(
             .padding(start = 16.dp, end = 16.dp, top = 24.dp)
     ) {
         Text(
-            text = "Explore",
+            text = stringResource(R.string.home_explore),
             style = Typography.headlineSmall.copy(fontSize = 20.sp, fontWeight = FontWeight.SemiBold),
             color = colors.textPrimary
         )
@@ -400,9 +224,9 @@ internal fun HomeExploreQuickRow(
             horizontalArrangement = Arrangement.spacedBy(KuroSpacing.sm)
         ) {
             val tiles = listOf(
-                Triple(Icons.Outlined.NewReleases, "New releases", "FEmusic_new_releases"),
-                Triple(Icons.Outlined.TrendingUp, "Charts", "FEmusic_charts"),
-                Triple(Icons.Outlined.Mood, "Moods & genres", "FEmusic_moods_and_genres")
+                Triple(KuroIcons.Record, stringResource(R.string.home_releases), "FEmusic_new_releases"),
+                Triple(KuroIcons.Chart, stringResource(R.string.search_cat_charts), "FEmusic_charts"),
+                Triple(KuroIcons.Grid, stringResource(R.string.home_genres), "FEmusic_moods_and_genres")
             )
             val haptic = LocalHapticFeedback.current
             tiles.forEach { (icon, label, targetBrowseId) ->
@@ -504,8 +328,8 @@ fun YtmMusicCard(
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
-                        painter = painterResource(R.drawable.ic_kuro_play),
-                        contentDescription = "Playing",
+                        imageVector = KuroIcons.Wave,
+                        contentDescription = stringResource(R.string.player_now_playing),
                         tint = PureWhite,
                         modifier = Modifier.size(32.dp)
                     )
@@ -556,8 +380,8 @@ fun YtmMusicCard(
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
-                        imageVector = Icons.Default.PlayArrow,
-                        contentDescription = "Play Mix",
+                        imageVector = KuroIcons.Play,
+                        contentDescription = stringResource(R.string.search_action_play),
                         tint = PureWhite,
                         modifier = Modifier.size(18.dp)
                     )
@@ -614,7 +438,7 @@ internal fun HomeCompactTrackRow(
                 onClick = onClick,
                 onLongClick = onLongClick
             )
-            .padding(vertical = KuroSpacing.xs),
+            .padding(vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Box(
@@ -639,8 +463,8 @@ internal fun HomeCompactTrackRow(
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
-                        painter = painterResource(R.drawable.ic_kuro_play),
-                        contentDescription = "Playing",
+                        imageVector = KuroIcons.Wave,
+                        contentDescription = stringResource(R.string.player_now_playing),
                         tint = PureWhite,
                         modifier = Modifier.size(20.dp)
                     )
@@ -660,19 +484,23 @@ internal fun HomeCompactTrackRow(
             Text(
                 text = track.artist,
                 style = Typography.bodySmall.copy(fontSize = 12.sp),
-                color = colors.textMuted,
+                color = colors.textSecondary,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
+        }
+        if (track.durationSeconds > 0) {
+            Text(track.formattedDuration, style = Typography.bodySmall, color = colors.textSecondary,
+                modifier = Modifier.padding(start = 8.dp))
         }
         IconButton(
             onClick = onMoreClick,
             modifier = Modifier.size(KuroSpacing.huge)
         ) {
             Icon(
-                imageVector = Icons.Default.MoreVert,
-                contentDescription = "Options",
-                tint = colors.textMuted,
+                imageVector = KuroIcons.More,
+                contentDescription = stringResource(R.string.action_more),
+                tint = colors.textSecondary,
                 modifier = Modifier.size(20.dp)
             )
         }

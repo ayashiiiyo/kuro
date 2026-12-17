@@ -49,17 +49,19 @@ Kuro mengambil arah sebaliknya:
 
 ### 🧭 Navigasi Tiga Tab
 
-- **Home** — sapaan sesuai waktu, quick-pick dari riwayat dengarmu, dan rak
-  personal seperti lagu yang lagi sering diputar.
+- **Home** — filter suasana, rekomendasi lagu dengan sampul piringan hitam,
+  serta Akses cepat dan Pilihan Cepat yang bisa digeser per halaman.
+  Ketuk ikon hati untuk menyimpan rekomendasi ke favorit.
 - **Search** — pencarian lagu, album, artis, dan playlist, dengan saran
   pencarian saat mengetik.
 - **Library** — playlist lokal dan tersinkron, lagu yang disukai, unduhan
   offline, dan **Vibe**: layar mood, statistik dengar, dan shuffle personal
   yang dibuka dari Library.
 
-MiniPlayer selalu terlihat di atas navbar, dan FullPlayer menampilkan artwork
-penuh yang diam dan rapi — tidak menyusut saat pause, tidak berpindah lagu
-saat digeser.
+Beranda dan pemutar mini memakai tema monokrom dengan sampul lagu berwarna.
+Geser ke kiri untuk lagu berikutnya atau ke kanan untuk lagu sebelumnya.
+Pada layar sempit atau ukuran huruf besar, Akses cepat tampil dalam satu
+kolom dan tombol lagu berikutnya disembunyikan agar judul mudah dibaca.
 
 ### 🎤 Lirik Tersinkron & Terjemahan
 

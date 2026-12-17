@@ -342,4 +342,12 @@ Untukmu</string>
     <string name="widget_repeat_one">Ulangi satu lagu</string>
     <string name="widget_repeat_all">Ulangi semua lagu</string>
     <string name="widget_repeat_off">Pengulangan nonaktif</string>
+    <string name="home_shortcuts">Akses cepat</string>
+    <string name="home_explore">Jelajahi</string>
+    <string name="home_releases">Rilis baru</string>
+    <string name="home_genres">Mood dan genre</string>
+    <string name="home_profile">Profil dan pengaturan</string>
+    <string name="home_output">Output audio</string>
+    <string name="home_empty_hint">Coba muat ulang atau cari lagu yang kamu suka.</string>
+    <string name="home_add_favorite">Tambah ke favorit</string>
 </resources>

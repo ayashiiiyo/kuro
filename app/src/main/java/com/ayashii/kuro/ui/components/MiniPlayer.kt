@@ -18,6 +18,7 @@ import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -27,12 +28,12 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Speaker
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -51,12 +52,15 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
-import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -71,10 +75,10 @@ import com.ayashii.kuro.ui.motion.kuroPressScale
 import com.ayashii.kuro.ui.motion.rememberReduceMotion
 import com.ayashii.kuro.ui.theme.ArtworkBucket
 import com.ayashii.kuro.ui.theme.KuroAppTheme
-import com.ayashii.kuro.ui.theme.artworkUrl
-import com.ayashii.kuro.ui.theme.KuroRadius
+import com.ayashii.kuro.ui.theme.KuroIcons
 import com.ayashii.kuro.ui.theme.KuroSpacing
 import com.ayashii.kuro.ui.theme.Typography
+import com.ayashii.kuro.ui.theme.artworkUrl
 import kotlin.math.abs
 
 @OptIn(ExperimentalSharedTransitionApi::class)
@@ -128,9 +132,9 @@ fun MiniPlayer(
     )
 
     val liftProgress = ((-animatedOffsetY) / 140f).coerceIn(0f, 1f)
-    val dynamicCornerDp = (liftProgress * 16f).dp
-    /* Surface token card (#181818 dark) agar terpisah dari background & navbar. */
-    val solidContainerColor = colors.card
+    val compact = LocalConfiguration.current.screenWidthDp < 346 || LocalDensity.current.fontScale > 1.15f
+    val shape = RoundedCornerShape((20f + liftProgress * 6f).dp)
+    val surface = if (colors.isDark) Color(0xFF202020) else Color(0xFFF4F4F4)
 
     /* HERO MORPH: sharedBounds on the whole mini surface. Shared-element modifiers*/
     /* must come BEFORE size/clip/background so the bounds morph, then the visual*/
@@ -151,6 +155,7 @@ fun MiniPlayer(
 
     Column(
         modifier = morphedModifier
+            .padding(horizontal = 12.dp, vertical = 6.dp)
             .fillMaxWidth()
             .kuroElasticPress(
                 interactionSource,
@@ -164,8 +169,9 @@ fun MiniPlayer(
                 scaleY = liftScale
                 alpha = (1f - (liftProgress * 0.12f)).coerceIn(0.88f, 1f)
             }
-            .clip(RoundedCornerShape(topStart = dynamicCornerDp, topEnd = dynamicCornerDp))
-            .background(solidContainerColor)
+            .clip(shape)
+            .background(surface)
+            .border(1.dp, colors.textPrimary.copy(0.1f), shape)
             .clickable(interactionSource = interactionSource, indication = null) { onClick() }
             .pointerInput(track.id) {
                 detectDragGestures(
@@ -241,25 +247,18 @@ fun MiniPlayer(
                 )
             }
     ) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(1.dp)
-                .background(colors.border.copy(alpha = 0.55f))
-        )
-
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(KuroSpacing.giant)
-                .padding(horizontal = KuroSpacing.md)
+                .heightIn(min = 62.dp)
+                .padding(start = 9.dp, end = 4.dp, top = 3.dp)
                 .graphicsLayer {
                     translationX = animatedOffsetX * 0.42f
                 },
             verticalAlignment = Alignment.CenterVertically
         ) {
             Box(
-                modifier = Modifier.size(KuroSpacing.huge),
+                modifier = Modifier.size(44.dp),
                 contentAlignment = Alignment.Center
             ) {
                 AnimatedContent(
@@ -303,8 +302,8 @@ fun MiniPlayer(
                         model = artworkRequest,
                         contentDescription = animatedTrack.title,
                         modifier = artworkModifier
-                            .size(KuroSpacing.huge)
-                            .clip(RoundedCornerShape(KuroRadius.lg))
+                            .size(44.dp)
+                            .clip(RoundedCornerShape(12.dp))
                             .background(colors.card),
                         contentScale = ContentScale.Crop
                     )
@@ -359,7 +358,7 @@ fun MiniPlayer(
                             text = animatedTrack.artist,
                             style = Typography.bodySmall.copy(fontSize = 12.sp),
                             fontWeight = FontWeight.Normal,
-                            color = colors.textMuted,
+                            color = colors.textSecondary,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
@@ -379,9 +378,9 @@ fun MiniPlayer(
                 modifier = Modifier.size(KuroSpacing.huge)
             ) {
                 Icon(
-                    imageVector = Icons.Outlined.Speaker,
-                    contentDescription = "Cast / Audio Output",
-                    tint = colors.textMuted,
+                    imageVector = if (onAudioOutputClick != null) KuroIcons.Devices else KuroIcons.Heart,
+                    contentDescription = stringResource(if (onAudioOutputClick != null) R.string.home_output else R.string.home_add_favorite),
+                    tint = colors.textSecondary,
                     modifier = Modifier.size(20.dp)
                 )
             }
@@ -438,22 +437,31 @@ fun MiniPlayer(
                         label = "mini_playpause_morph"
                     ) { playing ->
                         Icon(
-                            painter = if (playing) painterResource(R.drawable.ic_kuro_pause) else painterResource(R.drawable.ic_kuro_play),
-                            contentDescription = if (playing) "Pause" else "Play",
-                            tint = colors.textPrimary,
-                            modifier = Modifier.size(24.dp)
+                            imageVector = if (playing) KuroIcons.Pause else KuroIcons.Play,
+                            contentDescription = stringResource(if (playing) R.string.widget_pause else R.string.search_action_play),
+                            tint = colors.background,
+                            modifier = Modifier.size(38.dp).background(colors.textPrimary, CircleShape).padding(10.dp)
                         )
                     }
                 }
             }
+            // Swiping the player still skips tracks when text needs this space.
+            if (!compact) {
+                IconButton(onClick = onSkipNextClick) {
+                    Icon(KuroIcons.Next, stringResource(R.string.widget_next_desc),
+                        Modifier.size(21.dp), tint = colors.textPrimary)
+                }
+            }
         }
 
-        val trackLineColor = colors.border.copy(alpha = 0.55f)
-        val activeLineColor = colors.textPrimary
+        val trackLineColor = colors.textPrimary.copy(alpha = 0.14f)
+        val activeLineColor = colors.accent
         Box(
             modifier = Modifier
                 .fillMaxWidth()
+                .padding(start = 18.dp, end = 18.dp, bottom = 6.dp)
                 .height(2.dp)
+                .clip(CircleShape)
                 .drawBehind {
                     val p = progressState.value.coerceIn(0f, 1f)
                     drawRect(color = trackLineColor, size = size)
