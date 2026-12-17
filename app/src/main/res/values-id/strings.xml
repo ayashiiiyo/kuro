@@ -284,7 +284,7 @@ Untukmu</string>
     <string name="widget_volume_desc">Tingkat volume</string>
     <string name="widget_volume_down_desc">Kecilkan volume</string>
     <string name="widget_volume_up_desc">Besarkan volume</string>
-    <string name="widget_preview_title">Midnight Drive</string>
+    <string name="widget_preview_title">Afterglow</string>
     <string name="widget_preview_artist">Kuro</string>
     <string name="update_downloading_percent">Mengunduh… %1$d%%</string>
     <string name="update_downloading">Mengunduh…</string>
@@ -337,4 +337,9 @@ Untukmu</string>
         <item quantity="one">Berikutnya • %1$d lagu</item>
         <item quantity="other">Berikutnya • %1$d lagu</item>
     </plurals>
+    <string name="widget_pause">Jeda</string>
+    <string name="widget_unfavorite">Hapus dari favorit</string>
+    <string name="widget_repeat_one">Ulangi satu lagu</string>
+    <string name="widget_repeat_all">Ulangi semua lagu</string>
+    <string name="widget_repeat_off">Pengulangan nonaktif</string>
 </resources>

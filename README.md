@@ -96,14 +96,18 @@ Vibe. Datanya tidak dikirim ke server mana pun.
 
 ## 🧩 Widget
 
-Dua widget home screen, keduanya mengikuti lagu yang sedang diputar dengan
-progress yang bergerak tiap detik:
+Kedua widget menampilkan sampul, judul, artis, waktu berjalan, dan sisa
+waktu. Indikator di samping judul muncul ketika musik diputar. Ketuk
+sampul atau judul untuk membuka pemutar penuh.
 
-- **Compact (4×2)** — artwork kecil persegi membulat, judul dan artis di
-  sampingnya, progress tipis dengan waktu berjalan dan sisa waktu, serta
-  tombol favorite, prev, play/pause, next, dan repeat.
-- **Large (4×3)** — artwork besar di kiri, judul dan artis, progress,
-  kontrol besar, repeat, dan tombol volume turun/naik yang berfungsi.
+Warna latar, tombol putar, dan bilah progres mengikuti warna dominan sampul.
+Sampul monokrom memakai aksen perak. Saat sampul belum tersedia, widget
+memakai aksen persik.
+
+- **Compact (4×2)** memuat tombol favorit, lagu sebelumnya, putar atau
+  jeda, lagu berikutnya, dan mode ulang dalam satu baris.
+- **Large (4×3)** memperbesar sampul dan menambahkan kontrol volume
+  di bawah baris pemutaran.
 
 > Widget yang sudah terpasang di ukuran lama mungkin perlu di-resize atau
 > dipasang ulang agar proporsinya pas; widget large lama yang masih 2×2
