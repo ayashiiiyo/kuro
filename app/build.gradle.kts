@@ -89,8 +89,8 @@ android {
         applicationId = "com.ayashii.kuro"
         minSdk = 26
         targetSdk = 34
-        versionCode = 87
-        versionName = "4.4.0"
+        versionCode = 86
+        versionName = "4.3.2"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -176,7 +176,6 @@ android {
 }
 
 dependencies {
-    testImplementation("junit:junit:4.13.2")
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs_nio:2.0.4")
 
     implementation("androidx.profileinstaller:profileinstaller:1.3.1")

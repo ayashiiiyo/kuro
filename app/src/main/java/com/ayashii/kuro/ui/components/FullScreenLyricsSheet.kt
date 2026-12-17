@@ -104,11 +104,6 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.ProgressBarRangeInfo
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.progressBarRangeInfo
-import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.semantics.setProgress
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -1001,20 +996,11 @@ private fun LyricsSeekBar(
         label = "seek_thumb"
     )
     val thumbPx = with(density) { thumbSize.toPx() }
-    val seekLabel = stringResource(R.string.lyrics_seek)
 
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .height(48.dp)
-            .semantics {
-                contentDescription = seekLabel
-                progressBarRangeInfo = ProgressBarRangeInfo(shown, 0f..1f)
-                setProgress { target ->
-                    latestOnSeek(target.coerceIn(0f, 1f))
-                    true
-                }
-            }
+            .height(32.dp)
             .onSizeChanged { widthPx = it.width.coerceAtLeast(1) }
             .pointerInput(Unit) {
                 detectTapGestures { offset ->

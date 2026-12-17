@@ -40,11 +40,13 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -116,42 +118,14 @@ fun PlaylistDetailSheet(
     val colors = KuroAppTheme.colors
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
-    val detailsKey = remember(details) { viewModel.playlistSource(details) }
-    val localId = remember(detailsKey) { viewModel.playlistManager.localCopyId(detailsKey) }
-    val playlists by viewModel.playlists.collectAsState()
-    val loaded by viewModel.playlistManager.isLoaded.collectAsState()
-    val isSavedToLibrary = playlists.any { it.id == localId }
-    val manager = remember(context) { OfflineMusicManager.getInstance(context) }
-    val offline by viewModel.offlineTracks.collectAsState()
-    val pending by manager.batchPending.collectAsState()
-    val playableTracks = remember(details.tracks) {
-        details.tracks.filterNot { it.isCollection || it.isArtistProfile }.distinctBy { it.id }
-    }
-    val missing = remember(playableTracks, offline) {
-        val saved = offline.mapTo(hashSetOf()) { it.track.id }
-        playableTracks.filterNot { it.id in saved }
-    }
-    val downloading = remember(pending, playableTracks) { playableTracks.any { it.id in pending } }
-    var confirmDownload by remember(detailsKey) { mutableStateOf(false) }
-    var requested by remember(detailsKey) { mutableStateOf(false) }
-    if (confirmDownload && missing.isNotEmpty()) {
-        androidx.compose.material3.AlertDialog(
-            onDismissRequest = { confirmDownload = false },
-            title = { Text(stringResource(R.string.batch_confirm, missing.size)) },
-            confirmButton = {
-                androidx.compose.material3.TextButton(onClick = {
-                    confirmDownload = false
-                    requested = true
-                    manager.downloadTracks(missing)
-                }) { Text(stringResource(R.string.batch_start)) }
-            },
-            dismissButton = {
-                androidx.compose.material3.TextButton(onClick = { confirmDownload = false }) {
-                    Text(stringResource(R.string.action_dismiss))
-                }
-            }
-        )
-    }
+    /* Keyed by a stable identity, not the display title: two different mixes can
+       share a title and would otherwise inherit each other's saved/downloaded
+       check state. */
+    val detailsKey = details.browseId ?: details.playlistId ?: details.title
+    var isSavedToLibrary by remember(detailsKey) { mutableStateOf(false) }
+    var isBatchDownloading by remember(detailsKey) { mutableStateOf(false) }
+    val downloadProgressState = viewModel.downloadProgress.collectAsState()
+    val downloadErrorsState = viewModel.downloadErrors.collectAsState()
 
     BackHandler {
         onDismiss()
@@ -167,6 +141,21 @@ fun PlaylistDetailSheet(
         ArtworkUrls.sanitizedArtworkUrl(details.thumbnailUrl)
             .artworkUrl(ArtworkBucket.LARGE)
             ?: details.tracks.firstOrNull()?.artworkUrl(ArtworkBucket.LARGE).orEmpty()
+    }
+    /* The batch check mark is tied to live progress: it clears as soon as none
+       of the queued tracks (nor any rejected one) are still pending, so a stuck
+       tick can never outlive the download it represents. */
+    LaunchedEffect(detailsKey, isBatchDownloading) {
+        if (isBatchDownloading) {
+            val watchedIds = details.tracks.take(25).map { it.id }
+            snapshotFlow {
+                val progress = downloadProgressState.value
+                val errors = downloadErrorsState.value
+                watchedIds.none { id -> progress.containsKey(id) || errors.containsKey(id) }
+            }.collect { allSettled ->
+                if (allSettled) isBatchDownloading = false
+            }
+        }
     }
     /* State warna dominan hanya dibaca di leaf background (fase draw),
        bukan di composition sheet (audit efisiensi #2). */
@@ -300,18 +289,6 @@ fun PlaylistDetailSheet(
                             )
                         }
 
-                        if (requested || downloading || playableTracks.size > missing.size) {
-                            Text(
-                                stringResource(R.string.batch_count, playableTracks.size - missing.size, playableTracks.size),
-                                color = colors.textSecondary, style = Typography.bodySmall
-                            )
-                            if (requested && !downloading && missing.isNotEmpty()) {
-                                androidx.compose.material3.TextButton(onClick = { confirmDownload = true }) {
-                                    Text(stringResource(R.string.batch_retry))
-                                }
-                            }
-                        }
-
                         if (details.description.isNotBlank()) {
                             Spacer(modifier = Modifier.height(6.dp))
                             Text(
@@ -339,16 +316,25 @@ fun PlaylistDetailSheet(
                                     .clip(CircleShape)
                                     .background(colors.card)
                                     .border(1.dp, colors.border, CircleShape)
-                                    .clickable(enabled = missing.isNotEmpty() && !downloading) {
+                                    .clickable(enabled = details.tracks.isNotEmpty()) {
                                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        confirmDownload = true
+                                        isBatchDownloading = true
+                                        /* Batch entry point, not 25 single
+                                           downloads: OfflineMusicManager gates
+                                           resolve + transfer behind a
+                                           Semaphore(2) so the batch does not
+                                           compete with playback (efficiency
+                                           audit #6). Queued tracks keep their
+                                           progress entry, which the batch
+                                           check above watches. */
+                                        OfflineMusicManager.getInstance(context)
+                                            .downloadTracks(details.tracks.take(25))
                                     },
                                 contentAlignment = Alignment.Center
                             ) {
                                 Icon(
-                                    imageVector = if (missing.isEmpty() && playableTracks.isNotEmpty())
-                                        Icons.Default.Check else Icons.Outlined.Download,
-                                    contentDescription = stringResource(R.string.batch_start),
+                                    imageVector = if (isBatchDownloading) Icons.Default.Check else Icons.Outlined.Download,
+                                    contentDescription = "Download Mix",
                                     tint = colors.textPrimary,
                                     modifier = Modifier.size(20.dp)
                                 )
@@ -360,12 +346,10 @@ fun PlaylistDetailSheet(
                                     .clip(CircleShape)
                                     .background(if (isSavedToLibrary) colors.accent else colors.card)
                                     .border(1.dp, colors.border, CircleShape)
-                                    .clickable(enabled = loaded && details.tracks.isNotEmpty() && !isSavedToLibrary) {
+                                    .clickable(enabled = details.tracks.isNotEmpty() && !isSavedToLibrary) {
                                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        if (!viewModel.saveBrowseDetailsAsPlaylist(details)) {
-                                            android.widget.Toast.makeText(context, R.string.playlist_capacity,
-                                                android.widget.Toast.LENGTH_LONG).show()
-                                        }
+                                        viewModel.saveBrowseDetailsAsPlaylist(details)
+                                        isSavedToLibrary = true
                                     },
                                 contentAlignment = Alignment.Center
                             ) {

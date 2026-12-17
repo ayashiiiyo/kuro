@@ -1,5 +1,191 @@
-<ImageView xmlns:android="http://schemas.android.com/apk/res/android"
-    android:layout_width="match_parent" android:layout_height="match_parent"
-    android:contentDescription="@string/widget_square_description"
-    android:scaleType="fitCenter"
-    android:src="@drawable/widget_preview_large_raster" />
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools"
+    android:id="@+id/widget_root"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@drawable/widget_background"
+    android:clipToOutline="true"
+    android:orientation="horizontal"
+    android:padding="16dp"
+    tools:targetApi="s">
+
+    <!-- Reference layout: large rounded artwork on the left, title/artist,
+         progress, big controls and a working volume row on the right.
+         Artwork is centerCrop inside a weighted frame, so odd widget
+         sizes crop instead of squashing. -->
+    <ImageView
+        android:id="@+id/widget_artwork"
+        android:layout_width="0dp"
+        android:layout_height="match_parent"
+        android:layout_weight="42"
+        android:contentDescription="@string/widget_artwork_desc"
+        android:scaleType="centerCrop"
+        android:src="@drawable/widget_artwork_placeholder" />
+
+    <LinearLayout
+        android:layout_width="0dp"
+        android:layout_height="match_parent"
+        android:layout_marginStart="18dp"
+        android:layout_weight="58"
+        android:orientation="vertical">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <LinearLayout
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:orientation="vertical">
+
+                <TextView
+                    android:id="@+id/widget_title"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:ellipsize="end"
+                    android:fontFamily="sans-serif-medium"
+                    android:maxLines="1"
+                    android:text="@string/widget_preview_title"
+                    android:textColor="#FFFFFF"
+                    android:textSize="18sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/widget_artist"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="3dp"
+                    android:ellipsize="end"
+                    android:maxLines="1"
+                    android:text="@string/widget_preview_artist"
+                    android:textColor="#A1A1AA"
+                    android:textSize="14sp" />
+            </LinearLayout>
+
+            <ImageView
+                android:id="@+id/widget_repeat"
+                android:layout_width="36dp"
+                android:layout_height="36dp"
+                android:contentDescription="@string/widget_repeat_desc"
+                android:padding="8dp"
+                android:scaleType="centerInside"
+                android:src="@drawable/ic_notif_repeat_off" />
+        </LinearLayout>
+
+        <ImageView
+            android:id="@+id/widget_progress_wave"
+            android:layout_width="match_parent"
+            android:layout_height="14dp"
+            android:layout_marginTop="14dp"
+            android:contentDescription="@string/widget_progress_desc"
+            android:scaleType="fitXY"
+            android:src="@drawable/widget_preview_hairline" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal">
+
+            <TextView
+                android:id="@+id/widget_time_elapsed"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="1:03"
+                android:textColor="#8E8E96"
+                android:textSize="11sp" />
+
+            <TextView
+                android:layout_width="0dp"
+                android:layout_height="1dp"
+                android:layout_weight="1" />
+
+            <TextView
+                android:id="@+id/widget_time_total"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="2:22"
+                android:textColor="#8E8E96"
+                android:textSize="11sp" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_weight="1"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <ImageView
+                android:id="@+id/widget_previous"
+                android:layout_width="0dp"
+                android:layout_height="52dp"
+                android:layout_weight="1"
+                android:contentDescription="@string/widget_previous_desc"
+                android:padding="12dp"
+                android:scaleType="centerInside"
+                android:src="@drawable/ic_kuro_rewind"
+                android:tint="#FFFFFF" />
+
+            <ImageView
+                android:id="@+id/widget_play"
+                android:layout_width="0dp"
+                android:layout_height="56dp"
+                android:layout_weight="1"
+                android:contentDescription="@string/widget_play_desc"
+                android:padding="10dp"
+                android:scaleType="centerInside"
+                android:src="@drawable/ic_kuro_pause"
+                android:tint="#FFFFFF" />
+
+            <ImageView
+                android:id="@+id/widget_next"
+                android:layout_width="0dp"
+                android:layout_height="52dp"
+                android:layout_weight="1"
+                android:contentDescription="@string/widget_next_desc"
+                android:padding="12dp"
+                android:scaleType="centerInside"
+                android:src="@drawable/ic_kuro_fast_forward"
+                android:tint="#FFFFFF" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <ImageView
+                android:id="@+id/widget_volume_down"
+                android:layout_width="36dp"
+                android:layout_height="36dp"
+                android:contentDescription="@string/widget_volume_down_desc"
+                android:padding="9dp"
+                android:scaleType="centerInside"
+                android:src="@drawable/ic_widget_volume_down" />
+
+            <ImageView
+                android:id="@+id/widget_volume_level"
+                android:layout_width="0dp"
+                android:layout_height="14dp"
+                android:layout_marginStart="4dp"
+                android:layout_marginEnd="4dp"
+                android:layout_weight="1"
+                android:contentDescription="@string/widget_volume_desc"
+                android:scaleType="fitXY"
+                android:src="@drawable/widget_preview_hairline" />
+
+            <ImageView
+                android:id="@+id/widget_volume_up"
+                android:layout_width="36dp"
+                android:layout_height="36dp"
+                android:contentDescription="@string/widget_volume_up_desc"
+                android:padding="9dp"
+                android:scaleType="centerInside"
+                android:src="@drawable/ic_widget_volume_up" />
+        </LinearLayout>
+    </LinearLayout>
+</LinearLayout>

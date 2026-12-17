@@ -1,9 +1,15 @@
 package com.ayashii.kuro.ui.navigation
 
 import androidx.annotation.StringRes
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.QueueMusic
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.outlined.Home
+import androidx.compose.material.icons.outlined.QueueMusic
+import androidx.compose.material.icons.outlined.Search
 import androidx.compose.ui.graphics.vector.ImageVector
 import com.ayashii.kuro.R
-import com.ayashii.kuro.ui.theme.KuroIcons
 
 /**
  * Tiga tab utama. Vibe bukan tab lagi: ia dibuka sebagai section dari
@@ -16,9 +22,9 @@ sealed class Screen(
     val icon: ImageVector,
     val selectedIcon: ImageVector
 ) {
-    object Home : Screen("home", R.string.tab_home, KuroIcons.Home, KuroIcons.HomeActive)
-    object Search : Screen("search", R.string.tab_search, KuroIcons.Search, KuroIcons.SearchActive)
-    object Library : Screen("library", R.string.tab_library, KuroIcons.Library, KuroIcons.LibraryActive)
+    object Home : Screen("home", R.string.tab_home, Icons.Outlined.Home, Icons.Default.Home)
+    object Search : Screen("search", R.string.tab_search, Icons.Outlined.Search, Icons.Default.Search)
+    object Library : Screen("library", R.string.tab_library, Icons.Outlined.QueueMusic, Icons.Default.QueueMusic)
 
     companion object {
         val bottomNavItems = listOf(Home, Search, Library)

@@ -49,19 +49,17 @@ Kuro mengambil arah sebaliknya:
 
 ### 🧭 Navigasi Tiga Tab
 
-- **Home** — filter suasana, rekomendasi lagu dengan sampul piringan hitam,
-  serta Akses cepat dan Pilihan Cepat yang bisa digeser per halaman.
-  Ketuk ikon hati untuk menyimpan rekomendasi ke favorit.
+- **Home** — sapaan sesuai waktu, quick-pick dari riwayat dengarmu, dan rak
+  personal seperti lagu yang lagi sering diputar.
 - **Search** — pencarian lagu, album, artis, dan playlist, dengan saran
   pencarian saat mengetik.
 - **Library** — playlist lokal dan tersinkron, lagu yang disukai, unduhan
   offline, dan **Vibe**: layar mood, statistik dengar, dan shuffle personal
   yang dibuka dari Library.
 
-Beranda dan pemutar mini memakai tema monokrom dengan sampul lagu berwarna.
-Geser ke kiri untuk lagu berikutnya atau ke kanan untuk lagu sebelumnya.
-Pada layar sempit atau ukuran huruf besar, Akses cepat tampil dalam satu
-kolom dan tombol lagu berikutnya disembunyikan agar judul mudah dibaca.
+MiniPlayer selalu terlihat di atas navbar, dan FullPlayer menampilkan artwork
+penuh yang diam dan rapi — tidak menyusut saat pause, tidak berpindah lagu
+saat digeser.
 
 ### 🎤 Lirik Tersinkron & Terjemahan
 
@@ -98,18 +96,14 @@ Vibe. Datanya tidak dikirim ke server mana pun.
 
 ## 🧩 Widget
 
-Kedua widget menampilkan sampul, judul, artis, waktu berjalan, dan sisa
-waktu. Indikator di samping judul muncul ketika musik diputar. Ketuk
-sampul atau judul untuk membuka pemutar penuh.
+Dua widget home screen, keduanya mengikuti lagu yang sedang diputar dengan
+progress yang bergerak tiap detik:
 
-Warna latar, tombol putar, dan bilah progres mengikuti warna dominan sampul.
-Sampul monokrom memakai aksen perak. Saat sampul belum tersedia, widget
-memakai aksen persik.
-
-- **Compact (4×2)** memuat tombol favorit, lagu sebelumnya, putar atau
-  jeda, lagu berikutnya, dan mode ulang dalam satu baris.
-- **Large (4×3)** memperbesar sampul dan menambahkan kontrol volume
-  di bawah baris pemutaran.
+- **Compact (4×2)** — artwork kecil persegi membulat, judul dan artis di
+  sampingnya, progress tipis dengan waktu berjalan dan sisa waktu, serta
+  tombol favorite, prev, play/pause, next, dan repeat.
+- **Large (4×3)** — artwork besar di kiri, judul dan artis, progress,
+  kontrol besar, repeat, dan tombol volume turun/naik yang berfungsi.
 
 > Widget yang sudah terpasang di ukuran lama mungkin perlu di-resize atau
 > dipasang ulang agar proporsinya pas; widget large lama yang masih 2×2

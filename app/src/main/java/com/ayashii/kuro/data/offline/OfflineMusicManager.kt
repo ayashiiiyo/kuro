@@ -326,17 +326,14 @@ class OfflineMusicManager private constructor(private val context: Context) {
         }.getOrNull()
     }
 
-    private fun deleteTargetUri(uriStr: String?): Boolean {
-        if (uriStr.isNullOrBlank()) return false
-        return try {
+    private fun deleteTargetUri(uriStr: String?) {
+        if (uriStr.isNullOrBlank()) return
+        runCatching {
             if (uriStr.startsWith("content://")) {
                 DocumentsContract.deleteDocument(context.contentResolver, Uri.parse(uriStr))
             } else {
-                val file = File(uriStr.removePrefix("file://"))
-                file.delete() || java.nio.file.Files.notExists(file.toPath())
+                File(uriStr.removePrefix("file://")).delete()
             }
-        } catch (_: Exception) {
-            false
         }
     }
 
@@ -423,33 +420,14 @@ class OfflineMusicManager private constructor(private val context: Context) {
         startDownload(track, subQuality, gate = null)
     }
 
-    private val _batchPending = MutableStateFlow<Set<String>>(emptySet())
-    val batchPending = _batchPending.asStateFlow()
-
-    /* Queue ids in one update. Only two transfer jobs per batch need to exist at once. */
-    @Synchronized
+    /* Batch entry point: every track is claimed up front (progress entry, so
+       the UI sees the whole batch as pending) but resolve + transfer run
+       under [batchDownloadSemaphore], at most two at a time. */
     fun downloadTracks(
         tracks: List<Track>,
         subQuality: AudioSubQuality = SettingsManager.getInstance().downloadSubQuality.value
     ) {
-        val pending = _batchPending.value
-        val missing = tracks.distinctBy { it.id }.filter {
-            it.id !in pending && offlineTrackById(it.id) == null
-        }
-        if (missing.isEmpty()) return
-        val ids = missing.map { it.id }.toSet()
-        _batchPending.update { it + ids }
-        scope.launch {
-            try {
-                for (pair in missing.chunked(2)) {
-                    pair.filter { offlineTrackById(it.id) == null }
-                        .mapNotNull { startDownload(it, subQuality, batchDownloadSemaphore) }
-                        .forEach { it.join() }
-                }
-            } finally {
-                _batchPending.update { it - ids }
-            }
-        }
+        tracks.forEach { track -> startDownload(track, subQuality, gate = batchDownloadSemaphore) }
     }
 
     /* Run-3 #10: the index load guard admits ~4,600 entries
@@ -465,14 +443,14 @@ class OfflineMusicManager private constructor(private val context: Context) {
             offlineTrackById(trackId) == null
     }
 
-    private fun startDownload(track: Track, subQuality: AudioSubQuality, gate: Semaphore?): Job? {
+    private fun startDownload(track: Track, subQuality: AudioSubQuality, gate: Semaphore?) {
         if (offlineIndexFullFor(track.id)) {
             recordDownloadError(
                 track.id,
                 "Offline library is full ($MAX_OFFLINE_TRACKS downloads); " +
                     "delete some downloads first"
             )
-            return null
+            return
         }
         var alreadyRunning = false
         _downloadProgress.update { current ->
@@ -483,10 +461,10 @@ class OfflineMusicManager private constructor(private val context: Context) {
                 current + (track.id to 0.02f)
             }
         }
-        if (alreadyRunning) return null
+        if (alreadyRunning) return
         _downloadErrors.update { it - track.id }
 
-        return scope.launch {
+        scope.launch {
             /* acquire() is cancellable: a job cancelled while queued behind
                the batch gate never starts resolving or transferring, and its
                progress entry is dropped by the catch below. The permit is
@@ -800,14 +778,7 @@ class OfflineMusicManager private constructor(private val context: Context) {
                     /* localUri is the document this download published and*/
                     /* recorded, so it is Kuro's to remove, including files*/
                     /* recorded by older versions under a plain display name.*/
-                    if (!deleteTargetUri(entry.localUri)) {
-                        val error = context.getString(com.ayashii.kuro.R.string.offline_delete_failed)
-                        recordDownloadError(trackId, error)
-                        scope.launch(Dispatchers.Main) {
-                            android.widget.Toast.makeText(context, error, android.widget.Toast.LENGTH_LONG).show()
-                        }
-                        return@launch
-                    }
+                    deleteTargetUri(entry.localUri)
                     /* A stored thumbnail URI is not always a file Kuro*/
                     /* created: a track whose artwork already was a local*/
                     /* content/file URI keeps that URI, and deleting the*/

@@ -799,27 +799,77 @@ class PlaylistManager private constructor(context: Context) {
         return newPlaylist
     }
 
-    /* A stable local id keeps a saved copy separate from account-owned synced rows. */
-    fun localCopyId(source: String): String =
-        UUID.nameUUIDFromBytes("kuro:local:$source".toByteArray()).toString()
-
+    /* Creates a playlist with all tracks in one mutation and one persist
+       (finding 25). Saving a large browse playlist previously called
+       addTrackToPlaylist per track, queueing a full-library serialization
+       per track. Duplicate ids (within the batch) are dropped, matching
+       addTrackToPlaylist's per-track dedupe. */
     @Synchronized
-    fun createPlaylistWithTracks(source: String, name: String, tracks: List<Track>): Boolean {
-        if (!_isLoaded.value || tracks.isEmpty()) return false
-        val id = localCopyId(source)
-        if (_playlists.value.any { it.id == id }) return true
+    fun createPlaylistWithTracks(name: String, tracks: List<Track>): Playlist {
         val trimmed = cappedPlaylistName(name, "Playlist Baru")
         val current = _playlists.value
-        val seen = HashSet<String>()
-        val kept = ArrayList<Track>()
-        for (track in tracks) {
-            val capped = cappedStoredTrack(track) ?: return false
-            if (seen.add(capped.id)) kept.add(capped)
+        /* Run-3 #12: tracks are field-capped/deduped, then taken
+           in order only while the whole library stays within
+           budget (truncated save, existing library untouched).
+           Running totals keep this linear instead of re-measuring
+           the library per track. If even the empty playlist would
+           exceed the budget, it is returned unstored, matching
+           createPlaylist. */
+        val trackLimit = maxOf(
+            MAX_TOTAL_STORED_TRACKS,
+            current.sumOf { it.tracks.size }
+        )
+        val nodeLimit = maxOf(
+            MAX_LIBRARY_NODE_BUDGET,
+            estimatedLibraryNodes(current)
+        )
+        val charLimit = maxOf(
+            MAX_LIBRARY_ESTIMATED_CHARS,
+            estimatedLibraryChars(current)
+        )
+        var totalTracks = current.sumOf { it.tracks.size }
+        var totalNodes = estimatedLibraryNodes(current) + 13L
+        var totalChars = estimatedLibraryChars(current) + 256L +
+            trimmed.length + 36L
+        val seenIds = HashSet<String>()
+        val keptTracks = ArrayList<Track>()
+        if (current.size + 1 <= maxOf(MAX_STORED_PLAYLISTS, current.size) &&
+            totalNodes <= nodeLimit && totalChars <= charLimit
+        ) {
+            for (track in tracks) {
+                val capped = cappedStoredTrack(track) ?: continue
+                if (!seenIds.add(capped.id)) continue
+                val trackChars = estimatedTrackChars(capped)
+                if (totalTracks + 1 > trackLimit ||
+                    totalNodes + 13L > nodeLimit ||
+                    totalChars + trackChars > charLimit
+                ) {
+                    break
+                }
+                keptTracks.add(capped)
+                totalTracks++
+                totalNodes += 13L
+                totalChars += trackChars
+            }
+            val newPlaylist = Playlist(
+                id = UUID.randomUUID().toString(),
+                name = trimmed,
+                createdAt = System.currentTimeMillis(),
+                tracks = keptTracks
+            )
+            val candidate = ArrayList<Playlist>(current.size + 1).apply {
+                add(newPlaylist)
+                addAll(current)
+            }
+            savePlaylists(candidate)
+            return newPlaylist
         }
-        val candidate = listOf(Playlist(id = id, name = trimmed, tracks = kept)) + current
-        if (!libraryWithinBudget(candidate, current)) return false
-        savePlaylists(candidate)
-        return true
+        return Playlist(
+            id = UUID.randomUUID().toString(),
+            name = trimmed,
+            createdAt = System.currentTimeMillis(),
+            tracks = emptyList()
+        )
     }
 
     @Synchronized

@@ -1031,7 +1031,7 @@ fun FullPlayerSheet(
             }
 
             /* Authentic YouTube Music 2026 Split-View Up Next / Mix Bottom Handle Drawer */
-            val upcoming by viewModel.upcoming.collectAsState()
+            val queueTracks by viewModel.queueState.collectAsState()
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1079,7 +1079,7 @@ fun FullPlayerSheet(
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = androidx.compose.ui.res.pluralStringResource(R.plurals.up_next_count, upcoming.size, upcoming.size),
+                            text = stringResource(R.string.player_up_next_count, queueTracks.size.coerceAtLeast(1)),
                             style = Typography.labelSmall.copy(fontSize = 12.sp),
                             color = colors.textMuted,
                             maxLines = 1,

@@ -708,6 +708,9 @@ fn extract_artist_and_duration(
                 duration_sec = d;
                 continue;
             }
+            if is_metadata_noise(txt) {
+                continue;
+            }
             let browse_id = run
                 .pointer("/navigationEndpoint/browseEndpoint/browseId")
                 .and_then(|v| v.as_str())
@@ -719,7 +722,7 @@ fn extract_artist_and_duration(
                 if artist.is_empty() {
                     artist = txt.to_string();
                 }
-            } else if fallback_artist.is_empty() && !is_metadata_noise(txt) {
+            } else if fallback_artist.is_empty() {
                 fallback_artist = txt.to_string();
             }
         }
@@ -924,7 +927,7 @@ mod tests {
             );
             json.push_str(&i.to_string());
             json.push_str(
-                r#""}]}}},{"musicResponsiveListItemFlexColumnRenderer":{"text":{"runs":[{"text":"Some Artist"}]}}}]}}"#,
+                r#""}]}}},{"musicResponsiveListItemFlexColumnRenderer":{"text":{"runs":[{"text":"Artist"}]}}}]}}"#,
             );
         }
         json.push_str("]}}]}}}}]}}}");
@@ -944,18 +947,7 @@ mod tests {
 
         let tracks = parse_ytm_search(&search_json(3));
         assert_eq!(tracks.len(), 3);
-        assert_eq!(tracks[0].artist, "Some Artist");
-    }
-
-    #[test]
-    fn artist_label_requires_artist_endpoint() {
-        let label = search_json(1).replace("Some Artist", "Artist");
-        assert_eq!(parse_ytm_search(&label)[0].artist, "Unknown Artist");
-        let named = label.replace(
-            r#"{"text":"Artist"}"#,
-            r#"{"text":"Artist","navigationEndpoint":{"browseEndpoint":{"browseId":"UCexample"}}}"#,
-        );
-        assert_eq!(parse_ytm_search(&named)[0].artist, "Artist");
+        assert_eq!(tracks[0].artist, "Artist");
     }
 
     #[test]

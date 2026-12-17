@@ -68,6 +68,7 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -84,6 +85,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -106,14 +108,15 @@ import com.ayashii.kuro.ui.components.rememberPlaybackProgressRatioState
 import com.ayashii.kuro.ui.motion.KuroFlowEngine
 import com.ayashii.kuro.ui.motion.KuroFlowEngine.kuroFlowPagerTransition
 import com.ayashii.kuro.ui.motion.KuroMotion as FlowMotion
-import com.ayashii.kuro.ui.motion.KuroMotion as ThemeKuroMotion
 import com.ayashii.kuro.ui.motion.rememberReduceMotion
 import com.ayashii.kuro.ui.navigation.Screen
 import com.ayashii.kuro.ui.screens.HomeScreen
 import com.ayashii.kuro.ui.screens.LibraryScreen
 import com.ayashii.kuro.ui.screens.SearchScreen
 import com.ayashii.kuro.ui.theme.KuroAppTheme
+import com.ayashii.kuro.ui.theme.KuroRadius
 import com.ayashii.kuro.ui.theme.KuroSpacing
+import com.ayashii.kuro.ui.motion.KuroMotion as ThemeKuroMotion
 import com.ayashii.kuro.ui.theme.KuroTheme
 import com.ayashii.kuro.viewmodel.MusicViewModel
 import kotlinx.coroutines.flow.collectLatest
@@ -276,10 +279,12 @@ fun MainAppScreen(viewModel: MusicViewModel, onPageChanged: (Int) -> Unit = {}) 
     } else null
     var navSwipeOffsetX by remember { mutableFloatStateOf(0f) }
 
-    // The player lives outside Scaffold. Share the navigation dimensions from
-    // the first frame so the player never briefly overlaps the tab buttons.
-    val tabBarHeight = 68.dp
-    val dividerHeight = 1.dp
+    /**
+     * Bottom bar height captured once per composition; the SharedTransitionLayout
+     * hero layer lives OUTSIDE the Scaffold content lambda so it cannot receive
+     * innerPadding directly and re-applies this inset for the MiniPlayer host.
+     */
+    var bottomBarHeightPx by remember { mutableIntStateOf(0) }
 
     /* Sekali di level layar; dipakai navbar (pill/ikon/label) dan
        navigasi tab di bawah. */
@@ -359,20 +364,21 @@ fun MainAppScreen(viewModel: MusicViewModel, onPageChanged: (Int) -> Unit = {}) 
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(colors.background)
+                        .background(colors.surface.copy(alpha = 0.96f))
+                        .onSizeChanged { size -> bottomBarHeightPx = size.height }
                 ) {
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(dividerHeight)
+                            .height(1.dp)
                             .background(colors.border.copy(alpha = 0.5f))
                     )
                     BoxWithConstraints(
                         modifier = Modifier
                             .fillMaxWidth()
                             .navigationBarsPadding()
-                            .height(tabBarHeight)
-                            .padding(horizontal = KuroSpacing.sm, vertical = 6.dp)
+                            .height(64.dp)
+                            .padding(horizontal = KuroSpacing.sm, vertical = KuroSpacing.xs)
                             .pointerInput(pagerState.currentPage) {
                                 detectHorizontalDragGestures(
                                     onDragStart = { navSwipeOffsetX = 0f },
@@ -398,7 +404,15 @@ fun MainAppScreen(viewModel: MusicViewModel, onPageChanged: (Int) -> Unit = {}) 
                         val density = LocalDensity.current
                         val tabWidthDp = maxWidth / navItems.size
                         val tabWidthPx = with(density) { tabWidthDp.toPx() }
-                        val pillColor = colors.accent.copy(alpha = 0.16f)
+                        /* Pill aktif: surface step + hairline, tenang tanpa glow. */
+                        val pillColorSpec: AnimationSpec<Color> =
+                            if (reduceMotion) snap()
+                            else tween(240, easing = KuroFlowEngine.EmphasizedDecelerate)
+                        val pillColor by animateColorAsState(
+                            targetValue = colors.card,
+                            animationSpec = pillColorSpec,
+                            label = "nav_pill_color"
+                        )
                         /* ColorOS 17-style Floating Island sliding active pill.
                            Offset pager dibaca hanya di fase layer: sebelumnya
                            livePage dibaca di composition + dikejar
@@ -414,7 +428,7 @@ fun MainAppScreen(viewModel: MusicViewModel, onPageChanged: (Int) -> Unit = {}) 
                         Box(
                             modifier = Modifier
                                 .width(tabWidthDp)
-                                .height(32.dp)
+                                .fillMaxHeight()
                                 .graphicsLayer {
                                     val offsetFraction =
                                         pagerState.currentPageOffsetFraction
@@ -445,9 +459,14 @@ fun MainAppScreen(viewModel: MusicViewModel, onPageChanged: (Int) -> Unit = {}) 
                                         1f + stretchFraction * 0.08f
                                     }
                                 }
-                                .padding(horizontal = ((tabWidthDp - 54.dp) / 2).coerceAtLeast(0.dp))
-                                .clip(RoundedCornerShape(16.dp))
+                                .padding(horizontal = KuroSpacing.xs, vertical = KuroSpacing.xxs)
+                                .clip(RoundedCornerShape(KuroRadius.xxl))
                                 .background(pillColor)
+                                .border(
+                                    1.dp,
+                                    colors.border.copy(alpha = 0.5f),
+                                    RoundedCornerShape(KuroRadius.xxl)
+                                )
                         )
 
                         Row(
@@ -457,10 +476,22 @@ fun MainAppScreen(viewModel: MusicViewModel, onPageChanged: (Int) -> Unit = {}) 
                         ) {
                             navItems.forEachIndexed { index, screen ->
                                 val isSelected = pagerState.currentPage == index
+                                /* Ikon/label: alpha+warna effects tween,
+                                   skala spring kecil. State alpha/skala
+                                   dibaca di graphicsLayer saja; warna
+                                   dibaca leaf Icon/Text (3 tab, murah).
+                                   Reduce motion: semua snap, skala tetap 1. */
+                                val alphaSpec: AnimationSpec<Float> =
+                                    if (reduceMotion) snap() else FlowMotion.defaultEffects()
                                 val scaleSpec: AnimationSpec<Float> =
                                     if (reduceMotion) snap() else FlowMotion.fastSpring()
                                 val colorSpec: AnimationSpec<Color> =
                                     if (reduceMotion) snap() else FlowMotion.fastEffects()
+                                val itemAlphaState = animateFloatAsState(
+                                    targetValue = if (isSelected) 1f else 0.65f,
+                                    animationSpec = alphaSpec,
+                                    label = "nav_item_alpha"
+                                )
                                 val iconScaleState = animateFloatAsState(
                                     targetValue = if (isSelected && !reduceMotion) 1.08f else 1f,
                                     animationSpec = scaleSpec,
@@ -472,7 +503,7 @@ fun MainAppScreen(viewModel: MusicViewModel, onPageChanged: (Int) -> Unit = {}) 
                                     label = "nav_label_scale"
                                 )
                                 val itemColor by animateColorAsState(
-                                    targetValue = if (isSelected) colors.accent else colors.textSecondary,
+                                    targetValue = if (isSelected) colors.textPrimary else colors.textMuted,
                                     animationSpec = colorSpec,
                                     label = "nav_item_color"
                                 )
@@ -497,17 +528,18 @@ fun MainAppScreen(viewModel: MusicViewModel, onPageChanged: (Int) -> Unit = {}) 
                                 ) {
                                     Icon(
                                         imageVector = if (isSelected) screen.selectedIcon else screen.icon,
-                                        contentDescription = null,
+                                        contentDescription = stringResource(screen.titleRes),
                                         tint = itemColor,
                                         modifier = Modifier
-                                            .size(23.dp)
+                                            .size(24.dp)
                                             .graphicsLayer {
+                                                alpha = itemAlphaState.value
                                                 val iconScale = iconScaleState.value
                                                 scaleX = iconScale
                                                 scaleY = iconScale
                                             }
                                     )
-                                    Spacer(modifier = Modifier.height(5.dp))
+                                    Spacer(modifier = Modifier.height(KuroSpacing.xxs))
                                     Text(
                                         text = stringResource(screen.titleRes),
                                         fontSize = 12.sp,
@@ -516,6 +548,7 @@ fun MainAppScreen(viewModel: MusicViewModel, onPageChanged: (Int) -> Unit = {}) 
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                         modifier = Modifier.graphicsLayer {
+                                            alpha = itemAlphaState.value
                                             val labelScale = labelScaleState.value
                                             scaleX = labelScale
                                             scaleY = labelScale
@@ -571,12 +604,12 @@ fun MainAppScreen(viewModel: MusicViewModel, onPageChanged: (Int) -> Unit = {}) 
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(if (currentTrack == null) 22.dp else 96.dp)
+                        .height(22.dp)
                         .align(Alignment.BottomCenter)
                         .background(
                             Brush.verticalGradient(
                                 0.0f to Color.Transparent,
-                                (if (currentTrack == null) 1f else 0.32f) to colors.background
+                                1.0f to colors.background
                             )
                         )
                 )
@@ -602,6 +635,7 @@ fun MainAppScreen(viewModel: MusicViewModel, onPageChanged: (Int) -> Unit = {}) 
          * Exactly ONE MiniPlayerContainer instance composes here (collapsed
          * branch); the former Scaffold-layer duplicate was removed.
          */
+        val bottomBarHeightDp = with(LocalDensity.current) { bottomBarHeightPx.toDp() }
         SharedTransitionLayout(modifier = Modifier.fillMaxSize()) {
             AnimatedContent(
                 targetState = isExpanded,
@@ -671,8 +705,7 @@ fun MainAppScreen(viewModel: MusicViewModel, onPageChanged: (Int) -> Unit = {}) 
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .navigationBarsPadding()
-                            .padding(bottom = tabBarHeight + dividerHeight),
+                            .padding(bottom = bottomBarHeightDp),
                         contentAlignment = Alignment.BottomCenter
                     ) {
                         AnimatedVisibility(

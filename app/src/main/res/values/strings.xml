@@ -24,7 +24,7 @@
     <string name="widget_volume_desc">Volume level</string>
     <string name="widget_volume_down_desc">Volume down</string>
     <string name="widget_volume_up_desc">Volume up</string>
-    <string name="widget_preview_title">Afterglow</string>
+    <string name="widget_preview_title">Midnight Drive</string>
     <string name="widget_preview_artist">Kuro</string>
 
     <!-- Common actions -->
@@ -317,38 +317,4 @@ You</string>
     <string name="queue_removed">Removed from queue</string>
     <string name="player_open_item">Open %1$s</string>
     <string name="player_play_mix_album">Play mix / album</string>
-    <string name="filter_all">All</string>
-    <string name="filter_songs">Songs</string>
-    <string name="filter_videos">Videos</string>
-    <string name="filter_albums">Albums</string>
-    <string name="filter_artists">Artists</string>
-    <string name="filter_playlists">Playlists</string>
-    <string name="search_failed">Search failed</string>
-    <string name="search_check_connection">Check your connection and try again.</string>
-    <string name="search_empty">No results</string>
-    <string name="batch_confirm">Download %1$d tracks?</string>
-    <string name="batch_count">Downloaded %1$d of %2$d</string>
-    <string name="batch_start">Download</string>
-    <string name="batch_retry">Retry missing downloads</string>
-    <string name="playlist_capacity">Playlist could not be saved in full. Check library capacity.</string>
-    <string name="playlist_sync_failed">Saved locally. Account sync failed.</string>
-    <string name="offline_delete_failed">Unable to delete the file. Check folder access and try again.</string>
-    <string name="lyrics_seek">Playback position</string>
-    <plurals name="up_next_count">
-        <item quantity="one">Up next • %1$d song</item>
-        <item quantity="other">Up next • %1$d songs</item>
-    </plurals>
-    <string name="widget_pause">Pause</string>
-    <string name="widget_unfavorite">Remove from favorites</string>
-    <string name="widget_repeat_one">Repeat one</string>
-    <string name="widget_repeat_all">Repeat all</string>
-    <string name="widget_repeat_off">Repeat off</string>
-    <string name="home_shortcuts">Quick access</string>
-    <string name="home_explore">Explore</string>
-    <string name="home_releases">New releases</string>
-    <string name="home_genres">Moods and genres</string>
-    <string name="home_profile">Profile and settings</string>
-    <string name="home_output">Audio output</string>
-    <string name="home_empty_hint">Refresh or search for a song you like.</string>
-    <string name="home_add_favorite">Add to favorites</string>
 </resources>
