@@ -317,4 +317,25 @@ You</string>
     <string name="queue_removed">Removed from queue</string>
     <string name="player_open_item">Open %1$s</string>
     <string name="player_play_mix_album">Play mix / album</string>
+    <string name="filter_all">All</string>
+    <string name="filter_songs">Songs</string>
+    <string name="filter_videos">Videos</string>
+    <string name="filter_albums">Albums</string>
+    <string name="filter_artists">Artists</string>
+    <string name="filter_playlists">Playlists</string>
+    <string name="search_failed">Search failed</string>
+    <string name="search_check_connection">Check your connection and try again.</string>
+    <string name="search_empty">No results</string>
+    <string name="batch_confirm">Download %1$d tracks?</string>
+    <string name="batch_count">Downloaded %1$d of %2$d</string>
+    <string name="batch_start">Download</string>
+    <string name="batch_retry">Retry missing downloads</string>
+    <string name="playlist_capacity">Playlist could not be saved in full. Check library capacity.</string>
+    <string name="playlist_sync_failed">Saved locally. Account sync failed.</string>
+    <string name="offline_delete_failed">Unable to delete the file. Check folder access and try again.</string>
+    <string name="lyrics_seek">Playback position</string>
+    <plurals name="up_next_count">
+        <item quantity="one">Up next • %1$d song</item>
+        <item quantity="other">Up next • %1$d songs</item>
+    </plurals>
 </resources>

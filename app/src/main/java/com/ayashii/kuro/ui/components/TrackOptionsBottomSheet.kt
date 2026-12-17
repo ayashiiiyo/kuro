@@ -114,19 +114,19 @@ fun TrackOptionsBottomSheet(
     val initialProgress = remember(viewModel, track.id) {
         viewModel.downloadProgress.value[track.id]
     }
-    val activeProgress by remember(viewModel, track.id) {
+    val activeProgress = remember(viewModel, track.id) {
         viewModel.downloadProgress
             .map { progress -> progress[track.id] }
             .distinctUntilChanged()
-    }.collectAsState(initial = initialProgress)
+    }.collectAsState(initial = initialProgress).value
     val initialError = remember(viewModel, track.id) {
         viewModel.downloadErrors.value[track.id]
     }
-    val downloadError by remember(viewModel, track.id) {
+    val downloadError = remember(viewModel, track.id) {
         viewModel.downloadErrors
             .map { errors -> errors[track.id] }
             .distinctUntilChanged()
-    }.collectAsState(initial = initialError)
+    }.collectAsState(initial = initialError).value
     val audioSubQualities = remember { AudioSubQuality.values().toList() }
     val artworkRequest = remember(track.thumbnailUrl) {
         track.artworkUrl(ArtworkBucket.SMALL)

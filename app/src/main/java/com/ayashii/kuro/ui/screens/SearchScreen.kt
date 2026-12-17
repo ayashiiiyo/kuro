@@ -169,9 +169,12 @@ fun SearchScreen(
     var showSettingsDialog by rememberSaveable { mutableStateOf(false) }
     var swipeBackOffsetX by remember { mutableFloatStateOf(0f) }
 
-    val searchResults by viewModel.searchResults.collectAsState()
+    val searchState by viewModel.searchState.collectAsState()
+    val visibleSearch = searchState?.takeIf { it.query == searchQuery && it.filter == selectedFilterChip }
+    val searchResults = visibleSearch?.results.orEmpty()
+    val searchFailed = visibleSearch?.failed == true
     val suggestions by viewModel.suggestions.collectAsState()
-    val isSearching by viewModel.isSearching.collectAsState()
+    val isSearching = visibleSearch?.loading == true
     val isPlayerExpanded by viewModel.isPlayerExpanded.collectAsState()
     val activeBrowseDetails by viewModel.activeBrowseDetails.collectAsState()
     val isLoadingBrowseDetails by viewModel.isLoadingBrowseDetails.collectAsState()
@@ -192,19 +195,6 @@ fun SearchScreen(
     }
     val trackForPlaylist: Track? = remember(trackForPlaylistId, trackLookupPool) {
         trackForPlaylistId?.let { id -> trackLookupPool.firstOrNull { it.id == id } }
-    }
-    /* Query the screen has actually finished a round-trip for. A query only
-       counts as settled after it was observed searching, so the "No results"
-       panel cannot flash on the frame where the text changes but the view model
-       has not raised its spinner yet. */
-    var settledQuery by remember { mutableStateOf("") }
-    var pendingQuery by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(isSearching, searchQuery) {
-        if (isSearching) {
-            pendingQuery = searchQuery
-        } else if (pendingQuery == searchQuery) {
-            settledQuery = searchQuery
-        }
     }
     /* Auto-search honours the selected filter once the debounce settles. Only text
        typed into the field re-fires it (suggestion/category taps already call
@@ -236,7 +226,7 @@ fun SearchScreen(
     /* True only once the visible query has had its round-trip finish, so the
        empty panel cannot flash during the debounce/network window or between the
        unfiltered batch and the filtered follow-up. */
-    val searchSettled = !isSearching && !filteredFollowUpPending && settledQuery == searchQuery
+    val searchSettled = !isSearching && !filteredFollowUpPending && visibleSearch != null
     /* Hoisted once per screen: result rows read this instead of re-reading two*/
     /* Settings.Global animation scales per row (see rememberReducedMotion).*/
     val reducedMotion = rememberReducedMotion()
@@ -280,7 +270,7 @@ fun SearchScreen(
         searchQuery = ""
         selectedFilterChip = "All"
         isSearchActive = false
-        viewModel.search("")
+        viewModel.loadSuggestions("")
         focusManager.clearFocus()
         keyboardController?.hide()
     }
@@ -499,7 +489,7 @@ fun SearchScreen(
                                         onClick = {
                                             searchQuery = ""
                                             selectedFilterChip = "All"
-                                            viewModel.search("")
+                                            viewModel.loadSuggestions("")
                                         },
                                         modifier = Modifier.size(36.dp)
                                     ) {
@@ -561,7 +551,14 @@ fun SearchScreen(
                                         contentAlignment = Alignment.Center
                                     ) {
                                         Text(
-                                            text = chip,
+                                            text = stringResource(when (chip) {
+                                                "Songs" -> R.string.filter_songs
+                                                "Videos" -> R.string.filter_videos
+                                                "Albums" -> R.string.filter_albums
+                                                "Artists" -> R.string.filter_artists
+                                                "Playlists" -> R.string.filter_playlists
+                                                else -> R.string.filter_all
+                                            }),
                                             style = Typography.labelMedium.copy(
                                                 fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
                                             ),
@@ -831,17 +828,22 @@ fun SearchScreen(
                                             }
                                             Spacer(modifier = Modifier.height(16.dp))
                                             Text(
-                                                text = stringResource(R.string.search_not_found),
+                                                text = stringResource(if (searchFailed) R.string.search_failed else R.string.search_empty),
                                                 style = Typography.titleMedium.copy(fontWeight = FontWeight.Bold),
                                                 color = colors.textPrimary
                                             )
                                             Spacer(modifier = Modifier.height(6.dp))
                                             Text(
-                                                text = stringResource(R.string.search_not_found_sub),
+                                                text = stringResource(if (searchFailed) R.string.search_check_connection else R.string.search_not_found_sub),
                                                 style = Typography.bodyMedium,
                                                 color = colors.textMuted,
                                                 textAlign = TextAlign.Center
                                             )
+                                            if (searchFailed) {
+                                                androidx.compose.material3.TextButton(onClick = {
+                                                    viewModel.searchWithFilter(searchQuery, selectedFilterChip)
+                                                }) { Text(stringResource(R.string.action_retry)) }
+                                            }
                                         }
                                     }
                                 }
@@ -1088,7 +1090,7 @@ fun SearchScreen(
                             item {
                                 Spacer(modifier = Modifier.height(18.dp))
                                 Text(
-                                    text = "Moods & genres",
+                                    text = stringResource(R.string.search_tile_moods_genres),
                                     style = Typography.titleLarge.copy(fontSize = 20.sp, fontWeight = FontWeight.Bold),
                                     color = colors.textPrimary,
                                     modifier = Modifier.padding(bottom = 12.dp)

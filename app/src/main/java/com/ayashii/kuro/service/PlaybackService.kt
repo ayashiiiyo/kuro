@@ -451,6 +451,8 @@ class PlaybackService : MediaSessionService() {
        into a resurrected previous-account queue. */
     private val queuePersistLock = Any()
     private var servicePlayJob: Job? = null
+    /* Main-thread transport intent survives async lookup, fallback and restore. */
+    private var playRequested = true
     private var lastFallbackTriedTrackId: String? = null
     private var lastRequestedPlayTrackId: String? = null
     private val radioAppendLock = Any()
@@ -757,7 +759,7 @@ class PlaybackService : MediaSessionService() {
                                 .build()
                             exoPlayer.setMediaItem(item, resumePositionMs)
                             exoPlayer.prepare()
-                            exoPlayer.playWhenReady = true
+                            exoPlayer.playWhenReady = playRequested
                             syncNotificationAndWidgets()
                             return@launch
                         }
@@ -788,6 +790,7 @@ class PlaybackService : MediaSessionService() {
                         HistoryStore.getInstance(this@PlaybackService).recordTrackPlayed(current)
                     }
                     if (PlayerQueueManager.consumeSleepTimerEndOfTrack()) {
+                        playRequested = false
                         exoPlayer.pause()
                         syncNotificationAndWidgets()
                         updatePauseTimeout(exoPlayer)
@@ -804,11 +807,20 @@ class PlaybackService : MediaSessionService() {
             }
 
             override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                if (!playWhenReady) playRequested = false
                 syncNotificationAndWidgets()
                 updatePauseTimeout(exoPlayer)
             }
 
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                /* Repeat One loops without STATE_ENDED. Consume the same one-shot timer. */
+                if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT &&
+                    PlayerQueueManager.consumeSleepTimerEndOfTrack()
+                ) {
+                    playRequested = false
+                    exoPlayer.pause()
+                    updatePauseTimeout(exoPlayer)
+                }
                 syncNotificationAndWidgets()
             }
 
@@ -832,7 +844,18 @@ class PlaybackService : MediaSessionService() {
         })
 
         val forwardingPlayer = object : androidx.media3.common.ForwardingPlayer(exoPlayer) {
+            override fun pause() {
+                playRequested = false
+                super.pause()
+            }
+
+            override fun setPlayWhenReady(playWhenReady: Boolean) {
+                playRequested = playWhenReady
+                super.setPlayWhenReady(playWhenReady)
+            }
+
             override fun play() {
+                playRequested = true
                 if (mediaItemCount == 0) {
                     restoreLastSessionAndPlay()
                     return
@@ -1629,6 +1652,7 @@ class PlaybackService : MediaSessionService() {
 
         val prevTrack = PlayerQueueManager.getPreviousTrack()
         if (prevTrack != null) {
+            playRequested = true
             playTrack(prevTrack)
         } else {
             activePlayer.seekTo(0L)
@@ -1640,6 +1664,7 @@ class PlaybackService : MediaSessionService() {
     }
 
     private fun advanceToNextTrack(userInitiated: Boolean, isErrorRecovery: Boolean = false) {
+        if (userInitiated) playRequested = true
         val nextTrack = PlayerQueueManager.getNextTrack(userInitiated = userInitiated, isErrorRecovery = isErrorRecovery)
         if (nextTrack != null) {
             playTrack(nextTrack)
@@ -1720,6 +1745,7 @@ class PlaybackService : MediaSessionService() {
     /* restore guard is already held the request is deferred instead of dropped,*/
     /* so removing the currently playing queue item cannot leave stale audio.*/
     private fun requestPlayCurrent() {
+        playRequested = true
         if (!restoringSessionGuard.compareAndSet(false, true)) {
             pendingPlayCurrentRequest = true
             return
@@ -1919,7 +1945,7 @@ class PlaybackService : MediaSessionService() {
                 player?.run {
                     setMediaItem(builder.build())
                     prepare()
-                    playWhenReady = true
+                    playWhenReady = playRequested
                 }
                 syncNotificationAndWidgets()
 
@@ -2074,7 +2100,7 @@ class PlaybackService : MediaSessionService() {
                 player?.run {
                     setMediaItem(builder.build())
                     prepare()
-                    playWhenReady = true
+                    playWhenReady = playRequested
                 }
                 syncNotificationAndWidgets()
             } catch (e: Exception) {

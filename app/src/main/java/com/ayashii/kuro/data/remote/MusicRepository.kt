@@ -873,7 +873,7 @@ class MusicRepository {
         return ""
     }
 
-    suspend fun searchTracks(query: String): List<Track> = withContext(Dispatchers.IO) {
+    suspend fun searchTracks(query: String, onFailure: () -> Unit = {}): List<Track> = withContext(Dispatchers.IO) {
         if (query.isBlank()) return@withContext emptyList()
         val generation = accountGenerationOrNull()
         val q = query.trim().lowercase()
@@ -887,9 +887,9 @@ class MusicRepository {
         }
 
         val ytmTracks = coroutineScope {
-            val songsDeferred = async { searchYouTubeMusicByParams(query, YTM_PARAMS_SONGS, generation) }
-            val generalDeferred = async { searchYouTubeMusicByParams(query, null, generation) }
-            val videosDeferred = async { searchYouTubeMusicByParams(query, YTM_PARAMS_VIDEOS, generation) }
+            val songsDeferred = async { searchYouTubeMusicByParams(query, YTM_PARAMS_SONGS, generation, onFailure) }
+            val generalDeferred = async { searchYouTubeMusicByParams(query, null, generation, onFailure) }
+            val videosDeferred = async { searchYouTubeMusicByParams(query, YTM_PARAMS_VIDEOS, generation, onFailure) }
 
             val songsList = songsDeferred.await()
             val generalList = generalDeferred.await()
@@ -1006,7 +1006,12 @@ class MusicRepository {
     /* Suspend so the OkHttp Call can be cancelled for real when the
        caller's job is cancelled (efficiency #3); previously a cancelled
        search kept downloading and parsing until execute() returned. */
-    private suspend fun searchYouTubeMusicByParams(query: String, params: String?, generation: Long? = accountGenerationOrNull()): List<Track> {
+    private suspend fun searchYouTubeMusicByParams(
+        query: String,
+        params: String?,
+        generation: Long? = accountGenerationOrNull(),
+        onFailure: () -> Unit = {}
+    ): List<Track> {
         /* Component cache shared by searchTracks (songs/general/
            videos) and searchByCategoryFilter (one params set), so a
            filter-chip switch within the TTL reuses the component the
@@ -1063,6 +1068,7 @@ class MusicRepository {
             }
 
             if (!auth.applyAuthToRequest(reqBuilder, payload, origin, generation, "$origin/youtubei/v1/search")) {
+                onFailure()
                 return emptyList()
             }
 
@@ -1078,8 +1084,9 @@ class MusicRepository {
             )
             val jsonStr = response.use { resp ->
                 if (resp.code == 400) invalidateVisitorDataIfCurrent(visitorData)
+                if (!resp.isSuccessful) throw java.io.IOException("Search HTTP ${resp.code}")
                 resp.body.readStringCapped(MAX_INNERTUBE_BYTES)
-            } ?: return emptyList()
+            } ?: throw java.io.IOException("Empty search response")
             val canUseNativeSongParser = params == null || params == YTM_PARAMS_SONGS || params == YTM_PARAMS_VIDEOS
             val nativeParsed = if (canUseNativeSongParser) {
                 com.ayashii.kuro.data.native.KuroNativeCore.parseYtmSearch(jsonStr)
@@ -1087,7 +1094,7 @@ class MusicRepository {
             } else null
             val parsed = nativeParsed
                 ?: parseInnerTubeJson(jsonStr)?.let { parseYtmSearchTracks(it) }
-                ?: emptyList()
+                ?: throw java.io.IOException("Invalid search response")
             /* Only non-empty components are cached, and only while the
                initiating account is still current, so a failed/empty
                component stays retryable and a previous account's
@@ -1104,6 +1111,7 @@ class MusicRepository {
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            onFailure()
             Log.e("MusicRepository", "YTM Search exception: ${e.message}")
             emptyList()
         }
@@ -3805,15 +3813,15 @@ class MusicRepository {
         }
     }
 
-    suspend fun searchByCategoryFilter(query: String, filterType: String): List<Track> = withContext(Dispatchers.IO) {
+    suspend fun searchByCategoryFilter(query: String, filterType: String, onFailure: () -> Unit = {}): List<Track> = withContext(Dispatchers.IO) {
         if (query.isBlank()) return@withContext emptyList()
         when (filterType) {
-            "Songs" -> searchYouTubeMusicByParams(query, YTM_PARAMS_SONGS)
-            "Videos" -> searchYouTubeMusicByParams(query, YTM_PARAMS_VIDEOS)
-            "Albums" -> searchYouTubeMusicByParams(query, YTM_PARAMS_ALBUMS)
-            "Artists" -> searchYouTubeMusicByParams(query, YTM_PARAMS_ARTISTS)
-            "Playlists" -> searchYouTubeMusicByParams(query, YTM_PARAMS_PLAYLISTS)
-            else -> searchTracks(query)
+            "Songs" -> searchYouTubeMusicByParams(query, YTM_PARAMS_SONGS, onFailure = onFailure)
+            "Videos" -> searchYouTubeMusicByParams(query, YTM_PARAMS_VIDEOS, onFailure = onFailure)
+            "Albums" -> searchYouTubeMusicByParams(query, YTM_PARAMS_ALBUMS, onFailure = onFailure)
+            "Artists" -> searchYouTubeMusicByParams(query, YTM_PARAMS_ARTISTS, onFailure = onFailure)
+            "Playlists" -> searchYouTubeMusicByParams(query, YTM_PARAMS_PLAYLISTS, onFailure = onFailure)
+            else -> searchTracks(query, onFailure)
         }
     }
 

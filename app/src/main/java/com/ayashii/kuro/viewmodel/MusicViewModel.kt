@@ -113,8 +113,15 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     private val _trendingTracks = MutableStateFlow<List<Track>>(emptyList())
     val trendingTracks = _trendingTracks.asStateFlow()
 
-    private val _searchResults = MutableStateFlow<List<Track>>(emptyList())
-    val searchResults = _searchResults.asStateFlow()
+    data class SearchState(
+        val query: String,
+        val filter: String,
+        val loading: Boolean = true,
+        val results: List<Track> = emptyList(),
+        val failed: Boolean = false
+    )
+    private val _searchState = MutableStateFlow<SearchState?>(null)
+    val searchState = _searchState.asStateFlow()
 
     private val _genreTracks = MutableStateFlow<List<Track>>(emptyList())
     val genreTracks: StateFlow<List<Track>> = _genreTracks.asStateFlow()
@@ -516,8 +523,6 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     private val _isRefreshingHome = MutableStateFlow(false)
     val isRefreshingHome = _isRefreshingHome.asStateFlow()
 
-    private val _isSearching = MutableStateFlow(false)
-    val isSearching = _isSearching.asStateFlow()
 
     val isShuffle: StateFlow<Boolean> = queueManager.isShuffle
     val repeatMode: StateFlow<Int> = queueManager.repeatMode
@@ -610,13 +615,11 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     private val _sleepTimerMinutes = MutableStateFlow<Int?>(null)
     val sleepTimerMinutes: StateFlow<Int?> = _sleepTimerMinutes.asStateFlow()
 
-    private val _sleepTimerEndOfTrack = MutableStateFlow(false)
-    val sleepTimerEndOfTrack: StateFlow<Boolean> = _sleepTimerEndOfTrack.asStateFlow()
+    val sleepTimerEndOfTrack = queueManager.sleepTimerEndOfTrack
 
     fun setSleepTimer(minutes: Int?, pauseAtEndOfTrack: Boolean = false) {
         sleepTimerJob?.cancel()
-        _sleepTimerEndOfTrack.value = pauseAtEndOfTrack
-        queueManager.sleepTimerEndOfTrack = pauseAtEndOfTrack
+        queueManager.setEndTimer(pauseAtEndOfTrack)
         if (pauseAtEndOfTrack || minutes == null || minutes <= 0) {
             _sleepTimerMinutes.value = null
             return
@@ -644,8 +647,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                     _sleepTimerMinutes.value = remaining
                 } else {
                     _sleepTimerMinutes.value = null
-                    _sleepTimerEndOfTrack.value = false
-                    queueManager.sleepTimerEndOfTrack = false
+                    queueManager.setEndTimer(false)
                     mediaController?.pause()
                     _isPlaying.value = false
                 }
@@ -657,8 +659,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         sleepTimerJob?.cancel()
         sleepTimerJob = null
         _sleepTimerMinutes.value = null
-        _sleepTimerEndOfTrack.value = false
-        queueManager.sleepTimerEndOfTrack = false
+        queueManager.setEndTimer(false)
     }
 
     val queueState: StateFlow<List<Track>> = queueManager.queueState
@@ -691,21 +692,13 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     fun moveQueueItem(fromIndex: Int, toIndex: Int): Boolean = queueManager.moveQueueItem(fromIndex, toIndex)
 
-    /* LANE-B: undo support for swipe-remove in QueueBottomSheet. Composes existing*/
-    /* queueManager APIs (addToQueue appends at the end, then moveQueueItem relocates*/
-    /* and remaps currentIndex) — PlayerQueueManager itself is outside this lane's scope.*/
-    /* Restores at the original queue slot so "UNDO" returns the exact previous order.*/
-    fun restoreQueueItem(index: Int, track: Track): Boolean {
-        queueManager.addToQueue(track)
-        val appendedIndex = queueManager.queueState.value.size - 1
-        if (appendedIndex < 0) return false
-        /* Clamp to the valid range so an index captured before other removals*/
-        /* lands at the queue tail instead of being silently rejected (which*/
-        /* would leave the restored track at the very end).*/
-        val targetIndex = index.coerceIn(0, appendedIndex)
-        if (targetIndex == appendedIndex) return true
-        return queueManager.moveQueueItem(appendedIndex, targetIndex)
-    }
+    val upcoming = queueManager.upcoming
+
+    fun reorderUpcoming(expected: List<IndexedValue<Track>>, order: List<Int>) =
+        queueManager.reorderUpcoming(expected, order)
+
+    fun restoreQueueItem(index: Int, position: Int, track: Track) =
+        queueManager.restoreUpcoming(index, position, track)
 
     fun clearUpcomingQueue() {
         queueManager.clearUpcomingQueue()
@@ -1350,7 +1343,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             ).filter { it.isNotBlank() }.toSet()
         controllerSyncBlockedForGeneration = currentAccountGeneration()
         _sleepTimerMinutes.value = null
-        queueManager.sleepTimerEndOfTrack = false
+        queueManager.setEndTimer(false)
 
         activeSearchEcho = null
         typingQuery = null
@@ -1360,7 +1353,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         pendingUiFetchTrack = null
         pendingUiFetchForceLyrics = false
         _suggestions.value = emptyList()
-        _searchResults.value = emptyList()
+        _searchState.value = null
         genreCache.clear()
         _genreTracks.value = emptyList()
         _genreSections.value = emptyList()
@@ -1370,7 +1363,6 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         _currentLyrics.value = null
         _homeSections.value = emptyList()
         _trendingTracks.value = emptyList()
-        _isSearching.value = false
         _isLoadingGenre.value = false
         _isLoadingBrowseDetails.value = false
         _isLoadingComments.value = false
@@ -1508,15 +1500,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                                     }
                                 }
                             }
-                            Player.STATE_ENDED -> {
-                                releaseLoadingTrack()
-                                if (_sleepTimerEndOfTrack.value) {
-                                    _sleepTimerEndOfTrack.value = false
-                                    mediaController?.pause()
-                                    _isPlaying.value = false
-                                }
-                            }
-                            Player.STATE_IDLE -> {
+                            Player.STATE_ENDED, Player.STATE_IDLE -> {
                                 releaseLoadingTrack()
                             }
                         }
@@ -2208,7 +2192,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
        typing pause also fired the full search (3 parallel /search POSTs)
        360 ms later, so one query cost 4 requests per pause. The full
        search now runs on submit / suggestion tap / filter chip
-       (search/searchWithFilter). Cancelling searchJob here also cancels
+       (searchWithFilter). Cancelling searchJob here also cancels
        the in-flight OkHttp Calls now that the repository binds them to
        the coroutine. */
     fun loadSuggestions(query: String) {
@@ -2218,17 +2202,16 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             activeSearchEcho = null
             typingQuery = null
             _suggestions.value = emptyList()
-            _searchResults.value = emptyList()
-            _isSearching.value = false
+            _searchState.value = null
             return
         }
         typingQuery = query
         lastTypedAtMs = SystemClock.elapsedRealtime()
         activeSearchEcho = query
+        _suggestions.value = emptyList()
         /* Clear the previous query's results so stale songs never linger
            under the new query; suggestions replace them while typing. */
-        _searchResults.value = emptyList()
-        _isSearching.value = false
+        _searchState.value = null
         val accountGeneration = currentAccountGeneration()
         suggestJob = viewModelScope.launch {
             delay(180)
@@ -2260,97 +2243,39 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         return (SEARCH_TYPING_SETTLE_MS - sinceTypedMs).coerceAtLeast(0L)
     }
 
-    fun search(query: String, userInitiated: Boolean = true) {
-        suggestJob?.cancel()
-        searchJob?.cancel()
+    fun searchWithFilter(query: String, filterType: String, userInitiated: Boolean = true) {
         if (query.isBlank()) {
-            activeSearchEcho = null
-            typingQuery = null
-            _suggestions.value = emptyList()
-            _searchResults.value = emptyList()
-            _isSearching.value = false
+            loadSuggestions("")
             return
         }
-        activeSearchEcho = query
-        if (userInitiated) typingQuery = null
-        val accountGeneration = currentAccountGeneration()
-        val settleDelayMs = searchSettleDelayMs(query, userInitiated)
-        /* A deferred automatic follow-up keeps the suggestions on screen
-           until the fetch actually starts; a deliberate submit clears
-           them right away. */
-        if (settleDelayMs == 0L) _suggestions.value = emptyList()
-        searchJob = viewModelScope.launch {
-            try {
-                if (settleDelayMs > 0L) {
-                    delay(settleDelayMs)
-                    _suggestions.value = emptyList()
-                }
-                _isSearching.value = true
-                val results = repository.searchTracks(query)
-                if (activeSearchEcho != query ||
-                    !isCurrentAccountGeneration(accountGeneration)
-                ) return@launch
-                _searchResults.value = results
-
-                launch(Dispatchers.IO) {
-                    delay(1500)
-                    if (!isCurrentAccountGeneration(accountGeneration)) return@launch
-                    results.take(2).forEach {
-                        repository.getAudioStreamUrl(it.url, settingsManager.audioQuality.value)
-                    }
-                }
-            } finally {
-                if (activeSearchEcho == query &&
-                    isCurrentAccountGeneration(accountGeneration)
-                ) {
-                    _isSearching.value = false
-                }
-            }
-        }
-    }
-
-    fun searchWithFilter(
-        query: String,
-        filterType: String,
-        userInitiated: Boolean = true
-    ) {
         suggestJob?.cancel()
         searchJob?.cancel()
-        if (query.isBlank()) {
-            activeSearchEcho = null
-            typingQuery = null
-            _suggestions.value = emptyList()
-            _searchResults.value = emptyList()
-            _isSearching.value = false
-            return
-        }
-        activeSearchEcho = query
+        activeSearchEcho = null
         if (userInitiated) typingQuery = null
-        val accountGeneration = currentAccountGeneration()
-        val settleDelayMs = searchSettleDelayMs(query, userInitiated)
-        if (settleDelayMs == 0L) _suggestions.value = emptyList()
+        val generation = currentAccountGeneration()
+        val settleDelay = searchSettleDelayMs(query, userInitiated)
+        val request = SearchState(query, filterType)
+        _searchState.value = request
         searchJob = viewModelScope.launch {
-            try {
-                if (settleDelayMs > 0L) {
-                    delay(settleDelayMs)
-                    _suggestions.value = emptyList()
-                }
-                _isSearching.value = true
-                val results = if (filterType == "All") {
-                    repository.searchTracks(query)
+            if (settleDelay > 0L) delay(settleDelay)
+            _suggestions.value = emptyList()
+            val failure = AtomicBoolean(false)
+            val results = try {
+                if (filterType == "All") {
+                    repository.searchTracks(query) { failure.set(true) }
                 } else {
-                    repository.searchByCategoryFilter(query, filterType)
+                    repository.searchByCategoryFilter(query, filterType) { failure.set(true) }
                 }
-                if (activeSearchEcho != query ||
-                    !isCurrentAccountGeneration(accountGeneration)
-                ) return@launch
-                _searchResults.value = results
-            } finally {
-                if (activeSearchEcho == query &&
-                    isCurrentAccountGeneration(accountGeneration)
-                ) {
-                    _isSearching.value = false
-                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                failure.set(true)
+                emptyList()
+            }
+            if (isCurrentAccountGeneration(generation) && coroutineContext[Job]?.isActive == true) {
+                _searchState.value = request.copy(
+                    loading = false, results = results, failed = results.isEmpty() && failure.get()
+                )
             }
         }
     }
@@ -2515,22 +2440,29 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         _isLoadingBrowseDetails.value = false
     }
 
-    fun saveBrowseDetailsAsPlaylist(details: PlaylistBrowseDetails) {
-        if (details.tracks.isEmpty()) return
-        /* One batch mutation/persist, capped (finding 25), instead of a
-           full-library serialization per track. */
-        playlistManager.createPlaylistWithTracks(details.title, details.tracks.take(1000))
+    fun playlistSource(details: PlaylistBrowseDetails): String =
+        details.playlistId?.takeIf { it.isNotBlank() }?.removePrefix("VL")
+            ?: details.browseId?.takeIf { it.isNotBlank() }?.removePrefix("VL")
+            ?: details.tracks.joinToString("|") { it.id }
+
+    fun saveBrowseDetailsAsPlaylist(details: PlaylistBrowseDetails): Boolean {
+        if (!playlistManager.createPlaylistWithTracks(playlistSource(details), details.title, details.tracks)) {
+            return false
+        }
         val remoteTarget = details.playlistId ?: details.browseId
         if (!remoteTarget.isNullOrBlank() && authState.value != null) {
-            val accountGeneration = currentAccountGeneration()
-            viewModelScope.launch(Dispatchers.IO) {
-                repository.saveRemotePlaylistToLibrary(
-                    remoteTarget,
-                    isSaved = true,
-                    expectedGeneration = accountGeneration
+            val generation = currentAccountGeneration()
+            viewModelScope.launch {
+                val synced = repository.saveRemotePlaylistToLibrary(
+                    remoteTarget, isSaved = true, expectedGeneration = generation
                 )
+                if (!synced && isCurrentAccountGeneration(generation)) {
+                    android.widget.Toast.makeText(getApplication<Application>(),
+                        com.ayashii.kuro.R.string.playlist_sync_failed, android.widget.Toast.LENGTH_LONG).show()
+                }
             }
         }
+        return true
     }
 
     fun loadCommentsForCurrentTrack(videoId: String, force: Boolean = false) {
@@ -3128,6 +3060,9 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     fun onAppForegrounded() {
         appInForeground = true
+        _searchState.value?.takeIf { it.loading && searchJob?.isCancelled == true }?.let {
+            searchWithFilter(it.query, it.filter)
+        }
         /* Flush UI fetches deferred while backgrounded, for the track
            that is current NOW (it may have changed several times via
            notification/widget while away). */

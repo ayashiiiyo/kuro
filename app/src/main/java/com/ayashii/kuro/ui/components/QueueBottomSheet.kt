@@ -100,9 +100,7 @@ fun QueueBottomSheet(
     val haptic = rememberKuroHaptics()
     val queueTracks by viewModel.queueState.collectAsState()
     val currentTrack by viewModel.currentTrack.collectAsState()
-    /* LANE-B: reactive queue index via the existing queueIndexState StateFlow —*/
-    /* replaces the old one-shot getCurrentQueueIndex() call (consumes the lane TODO).*/
-    val currentIndex by viewModel.queueIndexState.collectAsState()
+    val pending by viewModel.upcoming.collectAsState()
 
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
@@ -183,9 +181,7 @@ fun QueueBottomSheet(
                        dipakai bersama dragOrder + commit (batch C):
                        sebelumnya buildUpcoming jalan lagi di setiap
                        recompose, di luar remember dragOrder. */
-                    val upcoming = remember(queueTracks, currentIndex, currentTrack?.id) {
-                        buildUpcoming(queueTracks, currentIndex, currentTrack?.id)
-                    }
+                    val upcoming = remember(pending) { buildUpcoming(pending) }
                     var dragOrder by remember(upcoming) {
                         mutableStateOf(upcoming)
                     }
@@ -203,25 +199,9 @@ fun QueueBottomSheet(
                         }
                     }
 
-                    /* LANE-B: commit the buffered order with the fewest possible*/
-                    /* moveQueueItem calls, simulating remove-then-insert semantics*/
-                    /* locally so every from/to index stays valid against the live queue.*/
                     val commitDragOrder: () -> Unit = {
-                        if (upcoming.isNotEmpty() && dragOrder.size == upcoming.size) {
-                            val base = upcoming.first().queueIndex
-                            val segmentIntact = queueTracks.size >= base + upcoming.size &&
-                                queueTracks.subList(base, base + upcoming.size)
-                                    .map { it.id } == upcoming.map { it.track.id }
-                            if (segmentIntact) {
-                                val sim = upcoming.map { it.segmentPos }.toMutableList()
-                                dragOrder.forEachIndexed { targetPos, entry ->
-                                    val cur = sim.indexOf(entry.segmentPos)
-                                    if (cur != targetPos) {
-                                        viewModel.moveQueueItem(base + cur, base + targetPos)
-                                        sim.add(targetPos, sim.removeAt(cur))
-                                    }
-                                }
-                            }
+                        if (dragOrder != upcoming) {
+                            viewModel.reorderUpcoming(pending, dragOrder.map { it.queueIndex })
                         }
                     }
 
@@ -331,7 +311,7 @@ fun QueueBottomSheet(
                                                             duration = SnackbarDuration.Short /* ~4 s*/
                                                         )
                                                         if (result == SnackbarResult.ActionPerformed) {
-                                                            viewModel.restoreQueueItem(entry.queueIndex, entry.track)
+                                                            viewModel.restoreQueueItem(entry.queueIndex, entry.segmentPos, entry.track)
                                                         }
                                                     }
                                                 }
@@ -355,28 +335,11 @@ fun QueueBottomSheet(
     }
 }
 
-/** LANE-B: upcoming segment (absolute queue index + stable key + original position). */
-private fun buildUpcoming(
-    queueTracks: List<Track>,
-    currentIndex: Int,
-    currentTrackId: String?
-): List<UpcomingEntry> {
-    /* Satu loop tanpa list Pair perantara (mapIndexed + drop/filter):
-       hasil, urutan, queueIndex, key, dan segmentPos persis sama.
-       currentIndex >= 0: semua sesudah index itu; selain itu semua
-       track kecuali currentTrackId. */
-    val capacity = if (currentIndex >= 0) {
-        (queueTracks.size - currentIndex - 1).coerceAtLeast(0)
-    } else {
-        queueTracks.size
-    }
-    val result = ArrayList<UpcomingEntry>(capacity)
+private fun buildUpcoming(pending: List<IndexedValue<Track>>): List<UpcomingEntry> {
+    val result = ArrayList<UpcomingEntry>(pending.size)
     val keyCounts = HashMap<String, Int>()
     var pos = 0
-    for (qIdx in queueTracks.indices) {
-        if (currentIndex >= 0 && qIdx <= currentIndex) continue
-        val t = queueTracks[qIdx]
-        if (currentIndex < 0 && t.id == currentTrackId) continue
+    for ((qIdx, t) in pending) {
         val n = keyCounts.merge(t.id, 1, Int::plus) ?: 1
         result.add(
             UpcomingEntry(

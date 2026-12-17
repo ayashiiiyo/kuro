@@ -57,8 +57,12 @@ object PlayerQueueManager : IPlayerQueueManager {
     private val shuffleDeck = ArrayList<Int>()
     /* Shared random source for shuffle (guarded by `lock` at all call sites).*/
     private val rng = java.security.SecureRandom()
-    @Volatile
-    var sleepTimerEndOfTrack: Boolean = false
+    private val _sleepTimerEndOfTrack = MutableStateFlow(false)
+    val sleepTimerEndOfTrack = _sleepTimerEndOfTrack.asStateFlow()
+
+    fun setEndTimer(enabled: Boolean) {
+        _sleepTimerEndOfTrack.value = enabled
+    }
 
     private val _queueState = MutableStateFlow<List<Track>>(emptyList())
     override val queueState: StateFlow<List<Track>> = _queueState.asStateFlow()
@@ -103,15 +107,8 @@ object PlayerQueueManager : IPlayerQueueManager {
         }
     }
 
-    fun consumeSleepTimerEndOfTrack(): Boolean {
-        synchronized(lock) {
-            if (sleepTimerEndOfTrack) {
-                sleepTimerEndOfTrack = false
-                return true
-            }
-            return false
-        }
-    }
+    fun consumeSleepTimerEndOfTrack(): Boolean =
+        _sleepTimerEndOfTrack.compareAndSet(true, false)
 
     /**
      * Window [tracks] to at most [maxSize] entries around [anchorIndex]:
@@ -163,6 +160,70 @@ object PlayerQueueManager : IPlayerQueueManager {
         shuffleDeck.addAll(remappedDeck.compactValidIndices())
     }
 
+    private val _upcoming = MutableStateFlow<List<IndexedValue<Track>>>(emptyList())
+    val upcoming = _upcoming.asStateFlow()
+
+    private fun publishUpcomingLocked() {
+        val indices = if (_isShuffle.value) shuffleDeck else (_currentIndex.value + 1 until queue.size)
+        _upcoming.value = indices.map { IndexedValue(it, queue[it]) }
+    }
+
+    private fun publishQueueLocked() {
+        _queueState.value = queue.toList()
+        publishUpcomingLocked()
+    }
+
+    fun reorderUpcoming(expected: List<IndexedValue<Track>>, order: List<Int>) {
+        synchronized(lock) {
+            if (expected != _upcoming.value || order.size != expected.size ||
+                order.toSet() != expected.map { it.index }.toSet()) return
+            if (_isShuffle.value) {
+                shuffleDeck.clear()
+                shuffleDeck.addAll(order)
+                publishUpcomingLocked()
+            } else {
+                val reordered = order.map { queue[it] }
+                val remap = order.withIndex().associate { it.value to expected[it.index].index }
+                val history = playbackHistory.map { remap[it] ?: it }
+                playbackHistory.clear()
+                playbackHistory.addAll(history)
+                expected.forEachIndexed { i, entry -> queue[entry.index] = reordered[i] }
+                publishQueueLocked()
+            }
+        }
+    }
+
+    fun restoreUpcoming(index: Int, position: Int, track: Track) {
+        synchronized(lock) {
+            addToQueue(track)
+            val last = queue.lastIndex
+            val target = index.coerceIn(0, last)
+            moveQueueItem(last, target)
+            if (_isShuffle.value && shuffleDeck.remove(target)) {
+                shuffleDeck.add(position.coerceIn(0, shuffleDeck.size), target)
+                publishUpcomingLocked()
+            }
+        }
+    }
+
+    /* Keep the current item and remap history when pruning arbitrary shuffle slots. */
+    private fun dropIndicesLocked(drop: Set<Int>) {
+        if (drop.isEmpty()) return
+        val map = IntArray(queue.size) { -1 }
+        val kept = queue.filterIndexed { i, _ -> i !in drop }
+        var next = 0
+        for (i in queue.indices) if (i !in drop) map[i] = next++
+        _currentIndex.value = map[_currentIndex.value]
+        val history = playbackHistory.map { map[it] }.filter { it >= 0 }
+        playbackHistory.clear()
+        playbackHistory.addAll(history)
+        val pending = shuffleDeck.map { map[it] }.filter { it >= 0 }
+        shuffleDeck.clear()
+        shuffleDeck.addAll(pending)
+        queue.clear()
+        queue.addAll(kept)
+    }
+
     override fun setQueue(tracks: List<Track>, startIndex: Int) {
         synchronized(lock) {
             val (window, validIndex) = windowedQueue(tracks, startIndex)
@@ -182,7 +243,7 @@ object PlayerQueueManager : IPlayerQueueManager {
                     shuffleDeck.addAll(generateFisherYatesDeck(queue.size, validIndex))
                 }
             }
-            _queueState.value = queue.toList()
+            publishQueueLocked()
         }
     }
 
@@ -254,7 +315,7 @@ object PlayerQueueManager : IPlayerQueueManager {
                     }
                 }
             }
-            _queueState.value = queue.toList()
+            publishQueueLocked()
         }
     }
 
@@ -268,6 +329,7 @@ object PlayerQueueManager : IPlayerQueueManager {
             _currentIndex.value = index
             _currentTrack.value = queue[index]
             shuffleDeck.remove(index)
+            publishUpcomingLocked()
             _consecutiveErrors.value = 0
         }
     }
@@ -292,30 +354,13 @@ object PlayerQueueManager : IPlayerQueueManager {
                     shuffleDeck.add(randomPos, newIndex)
                 }
             }
-            _queueState.value = queue.toList()
+            publishQueueLocked()
         }
     }
 
-    /**
-     * Append [tracks] (radio continuation) as ONE queue emission,
-     * preserving playbackHistory and the existing shuffle deck order —
-     * unlike setQueue, which clears history and regenerates the deck.
-     *
-     * The [maxQueueSize] cap only ever trims played history from the
-     * front (always keeping [minHistoryKeep] previous tracks) and
-     * limits how many of [tracks] are appended; upcoming user tracks
-     * are never dropped. One exception: when nothing is upcoming any
-     * more — current is the last index, or shuffle is on and its deck
-     * is exhausted even though the current index sits near the front
-     * of a large user queue — the cap is counted from the kept
-     * history plus the current track instead of the raw queue size,
-     * so radio can still be appended past the cap rather than
-     * autoplay stalling with room 0. Repeat-all still counts as
-     * having a next track (it loops), so it gets no such allowance.
-     * History/deck indices are remapped by the trim, and each
-     * appended index is inserted at a random deck position when
-     * shuffle is on (same as [addToQueue]). Returns how many tracks
-     * were appended.
+    /** Append a radio batch in one emission, trimming played slots only.
+     * During shuffle the deck identifies pending slots regardless of index.
+     * Reserve space for the current track and, at exhaustion, a continuation.
      */
     override fun addAllToQueue(
         tracks: List<Track>,
@@ -346,58 +391,26 @@ object PlayerQueueManager : IPlayerQueueManager {
                         generateFisherYatesDeck(queue.size, firstNewIndex)
                     )
                 }
-                _queueState.value = queue.toList()
+                publishQueueLocked()
                 return additions.size
             }
 
-            val historyKeep = minHistoryKeep.coerceAtLeast(0)
-            val overflow = queue.size + tracks.size - effectiveMaxQueueSize
-            val droppableHistory = (current - historyKeep).coerceAtLeast(0)
-            val dropCount = if (overflow > 0) minOf(overflow, droppableHistory) else 0
-            val cappedRoom = (effectiveMaxQueueSize - (queue.size - dropCount)).coerceAtLeast(0)
-            /* No upcoming track (mirrors hasNext/getNextTrack): with
-               shuffle the deck decides, not the index — a large user
-               queue can be fully played with current near the front,
-               leaving droppableHistory 0 and cappedRoom 0 forever.
-               Count the cap from kept history + current then, so the
-               append may pass maxQueueSize (bounded by that count,
-               at least one track so playback can always continue)
-               without dropping any user track. */
-            val hasUpcoming = when {
-                _repeatMode.value == Player.REPEAT_MODE_ALL -> true
-                _isShuffle.value -> shuffleDeck.any {
-                    it in queue.indices && it != current
-                }
-                else -> current + 1 < queue.size
-            }
-            val room = if (hasUpcoming) {
-                cappedRoom
-            } else {
-                maxOf(
-                    cappedRoom,
-                    (effectiveMaxQueueSize - historyKeep - 1).coerceAtLeast(1)
-                )
-            }
+            val pending = if (_isShuffle.value) shuffleDeck.toHashSet() else emptySet<Int>()
+            val exhausted = !hasNext()
+            val reserve = if (exhausted) 2 else 1
+            val historyKeep = minHistoryKeep.coerceIn(0, (effectiveMaxQueueSize - reserve).coerceAtLeast(0))
+            val history = if (_isShuffle.value) {
+                val recent = playbackHistory.toSet()
+                queue.indices.filter { it != current && it !in pending && it !in recent } +
+                    recent.filter { it != current && it !in pending }
+            } else (0 until current).toList()
+            val desired = tracks.size.coerceAtMost(effectiveMaxQueueSize)
+            val overflow = (queue.size + desired - effectiveMaxQueueSize).coerceAtLeast(0)
+            val dropCount = minOf(overflow, (history.size - historyKeep).coerceAtLeast(0))
+            val room = (effectiveMaxQueueSize - queue.size + dropCount).coerceAtLeast(0)
             val additions = tracks.take(room)
-            if (additions.isEmpty()) return 0
-
-            if (dropCount > 0) {
-                /* Trim played history only; indices at/after the
-                   current track (current + upcoming user tracks)
-                   shift down by dropCount but are all retained. */
-                queue.subList(0, dropCount).clear()
-                _currentIndex.value = current - dropCount
-                val remappedHistory = playbackHistory
-                    .filter { it >= dropCount }
-                    .map { it - dropCount }
-                playbackHistory.clear()
-                playbackHistory.addAll(remappedHistory.compactValidIndices())
-                val remappedDeck = shuffleDeck
-                    .filter { it >= dropCount }
-                    .map { it - dropCount }
-                shuffleDeck.clear()
-                shuffleDeck.addAll(remappedDeck.compactValidIndices())
-            }
+            if (additions.isEmpty() || queue.size - dropCount + additions.size > MAX_QUEUE_SIZE) return 0
+            dropIndicesLocked(history.take(dropCount).toSet())
 
             val firstNewIndex = queue.size
             queue.addAll(additions)
@@ -411,7 +424,7 @@ object PlayerQueueManager : IPlayerQueueManager {
                     }
                 }
             }
-            _queueState.value = queue.toList()
+            publishQueueLocked()
             return additions.size
         }
     }
@@ -448,8 +461,9 @@ object PlayerQueueManager : IPlayerQueueManager {
             val remappedDeck = shuffleDeck.filter { it != index }.map { if (it > index) it - 1 else it }
             shuffleDeck.clear()
             shuffleDeck.addAll(remappedDeck.compactValidIndices())
+            shuffleDeck.remove(_currentIndex.value)
 
-            _queueState.value = queue.toList()
+            publishQueueLocked()
         }
         /* Notify outside the lock: the listener starts playback, which re-enters*/
         /* the manager and would otherwise self-deadlock on the monitor.*/
@@ -485,7 +499,7 @@ object PlayerQueueManager : IPlayerQueueManager {
             shuffleDeck.clear()
             shuffleDeck.addAll(remappedDeck.compactValidIndices())
 
-            _queueState.value = queue.toList()
+            publishQueueLocked()
             return true
         }
     }
@@ -494,13 +508,18 @@ object PlayerQueueManager : IPlayerQueueManager {
         synchronized(lock) {
             val current = _currentIndex.value
             if (current in queue.indices) {
+                if (_isShuffle.value) {
+                    dropIndicesLocked(shuffleDeck.toSet())
+                    publishQueueLocked()
+                    return
+                }
                 val retainCount = current + 1
                 while (queue.size > retainCount) {
                     queue.removeAt(queue.size - 1)
                 }
                 shuffleDeck.removeAll { it >= retainCount }
                 playbackHistory.removeAll { it >= retainCount }
-                _queueState.value = queue.toList()
+                publishQueueLocked()
             }
         }
     }
@@ -545,6 +564,7 @@ object PlayerQueueManager : IPlayerQueueManager {
                 _currentIndex.value = nextIndex
                 val track = queue[nextIndex]
                 _currentTrack.value = track
+                publishUpcomingLocked()
                 track
             } else {
                 null
@@ -566,6 +586,8 @@ object PlayerQueueManager : IPlayerQueueManager {
                     _currentIndex.value = prevIndex
                     val track = queue[prevIndex]
                     _currentTrack.value = track
+                    shuffleDeck.remove(prevIndex)
+                    publishUpcomingLocked()
                     return track
                 }
             }
@@ -588,6 +610,8 @@ object PlayerQueueManager : IPlayerQueueManager {
                 _currentIndex.value = prevIndex
                 val track = queue[prevIndex]
                 _currentTrack.value = track
+                shuffleDeck.remove(_currentIndex.value)
+                publishUpcomingLocked()
                 track
             } else {
                 null
@@ -620,6 +644,7 @@ object PlayerQueueManager : IPlayerQueueManager {
             if (newShuffle && queue.isNotEmpty()) {
                 shuffleDeck.addAll(generateFisherYatesDeck(queue.size, _currentIndex.value))
             }
+            publishUpcomingLocked()
         }
     }
 
@@ -661,7 +686,7 @@ object PlayerQueueManager : IPlayerQueueManager {
             val idx = _currentIndex.value
             if (idx in queue.indices && queue[idx].id == track.id) {
                 queue[idx] = track
-                _queueState.value = queue.toList()
+                publishQueueLocked()
             }
         }
     }
@@ -681,6 +706,7 @@ object PlayerQueueManager : IPlayerQueueManager {
                     shuffleDeck.addAll(generateFisherYatesDeck(queue.size, _currentIndex.value))
                 }
             }
+            publishUpcomingLocked()
         }
     }
 
