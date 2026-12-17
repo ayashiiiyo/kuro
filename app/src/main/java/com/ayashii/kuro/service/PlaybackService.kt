@@ -77,6 +77,8 @@ import com.ayashii.kuro.widget.cachedFavoriteIds
 import com.ayashii.kuro.widget.clearKuroWidgetState
 import com.ayashii.kuro.widget.invalidateFavoriteIdsCache
 import com.ayashii.kuro.widget.hasKuroWidgets
+import com.ayashii.kuro.widget.hasPersistedTrack
+import com.ayashii.kuro.widget.trimKuroWidgetMemoryCache
 import com.ayashii.kuro.widget.loadPersistedTrack
 import com.ayashii.kuro.widget.parsePersistedTrackArray
 import com.ayashii.kuro.widget.persist
@@ -253,8 +255,16 @@ private class KuroNotificationBitmapLoader(
         remoteArtworkClient.newCall(request).execute().use { response ->
             if (!response.isSuccessful) return null
             val body = response.body ?: return null
-            if (body.contentLength() > MAX_REMOTE_ARTWORK_BYTES) return null
-            val out = ByteArrayOutputStream()
+            val contentLength = body.contentLength()
+            if (contentLength > MAX_REMOTE_ARTWORK_BYTES) return null
+            /* Presize from a valid Content-Length so the stream does
+               not pay repeated doubling copies; the streaming cap
+               check below still bounds a lying/absent length. */
+            val out = if (contentLength in 1..MAX_REMOTE_ARTWORK_BYTES.toLong()) {
+                ByteArrayOutputStream(contentLength.toInt())
+            } else {
+                ByteArrayOutputStream(32 * 1024)
+            }
             body.byteStream().use { input ->
                 val buffer = ByteArray(16 * 1024)
                 var total = 0L
@@ -341,39 +351,57 @@ private class KuroNotificationBitmapLoader(
         for (candidate in candidates.distinct()) {
             if (ArtworkUrls.sanitizedArtworkUrl(candidate, context.filesDir) == null) continue
             try {
-                /* Run-2 #51: remote artwork goes through the bounded
-                   fetch above (byte cap + call deadline + per-hop
-                   allowlist), never the unbounded-by-itself Coil
-                   request. Coil remains only for this app's own
-                   offline thumbnail file, which involves no network. */
                 if (ArtworkUrls.sanitizedRemoteArtworkUrl(candidate) != null) {
+                    /* Cache first: the in-app UI usually already holds
+                       this artwork in Coil's memory/disk cache, so a
+                       READ_ONLY lookup with the network disabled
+                       serves the notification with no second download
+                       at all. Only a cache miss pays the bounded
+                       fetch (run-2 #51: byte cap + call deadline +
+                       per-hop allowlist); Coil never fetches remote
+                       artwork over the network here. Candidate order
+                       is unchanged, so the primary URL still wins
+                       over its lower-resolution fallback. */
+                    loadArtworkViaCoil(loader, candidate, cacheOnly = true)
+                        ?.let { return it }
                     fetchRemoteArtwork(candidate)?.let { return it }
-                    /* Fall through to Coil below instead of giving up:
-                       the in-app UI may already have this artwork in
-                       Coil's memory/disk cache (MiniPlayer showed the
-                       correct cover while the notification kept the
-                       previous track's), and KuroApp's image client is
-                       capped (4 MiB body, 30s call, per-hop allowlist)
-                       just like the bounded fetch above. */
-                }
-                val req = ImageRequest.Builder(context)
-                    .data(candidate)
-                    .size(512, 512)
-                    .allowHardware(false)
-                    .bitmapConfig(
-                        if (is64Bit) Bitmap.Config.ARGB_8888 else Bitmap.Config.RGB_565
-                    )
-                    .memoryCachePolicy(CachePolicy.ENABLED)
-                    .diskCachePolicy(CachePolicy.ENABLED)
-                    .build()
-                val res = loader.execute(req)
-                val bmp = (res as? SuccessResult)?.let { (it.drawable as? BitmapDrawable)?.bitmap }
-                if (bmp != null && !bmp.isRecycled) {
-                    return bmp
+                } else {
+                    /* This app's own offline thumbnail file: no
+                       network is involved, so the Coil path is
+                       exactly as before. */
+                    loadArtworkViaCoil(loader, candidate, cacheOnly = false)
+                        ?.let { return it }
                 }
             } catch (_: Throwable) {}
         }
         return null
+    }
+
+    private suspend fun loadArtworkViaCoil(
+        loader: coil.ImageLoader,
+        candidate: String,
+        cacheOnly: Boolean
+    ): Bitmap? {
+        val req = ImageRequest.Builder(context)
+            .data(candidate)
+            .size(512, 512)
+            .allowHardware(false)
+            .bitmapConfig(
+                if (is64Bit) Bitmap.Config.ARGB_8888 else Bitmap.Config.RGB_565
+            )
+            .memoryCachePolicy(
+                if (cacheOnly) CachePolicy.READ_ONLY else CachePolicy.ENABLED
+            )
+            .diskCachePolicy(
+                if (cacheOnly) CachePolicy.READ_ONLY else CachePolicy.ENABLED
+            )
+            .networkCachePolicy(
+                if (cacheOnly) CachePolicy.DISABLED else CachePolicy.ENABLED
+            )
+            .build()
+        val res = loader.execute(req)
+        val bmp = (res as? SuccessResult)?.let { (it.drawable as? BitmapDrawable)?.bitmap }
+        return bmp?.takeIf { !it.isRecycled }
     }
 
 }
@@ -483,6 +511,15 @@ class PlaybackService : MediaSessionService() {
            toggles, so a trusted controller cannot churn the
            fav_list JSON rewrite or authenticated like writes. */
         private const val FAVORITE_TOGGLE_MIN_INTERVAL_MS = 1_000L
+        /* Low-RAM tier threshold on total physical memory (3.5 GiB):
+           the 2-3 GB device class reports well under this, while
+           4 GB devices report above it. Combined with
+           ActivityManager.isLowRamDevice in onCreate. */
+        private const val LOW_RAM_TOTAL_MEM_BYTES = 7L * 512L * 1024L * 1024L
+        /* Hoisted: streamCustomCacheKey runs per track resolve and
+           must not recompile these patterns each call. */
+        private val UNSAFE_CACHE_KEY_TRACK_CHARS = Regex("[^A-Za-z0-9_-]")
+        private val UNSAFE_CACHE_KEY_MIME_CHARS = Regex("[^A-Za-z0-9/_+.-]")
     }
 
     /* Snapshot of one favorite-toggle request, captured on the main
@@ -599,19 +636,31 @@ class PlaybackService : MediaSessionService() {
             .setMp4ExtractorFlags(androidx.media3.extractor.mp4.Mp4Extractor.FLAG_WORKAROUND_IGNORE_EDIT_LISTS)
             .setFragmentedMp4ExtractorFlags(androidx.media3.extractor.mp4.FragmentedMp4Extractor.FLAG_WORKAROUND_IGNORE_EDIT_LISTS)
 
-        /* Efficiency #10: low-RAM tier. isLowRamDevice devices (the
-           2-3 GB class) get a smaller stream cache and buffer window
-           below; everyone else keeps the previous sizes. */
-        val isLowRamDevice = runCatching {
-            (getSystemService(Context.ACTIVITY_SERVICE) as? android.app.ActivityManager)
-                ?.isLowRamDevice == true
+        /* Efficiency #10: low-RAM tier. Devices the platform flags
+           isLowRamDevice, and any device with at most 3.5 GiB of
+           total physical memory (the 2-3 GB class, some of which
+           the platform flag misses), get the smaller stream cache
+           and buffer window below; everyone else keeps the
+           previous sizes. An unreadable/zero totalMem never
+           downgrades a device on its own. */
+        val lowRamTier = runCatching {
+            val activityManager =
+                getSystemService(Context.ACTIVITY_SERVICE) as? android.app.ActivityManager
+                    ?: return@runCatching false
+            if (activityManager.isLowRamDevice) {
+                true
+            } else {
+                val memoryInfo = android.app.ActivityManager.MemoryInfo()
+                activityManager.getMemoryInfo(memoryInfo)
+                memoryInfo.totalMem in 1..LOW_RAM_TOTAL_MEM_BYTES
+            }
         }.getOrDefault(false)
 
         val streamCacheDir = File(cacheDir, "exo_stream_cache").apply { mkdirs() }
         val streamCache = SimpleCache(
             streamCacheDir,
             LeastRecentlyUsedCacheEvictor(
-                if (isLowRamDevice) 48L * 1024L * 1024L else 128L * 1024L * 1024L
+                if (lowRamTier) 48L * 1024L * 1024L else 128L * 1024L * 1024L
             ),
             StandaloneDatabaseProvider(this)
         )
@@ -633,8 +682,8 @@ class PlaybackService : MediaSessionService() {
            The 10 MB chunked-range anti-throttle upstream is untouched. */
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
-                if (isLowRamDevice) 15_000 else 30_000,
-                if (isLowRamDevice) 60_000 else 120_000,
+                if (lowRamTier) 15_000 else 30_000,
+                if (lowRamTier) 60_000 else 120_000,
                 500,
                 1_500
             )
@@ -801,14 +850,14 @@ class PlaybackService : MediaSessionService() {
                         PlayerQueueManager.hasNext() ||
                             mediaItemCount > 0 ||
                             PlayerQueueManager.currentTrack.value != null ||
-                            loadPersistedTrack(this@PlaybackService) != null
+                            hasPersistedTrack(this@PlaybackService)
                     }
                     Player.COMMAND_SEEK_TO_PREVIOUS,
                     Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM -> {
                         PlayerQueueManager.hasPrevious() ||
                             mediaItemCount > 0 ||
                             PlayerQueueManager.currentTrack.value != null ||
-                            loadPersistedTrack(this@PlaybackService) != null
+                            hasPersistedTrack(this@PlaybackService)
                     }
                     else -> super.isCommandAvailable(command)
                 }
@@ -1497,8 +1546,8 @@ class PlaybackService : MediaSessionService() {
             .getOrNull()
             ?.takeIf { it.isNotBlank() && it.all(Char::isDigit) }
         if (itag != null && trackId.isNotBlank()) {
-            val safeTrackId = trackId.replace(Regex("[^A-Za-z0-9_-]"), "_")
-            val safeMime = mimeType.orEmpty().replace(Regex("[^A-Za-z0-9/_+.-]"), "_")
+            val safeTrackId = trackId.replace(UNSAFE_CACHE_KEY_TRACK_CHARS, "_")
+            val safeMime = mimeType.orEmpty().replace(UNSAFE_CACHE_KEY_MIME_CHARS, "_")
             return "kuro-stream:$safeTrackId:$itag:$safeMime"
         }
         val digest = MessageDigest.getInstance("SHA-256")
@@ -1919,9 +1968,22 @@ class PlaybackService : MediaSessionService() {
                             }
                         }
                         delay(1500L)
+                        /* Prefetch only when the queue-next track is
+                           really what plays next and playback is
+                           actually headed there: shuffle picks from
+                           its deck (not index+1), repeat-one replays
+                           the current track, and a paused player may
+                           never advance. playWhenReady is read on the
+                           main thread; the queue state is StateFlow. */
+                        val prefetchWorthwhile =
+                            !PlayerQueueManager.isShuffle.value &&
+                                PlayerQueueManager.repeatMode.value != Player.REPEAT_MODE_ONE &&
+                                withContext(Dispatchers.Main) {
+                                    player?.playWhenReady == true
+                                }
                         val updatedQueue = PlayerQueueManager.queueState.value
                         val nextIdx = PlayerQueueManager.currentIndex.value + 1
-                        if (nextIdx in updatedQueue.indices) {
+                        if (prefetchWorthwhile && nextIdx in updatedQueue.indices) {
                             val nextTrack = updatedQueue[nextIdx]
                             if (!offlineMgr.isDownloaded(nextTrack.id)) {
                                 /* Prefetch warm-up: getAudioStreamUrl stores the resolved URL in the*/
@@ -2304,6 +2366,7 @@ class PlaybackService : MediaSessionService() {
         super.onTrimMemory(level)
         if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_BACKGROUND) {
             notificationBitmapLoader?.clearCache()
+            trimKuroWidgetMemoryCache()
         }
     }
 

@@ -54,7 +54,19 @@ object UiStateCache {
     /* Serialized pending save: null when no save is queued.*/
     private var pendingSave: UiSnapshot? = null
     private var pendingEpoch: Long = 0L
-    private var flushThread: Thread? = null
+    private var pendingSeq: Long = 0L
+    /* True while the flush thread owns pendingSave (sleeping until
+       the throttle window ends, or writing). Guarded by saveLock and
+       only cleared under it together with the pendingSave == null
+       check, so a save can never land in a window where nobody is
+       scheduled to flush it. */
+    private var flushActive: Boolean = false
+    /* Monotonic save sequence: a slower older write (immediate or
+       flushed) can never overwrite a newer snapshot that already
+       reached disk. nextSaveSeq is guarded by saveLock,
+       lastWrittenSeq by this object's monitor (the file lock). */
+    private var nextSaveSeq: Long = 0L
+    private var lastWrittenSeq: Long = 0L
     /* Bumped when the snapshot is cleared (logout / account switch) or
        re-bound to a new account on login. Saves captured under an older
        epoch are dropped instead of writing the previous account's
@@ -120,51 +132,90 @@ object UiStateCache {
 
     fun saveSnapshot(context: Context, snapshot: UiSnapshot) {
         val saveEpoch = epoch
-        val enqueued: Boolean
+        val immediateSeq: Long?
         synchronized(saveLock) {
-            /* Throttle: skip writing when a snapshot was persisted very recently and*/
-            /* nothing newer is queued; otherwise coalesce into a single pending save.*/
+            /* Throttle: inside the window (or while a flush is already
+               scheduled/writing) every save coalesces into the single
+               pending slot and the flush thread writes the latest one
+               when the window ends. The old condition let the second
+               save of a burst write immediately -- pendingSave != null
+               fell into the immediate branch -- defeating the throttle
+               and dropping the queued snapshot. Immediate writes now
+               happen only outside the window with nothing pending. */
             val now = System.currentTimeMillis()
-            if (pendingSave == null && now - lastSavedAtMs < MIN_SAVE_INTERVAL_MS) {
+            if (flushActive || pendingSave != null ||
+                now - lastSavedAtMs < MIN_SAVE_INTERVAL_MS
+            ) {
                 pendingSave = snapshot
                 pendingEpoch = saveEpoch
+                pendingSeq = ++nextSaveSeq
                 enqueueFlushLocked(context)
-                enqueued = false
+                immediateSeq = null
             } else {
-                enqueued = true
+                /* Reserve the window before writing outside the lock,
+                   so a concurrent save coalesces into pending instead
+                   of also writing immediately and racing this one. */
+                lastSavedAtMs = now
+                immediateSeq = ++nextSaveSeq
             }
         }
-        if (enqueued) {
-            writeSnapshotNow(context, snapshot, saveEpoch)
-            synchronized(saveLock) {
-                lastSavedAtMs = System.currentTimeMillis()
-                pendingSave = null
-            }
+        if (immediateSeq != null) {
+            writeSnapshotNow(context, snapshot, saveEpoch, immediateSeq)
         }
     }
 
+    /* Caller must hold saveLock. Starts the flush thread unless one
+       already owns the pending slot; that thread loops until the
+       slot is empty, so a save arriving while it writes is picked
+       up after the next window instead of being lost. */
     private fun enqueueFlushLocked(context: Context) {
-        if (flushThread?.isAlive == true) return
-        val wakeAtMs = lastSavedAtMs + MIN_SAVE_INTERVAL_MS
-        flushThread = Thread {
+        if (flushActive) return
+        flushActive = true
+        Thread {
             try {
-                val waitMs = wakeAtMs - System.currentTimeMillis()
-                if (waitMs > 0) Thread.sleep(waitMs)
-                val pendingWithEpoch = synchronized(saveLock) {
-                    val p = pendingSave
-                    val e = pendingEpoch
-                    pendingSave = null
-                    if (p == null) null else Pair(p, e)
-                } ?: return@Thread
-                writeSnapshotNow(context, pendingWithEpoch.first, pendingWithEpoch.second)
-                synchronized(saveLock) { lastSavedAtMs = System.currentTimeMillis() }
+                var done = false
+                while (!done) {
+                    var waitMs = 0L
+                    var toWrite: Triple<UiSnapshot, Long, Long>? = null
+                    synchronized(saveLock) {
+                        val pending = pendingSave
+                        if (pending == null) {
+                            flushActive = false
+                            done = true
+                        } else {
+                            waitMs = lastSavedAtMs + MIN_SAVE_INTERVAL_MS -
+                                System.currentTimeMillis()
+                            if (waitMs <= 0L) {
+                                toWrite = Triple(pending, pendingEpoch, pendingSeq)
+                                pendingSave = null
+                            }
+                        }
+                    }
+                    if (done) break
+                    if (waitMs > 0L) {
+                        Thread.sleep(waitMs)
+                        continue
+                    }
+                    val write = toWrite ?: continue
+                    writeSnapshotNow(context, write.first, write.second, write.third)
+                    synchronized(saveLock) {
+                        lastSavedAtMs = System.currentTimeMillis()
+                    }
+                }
             } catch (_: InterruptedException) {
+                synchronized(saveLock) { flushActive = false }
             } catch (_: Exception) {
+                synchronized(saveLock) { flushActive = false }
             }
-        }.also { it.isDaemon = true; it.start() }
+        }.apply { isDaemon = true; start() }
     }
 
-    private fun writeSnapshotNow(context: Context, snapshot: UiSnapshot, saveEpoch: Long) {
+    private fun writeSnapshotNow(
+        context: Context,
+        snapshot: UiSnapshot,
+        saveEpoch: Long,
+        saveSeq: Long
+    ) {
         if (saveEpoch != epoch) return
         runCatching {
             val root = JSONObject().apply {
@@ -195,7 +246,9 @@ object UiStateCache {
             }
             synchronized(this) {
                 if (saveEpoch != epoch) return@runCatching
+                if (saveSeq <= lastWrittenSeq) return@runCatching
                 writeSnapshotFile(context, root.toString())
+                lastWrittenSeq = saveSeq
             }
         }
     }
@@ -312,8 +365,7 @@ object UiStateCache {
            accepts single-quoted strings and comments, and a quote
            inside either could otherwise flip a naive scanner's state
            and hide real nesting/tokens from both checks. */
-        if (JsonGuard.depthExceeds(raw, MAX_JSON_DEPTH)) return null
-        if (JsonGuard.nodeCountExceeds(raw, MAX_SNAPSHOT_JSON_NODES)) return null
+        if (JsonGuard.exceeds(raw, MAX_JSON_DEPTH, MAX_SNAPSHOT_JSON_NODES)) return null
         return try {
             JSONObject(raw)
         } catch (_: Exception) {

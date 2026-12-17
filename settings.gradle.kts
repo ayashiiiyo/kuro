@@ -25,3 +25,4 @@ dependencyResolutionManagement {
 
 rootProject.name = "kuro"
 include(":app")
+include(":baselineprofile")

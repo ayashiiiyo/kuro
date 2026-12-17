@@ -67,6 +67,19 @@ class UpdateManager private constructor(private val context: Context) {
             .build()
     }
 
+    /* APK download client, built once on first download instead of a
+       fresh derived client per attempt. Same configuration as the
+       per-download builder it replaces (manual redirects, 5-minute
+       total deadline); OkHttpClient is thread-safe and sharing it
+       reuses the connection pool across retries. */
+    private val downloadClient: OkHttpClient by lazy {
+        httpClient.newBuilder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .callTimeout(5, TimeUnit.MINUTES)
+            .build()
+    }
+
     private val downloadScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val _downloadState = MutableStateFlow(UpdateDownloadState())
     val downloadState: StateFlow<UpdateDownloadState> = _downloadState.asStateFlow()
@@ -114,6 +127,8 @@ class UpdateManager private constructor(private val context: Context) {
         /* Kuro APKs are ~5MB; this only stops a swapped/compromised
            download from filling internal storage during the copy. */
         private const val MAX_UPDATE_APK_BYTES = 128L * 1024L * 1024L
+        private val VERSION_TAG_REGEX =
+            Regex("""\d{1,6}(\.\d{1,6}){0,3}([-+][0-9A-Za-z.-]{1,16})?""")
 
         @Volatile
         private var instance: UpdateManager? = null
@@ -170,10 +185,14 @@ class UpdateManager private constructor(private val context: Context) {
                 recordCheckFailure(prefs, now)
                 return@withContext null
             }
-            /* Node cap first, then JsonGuard's depth scan + parse (which
-               also absorbs StackOverflowError): neither a deeply nested
-               nor a node-flooded body may reach the org.json DOM. */
-            val json = if (JsonGuard.nodeCountExceeds(bodyString, MAX_RELEASE_JSON_NODES)) {
+            /* Depth+node caps in one JsonGuard scan, then parse (which
+               re-checks depth and absorbs StackOverflowError): neither
+               a deeply nested nor a node-flooded body may reach the
+               org.json DOM. */
+            val json = if (JsonGuard.exceeds(
+                    bodyString, JsonGuard.MAX_JSON_DEPTH, MAX_RELEASE_JSON_NODES
+                )
+            ) {
                 null
             } else {
                 JsonGuard.parseObjectOrNull(bodyString)
@@ -376,11 +395,13 @@ class UpdateManager private constructor(private val context: Context) {
        dialog/notification, so bound its length and charset before it
        is stored or displayed. Real Kuro tags are plain semver. */
     private fun isValidVersionTag(tag: String): Boolean =
-        tag.length in 1..32 &&
-            tag.matches(Regex("""\d{1,6}(\.\d{1,6}){0,3}([-+][0-9A-Za-z.-]{1,16})?"""))
+        tag.length in 1..32 && tag.matches(VERSION_TAG_REGEX)
 
     private fun cleanReleaseNotes(raw: String): String {
-        return raw.lines()
+        /* lineSequence + take(40): a huge release body is no longer
+           split into a full line list just to keep the first 40
+           surviving lines. Same lines, filters and caps as before. */
+        return raw.lineSequence()
             .filterNot { it.contains("Published signed release", ignoreCase = true) }
             .filterNot { it.contains("SHA-256", ignoreCase = true) || it.contains("SHA256SUMS", ignoreCase = true) }
             .take(40)
@@ -452,11 +473,7 @@ class UpdateManager private constructor(private val context: Context) {
         try {
             if (!dir.exists() && !dir.mkdirs()) return null
             dir.listFiles()?.forEach { runCatching { it.delete() } }
-            val client = httpClient.newBuilder()
-                .followRedirects(false)
-                .followSslRedirects(false)
-                .callTimeout(5, TimeUnit.MINUTES)
-                .build()
+            val client = downloadClient
             var url = updateInfo.downloadUrl
             var hops = 0
             while (true) {

@@ -134,9 +134,14 @@ fun PlaylistDetailSheet(
     /* Playlist hero artwork is remote-supplied like track thumbnails.
        Bucket LARGE untuk hero 196dp; URL mentah dari server bisa jauh
        lebih besar dari itu (audit efisiensi #17). */
-    val heroThumb = ArtworkUrls.sanitizedArtworkUrl(details.thumbnailUrl)
-        .artworkUrl(ArtworkBucket.LARGE)
-        ?: details.tracks.firstOrNull()?.artworkUrl(ArtworkBucket.LARGE).orEmpty()
+    val heroThumb = remember(
+        details.thumbnailUrl,
+        details.tracks.firstOrNull()?.thumbnailUrl
+    ) {
+        ArtworkUrls.sanitizedArtworkUrl(details.thumbnailUrl)
+            .artworkUrl(ArtworkBucket.LARGE)
+            ?: details.tracks.firstOrNull()?.artworkUrl(ArtworkBucket.LARGE).orEmpty()
+    }
     /* The batch check mark is tied to live progress: it clears as soon as none
        of the queued tracks (nor any rejected one) are still pending, so a stuck
        tick can never outlive the download it represents. */
@@ -226,7 +231,7 @@ fun PlaylistDetailSheet(
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(bottom = 140.dp)
             ) {
-                item(key = "playlist_detail_hero") {
+                item(key = "playlist_detail_hero", contentType = "hero") {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -425,7 +430,7 @@ fun PlaylistDetailSheet(
                 }
 
                 if (isLoading && details.tracks.isEmpty()) {
-                    item(key = "playlist_detail_loading") {
+                    item(key = "playlist_detail_loading", contentType = "loading") {
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -440,7 +445,7 @@ fun PlaylistDetailSheet(
                         }
                     }
                 } else if (details.tracks.isEmpty()) {
-                    item(key = "playlist_detail_empty") {
+                    item(key = "playlist_detail_empty", contentType = "empty") {
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -455,8 +460,11 @@ fun PlaylistDetailSheet(
                         }
                     }
                 } else {
-                    itemsIndexed(details.tracks, key = { idx, t -> "${idx}_${t.id}" }) { _, track ->
+                    itemsIndexed(details.tracks, key = { idx, t -> "${idx}_${t.id}" }, contentType = { _, _ -> "track" }) { _, track ->
                         val isPlaying = currentTrackId == track.id
+                        val artworkRequest = remember(track.thumbnailUrl) {
+                            track.artworkUrl(ArtworkBucket.SMALL)
+                        }
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -485,7 +493,7 @@ fun PlaylistDetailSheet(
                                 contentAlignment = Alignment.Center
                             ) {
                                 AsyncImage(
-                                    model = track.artworkUrl(ArtworkBucket.SMALL),
+                                    model = artworkRequest,
                                     contentDescription = track.title,
                                     contentScale = ContentScale.Crop,
                                     modifier = Modifier.fillMaxSize()

@@ -335,7 +335,10 @@ fun rememberDynamicDominantColor(
     LaunchedEffect(imageUrl) {
         val cached = DynamicThemeHelper.getCachedColor(imageUrl)
         if (cached != null) {
+            /* Cache-hit: warna yang sama persis dengan hasil ekstraksi,
+               jadi jangan masuk jalur suspend ekstraksi sama sekali. */
             dominantColor = cached
+            return@LaunchedEffect
         }
         if (!imageUrl.isNullOrBlank()) {
             dominantColor = DynamicThemeHelper.extractDominantColor(context, imageUrl) ?: defaultColor

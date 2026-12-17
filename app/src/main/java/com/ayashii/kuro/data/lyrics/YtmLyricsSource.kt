@@ -4,6 +4,8 @@ import com.ayashii.kuro.data.JsonGuard
 import com.ayashii.kuro.data.remote.HttpClientProvider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
@@ -63,6 +65,19 @@ object YtmLyricsSource {
     }
 
     private val VISITOR_DATA_REGEX = Regex("\"VISITOR_DATA\"\\s*:\\s*\"([^\"]+)\"")
+    private val VISITOR_DATA_FALLBACK_REGEX =
+        Regex("\"visitorData\"\\s*:\\s*\"([^\"]+)\"")
+
+    /* A failed sw.js_data fetch cools down for ~10 minutes instead of
+       being retried on every track; requests meanwhile proceed
+       without visitorData exactly as they did on a failed fetch.
+       Single-flight: concurrent callers share one fetch. A success
+       is cached process-wide as before and clears the cooldown. */
+    private const val VISITOR_DATA_FAILURE_COOLDOWN_MS = 10 * 60 * 1000L
+    private val visitorDataMutex = Mutex()
+
+    @Volatile
+    private var visitorDataFailureAtMs = 0L
 
     @Volatile
     private var cachedVisitorData: String? = null
@@ -327,9 +342,7 @@ object YtmLyricsSource {
                     null
                 } else {
                     val raw = readBodyCapped(resp.body)
-                    if (JsonGuard.depthExceeds(raw, MAX_JSON_DEPTH) ||
-                        JsonGuard.nodeCountExceeds(raw, MAX_JSON_NODES)
-                    ) {
+                    if (JsonGuard.exceeds(raw, MAX_JSON_DEPTH, MAX_JSON_NODES)) {
                         null
                     } else {
                         JSONObject(raw)
@@ -347,30 +360,58 @@ object YtmLyricsSource {
 
     private suspend fun ensureVisitorData(): String? {
         cachedVisitorData?.takeIf { isValidVisitorData(it) }?.let { return it }
-        cachedVisitorData = null
-        return try {
-            val req = Request.Builder()
-                .url("$YTM_ORIGIN/sw.js_data")
-                .header("User-Agent", YTM_USER_AGENT)
-                .header("Referer", "$YTM_ORIGIN/")
-                .build()
-            executeSameHostHttpsRedirects(httpClient, req).use { resp ->
-                if (!resp.isSuccessful) return null
-                val raw = readBodyCapped(resp.body)
-                val match = VISITOR_DATA_REGEX.find(raw)?.groupValues?.getOrNull(1)
-                    ?: Regex("\"visitorData\"\\s*:\\s*\"([^\"]+)\"").find(raw)?.groupValues?.getOrNull(1)
-                /* Finding 38: validate before caching; an invalid
-                   value is treated as absent (requests proceed
-                   without visitorData) and never retained. */
-                if (isValidVisitorData(match)) {
-                    cachedVisitorData = match
-                }
-                cachedVisitorData?.takeIf { isValidVisitorData(it) }
+        if (System.currentTimeMillis() - visitorDataFailureAtMs <
+            VISITOR_DATA_FAILURE_COOLDOWN_MS
+        ) {
+            return null
+        }
+        return visitorDataMutex.withLock {
+            /* Re-check under the lock: a concurrent caller may have
+               fetched (or failed) while this one waited. */
+            cachedVisitorData?.takeIf { isValidVisitorData(it) }
+                ?.let { return@withLock it }
+            if (System.currentTimeMillis() - visitorDataFailureAtMs <
+                VISITOR_DATA_FAILURE_COOLDOWN_MS
+            ) {
+                return@withLock null
             }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            null
+            cachedVisitorData = null
+            val fetched = try {
+                val req = Request.Builder()
+                    .url("$YTM_ORIGIN/sw.js_data")
+                    .header("User-Agent", YTM_USER_AGENT)
+                    .header("Referer", "$YTM_ORIGIN/")
+                    .build()
+                executeSameHostHttpsRedirects(httpClient, req).use { resp ->
+                    if (!resp.isSuccessful) {
+                        null
+                    } else {
+                        val raw = readBodyCapped(resp.body)
+                        VISITOR_DATA_REGEX.find(raw)?.groupValues?.getOrNull(1)
+                            ?: VISITOR_DATA_FALLBACK_REGEX.find(raw)
+                                ?.groupValues?.getOrNull(1)
+                    }
+                }
+            } catch (e: CancellationException) {
+                /* Caller timeout / track skip proves nothing about
+                   sw.js_data, so it does not start the cooldown; a
+                   waiting caller retries under the lock. */
+                throw e
+            } catch (_: Exception) {
+                null
+            }
+            /* Finding 38: validate before caching; an invalid value
+               is treated as absent (requests proceed without
+               visitorData), never retained, and cools down like any
+               other failure. */
+            if (isValidVisitorData(fetched)) {
+                cachedVisitorData = fetched
+                visitorDataFailureAtMs = 0L
+                fetched
+            } else {
+                visitorDataFailureAtMs = System.currentTimeMillis()
+                null
+            }
         }
     }
 

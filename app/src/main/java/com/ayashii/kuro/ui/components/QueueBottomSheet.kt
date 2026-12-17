@@ -179,10 +179,16 @@ fun QueueBottomSheet(
                     /* LANE-B: remember keys omit drag state — onMove below reorders the*/
                     /* LOCAL dragOrder buffer, and the ViewModel commit happens ONCE in*/
                     /* onDragStopped (not per onMove).*/
-                    var dragOrder by remember(queueTracks, currentIndex, currentTrack?.id) {
-                        mutableStateOf(buildUpcoming(queueTracks, currentIndex, currentTrack?.id))
+                    /* Dibangun sekali per perubahan queue/index/track dan
+                       dipakai bersama dragOrder + commit (batch C):
+                       sebelumnya buildUpcoming jalan lagi di setiap
+                       recompose, di luar remember dragOrder. */
+                    val upcoming = remember(queueTracks, currentIndex, currentTrack?.id) {
+                        buildUpcoming(queueTracks, currentIndex, currentTrack?.id)
                     }
-                    val upcoming = buildUpcoming(queueTracks, currentIndex, currentTrack?.id)
+                    var dragOrder by remember(upcoming) {
+                        mutableStateOf(upcoming)
+                    }
 
                     /* LazyColumn items before the first upcoming row:*/
                     /* currentTrack != null → [np-header, np-row, upnext-header] = 3, else 1.*/
@@ -225,7 +231,7 @@ fun QueueBottomSheet(
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         currentTrack?.let { nowPlaying ->
-                            item(key = "now_playing_header") {
+                            item(key = "now_playing_header", contentType = "header") {
                                 Text(
                                     text = stringResource(R.string.player_now_playing),
                                     style = Typography.labelSmall.copy(
@@ -237,7 +243,7 @@ fun QueueBottomSheet(
                                     modifier = Modifier.padding(bottom = 6.dp)
                                 )
                             }
-                            item(key = "now_playing_row") {
+                            item(key = "now_playing_row", contentType = "now_playing") {
                                 QueueItemRow(
                                     track = nowPlaying,
                                     isCurrent = true,
@@ -247,7 +253,7 @@ fun QueueBottomSheet(
                             }
                         }
 
-                        item(key = "up_next_header") {
+                        item(key = "up_next_header", contentType = "header") {
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -280,7 +286,7 @@ fun QueueBottomSheet(
                         }
 
                         if (upcoming.isEmpty()) {
-                            item(key = "up_next_empty") {
+                            item(key = "up_next_empty", contentType = "empty") {
                                 Text(
                                     text = stringResource(R.string.player_queue_auto_radio),
                                     style = Typography.bodySmall,
@@ -291,7 +297,8 @@ fun QueueBottomSheet(
                         } else {
                             itemsIndexed(
                                 items = dragOrder,
-                                key = { _, entry -> entry.key }
+                                key = { _, entry -> entry.key },
+                                contentType = { _, _ -> "queue_track" }
                             ) { _, entry ->
                                 ReorderableItem(reorderableState, entry.key) { isDragging ->
                                     /* Long-press anywhere on the row lifts it (longPress*/
@@ -354,30 +361,42 @@ private fun buildUpcoming(
     currentIndex: Int,
     currentTrackId: String?
 ): List<UpcomingEntry> {
-    val pairs = if (currentIndex >= 0) {
-        queueTracks.mapIndexed { idx, t -> idx to t }.drop(currentIndex + 1)
+    /* Satu loop tanpa list Pair perantara (mapIndexed + drop/filter):
+       hasil, urutan, queueIndex, key, dan segmentPos persis sama.
+       currentIndex >= 0: semua sesudah index itu; selain itu semua
+       track kecuali currentTrackId. */
+    val capacity = if (currentIndex >= 0) {
+        (queueTracks.size - currentIndex - 1).coerceAtLeast(0)
     } else {
-        queueTracks.mapIndexed { idx, t -> idx to t }
-            .filter { (_, t) -> t.id != currentTrackId }
+        queueTracks.size
     }
+    val result = ArrayList<UpcomingEntry>(capacity)
     val keyCounts = HashMap<String, Int>()
-    return pairs.mapIndexed { pos, (qIdx, t) ->
+    var pos = 0
+    for (qIdx in queueTracks.indices) {
+        if (currentIndex >= 0 && qIdx <= currentIndex) continue
+        val t = queueTracks[qIdx]
+        if (currentIndex < 0 && t.id == currentTrackId) continue
         val n = keyCounts.merge(t.id, 1, Int::plus) ?: 1
-        UpcomingEntry(
-            queueIndex = qIdx,
-            track = t,
-            /* Run-3 #43: every key is namespaced and suffixed, including
-               the first occurrence. A raw id could equal a static header
-               key ("up_next_header") or another entry's suffixed key
-               (ids ["x", "x", "x#2"] -> x, x#2, x#2) and crash the
-               LazyColumn with a duplicate key. "track:<id>#<n>" is
-               injective: the last '#' splits off the occurrence number,
-               so no id, however crafted, can collide with a header key
-               or another entry. */
-            key = "track:${t.id}#$n",
-            segmentPos = pos
+        result.add(
+            UpcomingEntry(
+                queueIndex = qIdx,
+                track = t,
+                /* Run-3 #43: every key is namespaced and suffixed, including
+                   the first occurrence. A raw id could equal a static header
+                   key ("up_next_header") or another entry's suffixed key
+                   (ids ["x", "x", "x#2"] -> x, x#2, x#2) and crash the
+                   LazyColumn with a duplicate key. "track:<id>#<n>" is
+                   injective: the last '#' splits off the occurrence number,
+                   so no id, however crafted, can collide with a header key
+                   or another entry. */
+                key = "track:${t.id}#$n",
+                segmentPos = pos
+            )
         )
+        pos++
     }
+    return result
 }
 
 @Composable
@@ -395,6 +414,9 @@ private fun QueueItemRow(
     var thresholdArmed by remember { mutableStateOf(false) }
     val collapseProgress = remember { Animatable(1f) }
     val latestOnRemove by rememberUpdatedState(onRemove)
+    val artworkRequest = remember(track.thumbnailUrl) {
+        track.artworkUrl(ArtworkBucket.SMALL)
+    }
 
     val animatedSwipeX by animateFloatAsState(
         targetValue = dragOffsetX,
@@ -494,7 +516,7 @@ private fun QueueItemRow(
             verticalAlignment = Alignment.CenterVertically
         ) {
             AsyncImage(
-                model = track.artworkUrl(ArtworkBucket.SMALL),
+                model = artworkRequest,
                 contentDescription = track.title,
                 modifier = Modifier
                     .size(46.dp)

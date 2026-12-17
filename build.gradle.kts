@@ -2,9 +2,11 @@ import org.gradle.api.artifacts.dsl.LockMode
 
 plugins {
     id("com.android.application") version "8.4.2" apply false
+    id("com.android.test") version "8.4.2" apply false
     id("org.jetbrains.kotlin.android") version "2.0.20" apply false
     /* Compose compiler ships with Kotlin 2.x; replaces kotlinCompilerExtensionVersion*/
     id("org.jetbrains.kotlin.plugin.compose") version "2.0.20" apply false
+    id("androidx.baselineprofile") version "1.2.4" apply false
 }
 
 /* Supply-chain hardening for dependency resolution.

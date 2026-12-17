@@ -12,6 +12,17 @@ plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
+    id("androidx.baselineprofile")
+}
+
+/* Baseline Profile: generation stays manual (needs a real device or
+   managed emulator running the Macrobenchmark journey in
+   :baselineprofile), so CI release assembly never tries to generate
+   one. When generated, the profile is saved into src so it ships in
+   the APK and is reviewed like code. */
+baselineProfile {
+    automaticGenerationDuringBuild = false
+    saveInSrc = true
 }
 
 
@@ -166,6 +177,9 @@ android {
 
 dependencies {
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs_nio:2.0.4")
+
+    implementation("androidx.profileinstaller:profileinstaller:1.3.1")
+    baselineProfile(project(":baselineprofile"))
 
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.0")

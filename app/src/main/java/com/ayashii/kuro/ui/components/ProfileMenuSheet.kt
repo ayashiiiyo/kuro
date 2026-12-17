@@ -62,6 +62,8 @@ import com.ayashii.kuro.ui.theme.KuroAppTheme
 import com.ayashii.kuro.ui.theme.artworkUrl
 import com.ayashii.kuro.ui.theme.Typography
 import com.ayashii.kuro.viewmodel.MusicViewModel
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -79,6 +81,15 @@ fun ProfileMenuSheet(
     var avatarError by remember(account?.avatarUrl) { mutableStateOf(false) }
 
     val recentlyPlayed by viewModel.recentlyPlayed.collectAsState()
+    /* Subtitle hanya butuh ukuran (batch C): perubahan isi recents yang
+       ukurannya sama tidak me-recompose sheet. Daftar penuh di atas
+       hanya dibaca di dalam dialog stats/recents. */
+    val initialRecentsSize = remember(viewModel) { viewModel.recentlyPlayed.value.size }
+    val recentsSize by remember(viewModel) {
+        viewModel.recentlyPlayed
+            .map { it.size }
+            .distinctUntilChanged()
+    }.collectAsState(initial = initialRecentsSize)
 
     LaunchedEffect(account?.cookie) {
         if (account != null && (account.avatarUrl.isBlank() || account.name.isBlank() || account.name == "YouTube User")) {
@@ -129,8 +140,10 @@ fun ProfileMenuSheet(
                         },
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    val validatedAvatarUrl = ArtworkUrls.sanitizedRemoteArtworkUrl(account?.avatarUrl)
-                        .artworkUrl(ArtworkBucket.SMALL)
+                    val validatedAvatarUrl = remember(account?.avatarUrl) {
+                        ArtworkUrls.sanitizedRemoteArtworkUrl(account?.avatarUrl)
+                            .artworkUrl(ArtworkBucket.SMALL)
+                    }
                     if (account != null && validatedAvatarUrl != null && !avatarError) {
                         AsyncImage(
                             model = validatedAvatarUrl,
@@ -279,7 +292,7 @@ fun ProfileMenuSheet(
                 DrawerMenuItem(
                     icon = Icons.Outlined.History,
                     title = stringResource(R.string.home_recently_played),
-                    subtitle = stringResource(R.string.profile_recents_sub, recentlyPlayed.size),
+                    subtitle = stringResource(R.string.profile_recents_sub, recentsSize),
                     onClick = { showRecentsDialog = true }
                 )
 
@@ -299,21 +312,38 @@ fun ProfileMenuSheet(
     val favorites by viewModel.favorites.collectAsState()
 
     if (showStatsDialog) {
-        val totalPlays = remember(showStatsDialog, recentlyPlayed) { recentlyPlayed.size }
-        val uniqueArtists = remember(showStatsDialog, recentlyPlayed, favorites) {
-            (recentlyPlayed + favorites).mapNotNull { it.artist.trim().takeIf { a -> a.isNotBlank() && a != "Unknown Artist" }?.lowercase() }.distinct().size
-        }
-        val topArtists = remember(showStatsDialog, recentlyPlayed, favorites) {
-            (recentlyPlayed + favorites)
-                .map { it.artist.trim() }
-                .filter { it.isNotBlank() && it != "Unknown Artist" }
-                .groupingBy { it }
-                .eachCount()
-                .entries
-                .sortedByDescending { it.value }
-                .take(5)
-                .map { Pair(it.key, it.value) }
-        }
+        /* Satu lintasan recents lalu favorites (urutan gabungan lama),
+           tanpa list perantara. Semantik persis: trim sama, filter
+           blank/"Unknown Artist" sama, unik dihitung dari lowercase,
+           top-artist case-sensitive dari hasil trim, dan seri pada
+           sortedByDescending (stabil) tetap urutan kemunculan pertama
+           karena LinkedHashMap mempertahankan urutan sisip seperti
+           groupingBy.eachCount. */
+        val (totalPlays, uniqueArtists, topArtists) =
+            remember(showStatsDialog, recentlyPlayed, favorites) {
+                val uniqueLowercase = HashSet<String>()
+                val counts = LinkedHashMap<String, Int>()
+                for (track in recentlyPlayed) {
+                    val artist = track.artist.trim()
+                    if (artist.isBlank() || artist == "Unknown Artist") continue
+                    uniqueLowercase.add(artist.lowercase())
+                    counts[artist] = (counts[artist] ?: 0) + 1
+                }
+                for (track in favorites) {
+                    val artist = track.artist.trim()
+                    if (artist.isBlank() || artist == "Unknown Artist") continue
+                    uniqueLowercase.add(artist.lowercase())
+                    counts[artist] = (counts[artist] ?: 0) + 1
+                }
+                Triple(
+                    recentlyPlayed.size,
+                    uniqueLowercase.size,
+                    counts.entries
+                        .sortedByDescending { it.value }
+                        .take(5)
+                        .map { Pair(it.key, it.value) }
+                )
+            }
 
         AlertDialog(
             onDismissRequest = { showStatsDialog = false },
@@ -382,7 +412,14 @@ fun ProfileMenuSheet(
                             .height(320.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        items(recentlyPlayed, key = { it.id }) { track ->
+                        items(
+                            recentlyPlayed,
+                            key = { it.id },
+                            contentType = { "track" }
+                        ) { track ->
+                            val artworkRequest = remember(track.thumbnailUrl) {
+                                track.artworkUrl(ArtworkBucket.SMALL)
+                            }
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -397,7 +434,7 @@ fun ProfileMenuSheet(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 AsyncImage(
-                                    model = track.artworkUrl(ArtworkBucket.SMALL),
+                                    model = artworkRequest,
                                     contentDescription = track.title,
                                     modifier = Modifier
                                         .size(38.dp)

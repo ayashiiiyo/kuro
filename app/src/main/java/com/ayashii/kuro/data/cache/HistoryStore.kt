@@ -336,8 +336,7 @@ class HistoryStore private constructor(context: Context) {
        are still dropped before parsing is reached. */
     private fun parseHistoryArray(raw: String): JSONArray? {
         if (raw.length > MAX_HISTORY_JSON_LENGTH ||
-            JsonGuard.depthExceeds(raw, MAX_HISTORY_JSON_DEPTH) ||
-            JsonGuard.nodeCountExceeds(raw, MAX_HISTORY_JSON_NODES)
+            JsonGuard.exceeds(raw, MAX_HISTORY_JSON_DEPTH, MAX_HISTORY_JSON_NODES)
         ) {
             return null
         }

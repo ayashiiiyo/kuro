@@ -32,10 +32,26 @@ class AuthGenerationTag(val generation: Long)
    when there is no body. */
 fun ResponseBody?.readStringCapped(maxBytes: Long): String? {
     if (this == null) return null
-    if (contentLength() > maxBytes) {
+    val declaredLength = contentLength()
+    if (declaredLength > maxBytes) {
         throw IOException("Response exceeds $maxBytes bytes")
     }
-    val out = ByteArrayOutputStream()
+    /* Presize from the declared length (capped, so a lying
+       Content-Length cannot force a huge up-front allocation on a
+       low-RAM device) instead of growing from 32 bytes through
+       repeated doubling copies; unknown length starts at 8 KB. */
+    val initialCapacity = if (declaredLength > 0L) {
+        minOf(declaredLength, MAX_PRESIZED_BODY_BYTES).toInt()
+    } else {
+        8 * 1024
+    }
+    /* Subclass only to decode straight from the stream's buffer:
+       String(buf, 0, count, charset) skips the extra full-size copy
+       toByteArray() made before decoding. */
+    val out = object : ByteArrayOutputStream(initialCapacity) {
+        fun decode(charset: java.nio.charset.Charset): String =
+            String(buf, 0, count, charset)
+    }
     byteStream().use { input ->
         val buf = ByteArray(16 * 1024)
         var total = 0L
@@ -50,8 +66,10 @@ fun ResponseBody?.readStringCapped(maxBytes: Long): String? {
         }
     }
     val charset = contentType()?.charset(Charsets.UTF_8) ?: Charsets.UTF_8
-    return String(out.toByteArray(), charset)
+    return out.decode(charset)
 }
+
+private const val MAX_PRESIZED_BODY_BYTES = 8L * 1024L * 1024L
 
 /* Blocking execute() bound to coroutine cancellation (efficiency #3):
    cancelling the calling job cancels the OkHttp Call, so a superseded

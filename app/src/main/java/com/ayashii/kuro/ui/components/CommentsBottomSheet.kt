@@ -45,6 +45,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -282,8 +283,17 @@ fun CommentsBottomSheet(
                         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
                         verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        items(commentsResult.comments, key = { it.id }) { comment ->
-                            val isLikedLocal = comment.id in likedCommentIds
+                        items(
+                            commentsResult.comments,
+                            key = { it.id },
+                            contentType = { "comment" }
+                        ) { comment ->
+                            /* derivedStateOf per item: toggle like hanya
+                               me-recompose baris yang boolean-nya berubah,
+                               bukan semua baris yang membaca list-nya. */
+                            val isLikedLocal by remember(comment.id, likedCommentIds) {
+                                derivedStateOf { comment.id in likedCommentIds }
+                            }
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 verticalAlignment = Alignment.Top
@@ -297,8 +307,11 @@ fun CommentsBottomSheet(
                                     contentAlignment = Alignment.Center
                                 ) {
                                     val validatedAvatarUrl =
-                                        ArtworkUrls.sanitizedRemoteArtworkUrl(comment.authorAvatarUrl)
-                                            .artworkUrl(ArtworkBucket.SMALL)
+                                        remember(comment.authorAvatarUrl) {
+                                            ArtworkUrls.sanitizedRemoteArtworkUrl(
+                                                comment.authorAvatarUrl
+                                            ).artworkUrl(ArtworkBucket.SMALL)
+                                        }
                                     if (validatedAvatarUrl != null) {
                                         AsyncImage(
                                             model = validatedAvatarUrl,

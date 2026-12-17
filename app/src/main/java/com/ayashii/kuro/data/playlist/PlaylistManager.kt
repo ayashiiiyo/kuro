@@ -175,8 +175,9 @@ class PlaylistManager private constructor(context: Context) {
        the raw value is preserved under the backup key exactly as for
        an unparseable value. */
     private fun parseLocalJsonArray(raw: String): JSONArray? {
-        if (raw.isBlank() || JsonGuard.depthExceeds(raw, MAX_LOCAL_JSON_DEPTH)) return null
-        if (JsonGuard.nodeCountExceeds(raw, MAX_LOCAL_JSON_NODES)) return null
+        if (raw.isBlank() ||
+            JsonGuard.exceeds(raw, MAX_LOCAL_JSON_DEPTH, MAX_LOCAL_JSON_NODES)
+        ) return null
         return try {
             JSONArray(raw)
         } catch (_: Exception) {
@@ -388,21 +389,35 @@ class PlaylistManager private constructor(context: Context) {
         if (track.id.isBlank() || track.id.length > MAX_STORED_TRACK_ID_LENGTH) {
             return null
         }
+        val cappedUrl = if (track.url.length <= MAX_STORED_TRACK_URL_LENGTH) {
+            track.url
+        } else {
+            "https://www.youtube.com/watch?v=${track.id}"
+        }
+        val cappedTitle = track.title.take(MAX_STORED_TRACK_TITLE_LENGTH)
+        val cappedArtist = track.artist.take(MAX_STORED_TRACK_ARTIST_LENGTH)
+        val cappedThumbnailUrl = if (
+            track.thumbnailUrl.length <= MAX_STORED_TRACK_URL_LENGTH
+        ) {
+            track.thumbnailUrl
+        } else {
+            ""
+        }
+        /* The common case (already within every cap) returns the same
+           instance instead of an identical copy; serialization of the
+           whole library calls this per track. Values are unchanged,
+           including fields copy() would have carried over verbatim. */
+        if (cappedUrl == track.url && cappedTitle == track.title &&
+            cappedArtist == track.artist &&
+            cappedThumbnailUrl == track.thumbnailUrl
+        ) {
+            return track
+        }
         return track.copy(
-            url = if (track.url.length <= MAX_STORED_TRACK_URL_LENGTH) {
-                track.url
-            } else {
-                "https://www.youtube.com/watch?v=${track.id}"
-            },
-            title = track.title.take(MAX_STORED_TRACK_TITLE_LENGTH),
-            artist = track.artist.take(MAX_STORED_TRACK_ARTIST_LENGTH),
-            thumbnailUrl = if (
-                track.thumbnailUrl.length <= MAX_STORED_TRACK_URL_LENGTH
-            ) {
-                track.thumbnailUrl
-            } else {
-                ""
-            }
+            url = cappedUrl,
+            title = cappedTitle,
+            artist = cappedArtist,
+            thumbnailUrl = cappedThumbnailUrl
         )
     }
 
@@ -604,6 +619,10 @@ class PlaylistManager private constructor(context: Context) {
 
     @Synchronized
     fun removeFromWatchLater(trackId: String) {
+        /* No-op guard: target absent, so skip the list rebuild, the
+           StateFlow emission and the scheduled persist. Final state
+           is identical. */
+        if (_watchLaterTracks.value.none { it.id == trackId }) return
         val current = _watchLaterTracks.value.filter { it.id != trackId }
         saveWatchLater(current)
     }
@@ -855,13 +874,19 @@ class PlaylistManager private constructor(context: Context) {
 
     @Synchronized
     fun deletePlaylist(playlistId: String) {
+        /* No-op guard: unknown id leaves the library untouched
+           instead of re-emitting and re-persisting it unchanged. */
+        if (_playlists.value.none { it.id == playlistId }) return
         val current = _playlists.value.filter { it.id != playlistId }
         savePlaylists(current)
     }
 
     @Synchronized
     fun renamePlaylist(playlistId: String, newName: String) {
+        val existing = _playlists.value.firstOrNull { it.id == playlistId }
+            ?: return
         val trimmed = cappedPlaylistName(newName, "Playlist")
+        if (existing.name == trimmed) return
         val current = _playlists.value.map {
             if (it.id == playlistId) it.copy(name = trimmed) else it
         }
@@ -895,6 +920,7 @@ class PlaylistManager private constructor(context: Context) {
         if (index == -1) return
 
         val p = current[index]
+        if (p.tracks.none { it.id == trackId }) return
         val newTracks = p.tracks.filter { it.id != trackId }
         current[index] = p.copy(tracks = newTracks)
         savePlaylists(current)

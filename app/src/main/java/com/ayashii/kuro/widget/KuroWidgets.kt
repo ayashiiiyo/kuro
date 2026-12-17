@@ -79,8 +79,10 @@ internal object WidgetStateStoreLock {
    is absent: MediaItem.localConfiguration.uri is the resolved signed
    stream URL and must never be stored. Mirrors the playback service's
    notification toggle, which likewise never persists it. */
+private val VIDEO_ID_PATTERN = Regex("[A-Za-z0-9_-]{1,64}")
+
 internal fun watchUrlForMediaId(mediaId: String): String =
-    if (mediaId.matches(Regex("[A-Za-z0-9_-]{1,64}"))) {
+    if (mediaId.matches(VIDEO_ID_PATTERN)) {
         "https://www.youtube.com/watch?v=$mediaId"
     } else {
         ""
@@ -108,9 +110,7 @@ internal fun parsePersistedTrackArray(
     maxNodes: Int = MAX_PERSISTED_TRACK_ARRAY_NODES
 ): org.json.JSONArray? {
     if (raw.isNullOrBlank()) return org.json.JSONArray()
-    if (JsonGuard.depthExceeds(raw, MAX_PERSISTED_TRACK_JSON_DEPTH) ||
-        JsonGuard.nodeCountExceeds(raw, maxNodes)
-    ) {
+    if (JsonGuard.exceeds(raw, MAX_PERSISTED_TRACK_JSON_DEPTH, maxNodes)) {
         return null
     }
     return try {
@@ -1384,6 +1384,27 @@ private object WidgetRenderer {
         }
     }
 
+    /* Memory trim (service onTrimMemory): drop the bitmaps that are
+       pure cache -- the full source, the large-slot crop derived
+       from it, and the reused progress hairline -- while keeping the
+       small rounded artwork and artworkLoadedFor, so the compact
+       widget keeps its cover and no reload is triggered. The large
+       slot falls back to the rounded bitmap (artworkBitmapFor)
+       until the next track's artwork loads. References only are
+       dropped, never recycled: a RemoteViews already handed to the
+       launcher may still parcel them. The progress bitmap is only
+       touched under renderLock, exactly like its renders. */
+    fun trimMemoryCache() {
+        synchronized(stateLock) {
+            cachedSourceBitmap = null
+            cachedLargeArtKey = null
+            cachedLargeArtBitmap = null
+        }
+        synchronized(renderLock) {
+            cachedProgressBitmap = null
+        }
+    }
+
     private fun updateInternal(context: Context, force: Boolean) {
         val manager = AppWidgetManager.getInstance(context)
         val (compactIds, squareIds) = widgetIds(context)
@@ -2128,6 +2149,7 @@ internal fun persist(context: Context, controller: Player) {
     synchronized(WidgetStateStoreLock.lock) {
         editor.apply()
     }
+    invalidatePersistedTrackPresenceCache()
 }
 
 internal fun hasKuroWidgets(context: Context): Boolean = WidgetRenderer.hasWidgets(context)
@@ -2299,8 +2321,7 @@ private fun encodeTrack(track: Track) = org.json.JSONObject().apply {
    is never copied into fav_list or re-persisted. */
 private fun decodeTrack(raw: String): Track? {
     if (raw.isBlank() ||
-        JsonGuard.depthExceeds(raw, MAX_PERSISTED_TRACK_JSON_DEPTH) ||
-        JsonGuard.nodeCountExceeds(raw, MAX_WIDGET_SNAPSHOT_JSON_NODES)
+        JsonGuard.exceeds(raw, MAX_PERSISTED_TRACK_JSON_DEPTH, MAX_WIDGET_SNAPSHOT_JSON_NODES)
     ) {
         return null
     }
@@ -2343,8 +2364,75 @@ fun clearKuroWidgetState(context: Context) {
                 .edit().clear().commit()
         }
     }
+    invalidatePersistedTrackPresenceCache()
     WidgetRenderer.clearCachedState()
     updateKuroWidgets(context)
+}
+
+/* Service onTrimMemory entry point; see WidgetRenderer.trimMemoryCache. */
+internal fun trimKuroWidgetMemoryCache() = WidgetRenderer.trimMemoryCache()
+
+/* Cached existence of the persisted widget snapshot, for the
+   playback service's isCommandAvailable: controllers poll that on
+   every state change, and answering it with loadPersistedTrack
+   re-parsed the snapshot JSON and re-hashed the account
+   fingerprint per call. The answer is computed once and reused
+   while its inputs are provably unchanged:
+   - the raw snapshot and stored fingerprint strings are the same
+     objects SharedPreferences handed out last time (any write --
+     persist(), clearKuroWidgetState(), the ViewModel's direct
+     snapshot write, a favorite toggle rewriting the snapshot --
+     replaces the string object), and
+   - the signed-in account object is the same instance (login,
+     logout, switch, profile refresh and cookie merges all replace
+     it, and the fingerprint is a pure function of its cookie, so
+     same instance means same fingerprint).
+   persist() and clearKuroWidgetState() also invalidate explicitly.
+   When the auth manager is unreachable the account is unknown, so
+   nothing is cached and the answer is computed directly, as
+   before. */
+private val persistedTrackPresenceLock = Any()
+private var cachedPresenceRaw: String? = null
+private var cachedPresenceStoredFp: String? = null
+private var cachedPresenceAccount: Any? = null
+private var cachedPersistedTrackPresence: Boolean? = null
+
+internal fun invalidatePersistedTrackPresenceCache() {
+    synchronized(persistedTrackPresenceLock) {
+        cachedPresenceRaw = null
+        cachedPresenceStoredFp = null
+        cachedPresenceAccount = null
+        cachedPersistedTrackPresence = null
+    }
+}
+
+internal fun hasPersistedTrack(context: Context): Boolean {
+    val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+    val raw = prefs.getString(KEY_TRACK, null)
+    val storedFp = prefs.getString(KEY_ACCOUNT_FP, null)
+    val account: Any? = try {
+        com.ayashii.kuro.data.auth.AuthManager.getInstance().authState.value
+    } catch (_: Throwable) {
+        return loadPersistedTrack(context) != null
+    }
+    synchronized(persistedTrackPresenceLock) {
+        val cached = cachedPersistedTrackPresence
+        if (cached != null &&
+            raw === cachedPresenceRaw &&
+            storedFp === cachedPresenceStoredFp &&
+            account === cachedPresenceAccount
+        ) {
+            return cached
+        }
+    }
+    val present = loadPersistedTrack(context) != null
+    synchronized(persistedTrackPresenceLock) {
+        cachedPresenceRaw = raw
+        cachedPresenceStoredFp = storedFp
+        cachedPresenceAccount = account
+        cachedPersistedTrackPresence = present
+    }
+    return present
 }
 
 fun loadPersistedTrack(context: Context): Track? {

@@ -32,6 +32,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -178,8 +179,17 @@ fun LoginWebViewDialog(
 ) {
     var webViewInstance by remember { mutableStateOf<WebView?>(null) }
     var canNavigateBack by remember { mutableStateOf(false) }
-    var pageProgress by remember { mutableFloatStateOf(0f) }
-    var isLoading by remember { mutableStateOf(true) }
+    val pageProgressState = remember { mutableFloatStateOf(0f) }
+    var pageProgress by pageProgressState
+    val isLoadingState = remember { mutableStateOf(true) }
+    var isLoading by isLoadingState
+    /* Spinner tengah hanya bergantung boolean ini: tick progress yang
+       tidak melintasi ambang 0.2 tidak lagi me-recompose dialog.
+       LinearProgressIndicator tetap membaca pageProgress di lambda
+       progress-nya (fase draw). */
+    val showCenterSpinner by remember {
+        derivedStateOf { isLoadingState.value && pageProgressState.floatValue < 0.2f }
+    }
     var hasCompletedLogin by remember { mutableStateOf(false) }
     var loginError by remember { mutableStateOf<String?>(null) }
     var isDisposed by remember { mutableStateOf(false) }
@@ -617,7 +627,7 @@ fun LoginWebViewDialog(
                     }
                 )
 
-                if (isLoading && pageProgress < 0.2f) {
+                if (showCenterSpinner) {
                     CircularProgressIndicator(
                         modifier = Modifier.align(Alignment.Center).size(36.dp),
                         color = colors.textPrimary

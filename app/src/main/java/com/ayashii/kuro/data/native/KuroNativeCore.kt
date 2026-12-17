@@ -59,7 +59,6 @@ object KuroNativeCore {
     private external fun parseAutomixTracks(rawJson: String, currentVideoId: String): String
     private external fun parseAutomixTracksPacked(rawJson: String, currentVideoId: String): String
     private external fun parseYtmSearchPacked(rawJson: String): String
-    private external fun buildDeepLPayload(linesJson: String, targetLang: String): String
     private external fun parseDeepLTranslations(responseJson: String): String
     private external fun parseLiriqoLyrics(rawJson: String, durationMs: Long): String
     private external fun parseLiriqoLyricsPacked(rawJson: String, durationMs: Long): String
@@ -231,7 +230,7 @@ object KuroNativeCore {
     /* The free DeepL oneshot endpoint is case-sensitive: it expects
        BCP-47-style codes ("id", "ja", "zh-Hans", "pt-BR") and silently
        answers in English for uppercase codes ("ID"). Normalize here so
-       both the native payload builder and the Kotlin fallback agree. */
+       the payload always carries the code the endpoint expects. */
     private fun normalizeDeepLTargetLang(targetLang: String): String {
         return when (targetLang.trim().lowercase()) {
             "in", "id" -> "id"
@@ -242,37 +241,31 @@ object KuroNativeCore {
     }
 
     fun buildDeepLRequestPayload(lines: List<String>, targetLang: String): String {
+        /* Kotlin payload directly: this is the exact shape the old
+           fallback (already production-proven whenever the native
+           library was absent or threw) built — same caps, same
+           "text"/"target_lang" fields, same normalized target_lang —
+           without serializing the lines to JSON, crossing JNI, and
+           re-parsing them in Rust just to re-serialize. Every
+           production target_lang is a LyricsLanguage deeplCode, for
+           which the Rust builder produced this same object. The
+           Rust export is left in place for now. */
         val normalizedLang = normalizeDeepLTargetLang(targetLang)
         val boundedLines = lines.take(LrcParser.MAX_LYRIC_LINES)
             .map { it.take(LrcParser.MAX_LYRIC_TEXT_LENGTH) }
-        if (!isLoaded) {
-            val arr = JSONArray()
-            boundedLines.forEach { arr.put(it) }
-            val obj = JSONObject()
-            obj.put("text", arr)
-            obj.put("target_lang", normalizedLang)
-            return obj.toString()
-        }
-        return try {
-            val linesJson = JSONArray(boundedLines).toString()
-            buildDeepLPayload(linesJson, normalizedLang)
-        } catch (e: Throwable) {
-            val arr = JSONArray()
-            boundedLines.forEach { arr.put(it) }
-            val obj = JSONObject()
-            obj.put("text", arr)
-            obj.put("target_lang", normalizedLang)
-            obj.toString()
-        }
+        val arr = JSONArray()
+        boundedLines.forEach { arr.put(it) }
+        val obj = JSONObject()
+        obj.put("text", arr)
+        obj.put("target_lang", normalizedLang)
+        return obj.toString()
     }
 
     fun parseDeepLResponseTranslations(responseJson: String): List<String> {
         /* Finding 41: depth + node budget before either parser
            materializes the response; an over-budget body is a failed
            translation (caller falls through to Google), not a crash. */
-        if (JsonGuard.depthExceeds(responseJson, MAX_JSON_DEPTH) ||
-            JsonGuard.nodeCountExceeds(responseJson, MAX_DEEPL_JSON_NODES)
-        ) {
+        if (JsonGuard.exceeds(responseJson, MAX_JSON_DEPTH, MAX_DEEPL_JSON_NODES)) {
             return emptyList()
         }
         if (!isLoaded) {
@@ -280,9 +273,7 @@ object KuroNativeCore {
         }
         return try {
             val parsed = parseDeepLTranslations(responseJson)
-            if (JsonGuard.depthExceeds(parsed, MAX_JSON_DEPTH) ||
-                JsonGuard.nodeCountExceeds(parsed, MAX_DEEPL_JSON_NODES)
-            ) {
+            if (JsonGuard.exceeds(parsed, MAX_JSON_DEPTH, MAX_DEEPL_JSON_NODES)) {
                 return fallbackParseDeepL(responseJson)
             }
             val arr = JSONArray(parsed)
@@ -297,8 +288,7 @@ object KuroNativeCore {
     }
 
     private fun fallbackParseDeepL(responseJson: String): List<String> {
-        if (JsonGuard.depthExceeds(responseJson, MAX_JSON_DEPTH) ||
-            JsonGuard.nodeCountExceeds(responseJson, MAX_DEEPL_JSON_NODES)
+        if (JsonGuard.exceeds(responseJson, MAX_JSON_DEPTH, MAX_DEEPL_JSON_NODES)
         ) return emptyList()
         return try {
             val root = JSONObject(responseJson)
@@ -396,8 +386,7 @@ object KuroNativeCore {
            still gets a chance (#2). */
         val jsonResult = fallbackParseLiriqo(rawJson, durationMs)
         if (jsonResult.isBlank()) return null
-        if (JsonGuard.depthExceeds(jsonResult, MAX_JSON_DEPTH) ||
-            JsonGuard.nodeCountExceeds(jsonResult, MAX_LIRIQO_JSON_NODES)
+        if (JsonGuard.exceeds(jsonResult, MAX_JSON_DEPTH, MAX_LIRIQO_JSON_NODES)
         ) return null
         return try {
             val root = JSONObject(jsonResult)
@@ -428,8 +417,7 @@ object KuroNativeCore {
     }
 
     private fun fallbackParseLiriqo(rawJson: String, durationMs: Long): String {
-        if (JsonGuard.depthExceeds(rawJson, MAX_JSON_DEPTH) ||
-            JsonGuard.nodeCountExceeds(rawJson, MAX_LIRIQO_JSON_NODES)
+        if (JsonGuard.exceeds(rawJson, MAX_JSON_DEPTH, MAX_LIRIQO_JSON_NODES)
         ) return ""
         return try {
             val root = JSONObject(rawJson)

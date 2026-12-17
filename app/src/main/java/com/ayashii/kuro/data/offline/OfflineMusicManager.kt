@@ -41,6 +41,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.BufferedOutputStream
 import java.io.File
 import java.io.IOException
 import java.io.OutputStream
@@ -152,6 +153,29 @@ class OfflineMusicManager private constructor(private val context: Context) {
     private val _offlineTracks = MutableStateFlow<List<OfflineTrack>>(emptyList())
     val offlineTracks: StateFlow<List<OfflineTrack>> = _offlineTracks.asStateFlow()
 
+    /* id -> entry index over _offlineTracks, rebuilt at every
+       assignment point (setOfflineTracks) so per-track lookups --
+       playback resolving the local file, thumbnail lookup, publish
+       name checks -- are O(1) instead of a linear scan of a library
+       that may hold thousands of downloads. First entry wins on a
+       duplicate id, matching the old firstOrNull scans. */
+    @Volatile
+    private var offlineTracksById: Map<String, OfflineTrack> = emptyMap()
+
+    private fun setOfflineTracks(list: List<OfflineTrack>) {
+        val byId = HashMap<String, OfflineTrack>(list.size)
+        for (item in list) {
+            if (!byId.containsKey(item.track.id)) {
+                byId[item.track.id] = item
+            }
+        }
+        offlineTracksById = byId
+        _offlineTracks.value = list
+    }
+
+    private fun offlineTrackById(trackId: String): OfflineTrack? =
+        offlineTracksById[trackId]
+
     private val _downloadProgress = MutableStateFlow<Map<String, Float>>(emptyMap())
     val downloadProgress: StateFlow<Map<String, Float>> = _downloadProgress.asStateFlow()
 
@@ -177,7 +201,7 @@ class OfflineMusicManager private constructor(private val context: Context) {
     }
 
     fun getLocalAudioInfo(trackId: String): Pair<String, String>? {
-        val entry = _offlineTracks.value.firstOrNull { it.track.id == trackId } ?: return null
+        val entry = offlineTrackById(trackId) ?: return null
         val uriStr = entry.localUri
         /* Fast path: check existence via the filesystem first; only open an*/
         /* AssetFileDescriptor for content URIs where no cheaper check exists.*/
@@ -197,7 +221,7 @@ class OfflineMusicManager private constructor(private val context: Context) {
     }
 
     fun getLocalThumbnailUri(trackId: String): String? {
-        val entry = _offlineTracks.value.firstOrNull { it.track.id == trackId }
+        val entry = offlineTrackById(trackId)
         val stored = entry?.localThumbnailUri
         if (!stored.isNullOrBlank()) {
             val file = File(stored.removePrefix("file://"))
@@ -415,18 +439,17 @@ class OfflineMusicManager private constructor(private val context: Context) {
        never evicted to make room. The refusal goes through the
        existing download-error channel -- no new UI. */
     private fun offlineIndexFullFor(trackId: String): Boolean {
-        val current = _offlineTracks.value
-        return current.size >= MAX_OFFLINE_TRACKS &&
-            current.none { it.track.id == trackId }
+        return _offlineTracks.value.size >= MAX_OFFLINE_TRACKS &&
+            offlineTrackById(trackId) == null
     }
 
     private fun startDownload(track: Track, subQuality: AudioSubQuality, gate: Semaphore?) {
         if (offlineIndexFullFor(track.id)) {
-            _downloadErrors.update {
-                it + (track.id to
-                    "Offline library is full ($MAX_OFFLINE_TRACKS downloads); " +
-                    "delete some downloads first")
-            }
+            recordDownloadError(
+                track.id,
+                "Offline library is full ($MAX_OFFLINE_TRACKS downloads); " +
+                    "delete some downloads first"
+            )
             return
         }
         var alreadyRunning = false
@@ -589,12 +612,21 @@ class OfflineMusicManager private constructor(private val context: Context) {
                         return@launch
                     }
                     outputTarget = target
-                    target.stream.use { out ->
+                    /* 64 KiB buffers both ways: fewer, larger writes
+                       (a SAF document stream is an IPC per write) and
+                       fewer read syscalls. The BufferedOutputStream
+                       is closed -- flushing any tail bytes -- by use
+                       before publish() below renames the staged file,
+                       so nothing is published half-flushed. */
+                    BufferedOutputStream(target.stream, 64 * 1024).use { out ->
                         body.byteStream().use { input ->
-                            val buf = ByteArray(16 * 1024)
+                            val buf = ByteArray(64 * 1024)
                             var read: Int
-                            var lastEmittedProgress = 0.02f
-                            var lastEmitTimeMs = android.os.SystemClock.elapsedRealtime()
+                            /* Backdated so the first chunk emits
+                               immediately; later emissions are spaced
+                               by PROGRESS_EMIT_INTERVAL_MS. */
+                            var lastEmitTimeMs = android.os.SystemClock.elapsedRealtime() -
+                                PROGRESS_EMIT_INTERVAL_MS
                             while (input.read(buf).also { read = it } != -1) {
                                 /* Blocking reads cannot be interrupted, but a
                                    cancelled job stops at the next chunk
@@ -610,11 +642,11 @@ class OfflineMusicManager private constructor(private val context: Context) {
                                 }
                                 out.write(buf, 0, read)
                                 if (contentLength > 0) {
-                                    val pct = (totalBytes.toFloat() / contentLength.toFloat()).coerceIn(0.05f, 0.96f)
                                     val nowMs = android.os.SystemClock.elapsedRealtime()
-                                    if (pct - lastEmittedProgress >= 0.02f || nowMs - lastEmitTimeMs >= 200L) {
-                                        lastEmittedProgress = pct
+                                    if (nowMs - lastEmitTimeMs >= PROGRESS_EMIT_INTERVAL_MS) {
                                         lastEmitTimeMs = nowMs
+                                        val pct = (totalBytes.toFloat() / contentLength.toFloat())
+                                            .coerceIn(0.05f, 0.96f)
                                         updateProgress(track.id, pct)
                                     }
                                 }
@@ -654,8 +686,7 @@ class OfflineMusicManager private constructor(private val context: Context) {
                 var previousUri: String? = null
                 var recorded = false
                 indexMutex.withLock {
-                    val existingEntry =
-                        _offlineTracks.value.firstOrNull { it.track.id == track.id }
+                    val existingEntry = offlineTrackById(track.id)
                     previousUri = existingEntry?.localUri
                     /* Run-3 #10 final guard: concurrent completions may
                        have filled the index since the pre-transfer
@@ -673,7 +704,7 @@ class OfflineMusicManager private constructor(private val context: Context) {
                     val updated = _offlineTracks.value.filterNot { it.track.id == track.id }.toMutableList().apply {
                         add(0, offlineItem)
                     }
-                    _offlineTracks.value = updated
+                    setOfflineTracks(updated)
                     /* Flush point: when this is the last active download
                        (queued batch tracks still hold progress entries, so
                        they count as active), persist the index now rather
@@ -704,6 +735,11 @@ class OfflineMusicManager private constructor(private val context: Context) {
                 if (!previousUri.isNullOrBlank() && previousUri != finalUri) {
                     deleteTargetUri(previousUri)
                 }
+                /* Final value, emitted unconditionally -- the 500 ms
+                   throttle above must never swallow the 100% state.
+                   The finally below then clears the entry, which is
+                   how the UI has always seen completion. */
+                updateProgress(track.id, 1f)
                 completed = true
                 _downloadErrors.update { it - track.id }
             } catch (e: CancellationException) {
@@ -737,7 +773,7 @@ class OfflineMusicManager private constructor(private val context: Context) {
     fun deleteOfflineTrack(trackId: String) {
         scope.launch {
             indexMutex.withLock {
-                val entry = _offlineTracks.value.firstOrNull { it.track.id == trackId }
+                val entry = offlineTrackById(trackId)
                 if (entry != null) {
                     /* localUri is the document this download published and*/
                     /* recorded, so it is Kuro's to remove, including files*/
@@ -757,7 +793,7 @@ class OfflineMusicManager private constructor(private val context: Context) {
                         ).delete()
                     }
                     val updated = _offlineTracks.value.filterNot { it.track.id == trackId }
-                    _offlineTracks.value = updated
+                    setOfflineTracks(updated)
                     /* Flush point: the file is already deleted, so the index
                        must not keep pointing at it across process death. */
                     saveIndex(updated, immediate = true)
@@ -977,8 +1013,7 @@ class OfflineMusicManager private constructor(private val context: Context) {
     /* versions under a plain "Artist - Title.ext" name match here too,*/
     /* because the recorded URI is what identifies them, not the name.*/
     private fun isRecordedForTrack(documentUri: Uri, trackId: String): Boolean {
-        val recorded = _offlineTracks.value
-            .firstOrNull { it.track.id == trackId }
+        val recorded = offlineTrackById(trackId)
             ?.localUri
             ?: return false
         if (recorded == documentUri.toString()) return true
@@ -1051,7 +1086,7 @@ class OfflineMusicManager private constructor(private val context: Context) {
     }
 
     private fun sanitizeIdForFilename(rawId: String): String {
-        val cleaned = rawId.replace(Regex("[^A-Za-z0-9_-]"), "_").take(80)
+        val cleaned = rawId.replace(UNSAFE_FILENAME_CHARS, "_").take(80)
             .ifBlank { "track_${System.currentTimeMillis()}" }
         if (cleaned == rawId) return cleaned
         /* Sanitising/truncation changed the id (finding 34): without a
@@ -1066,8 +1101,25 @@ class OfflineMusicManager private constructor(private val context: Context) {
         return "${cleaned}_$suffix"
     }
 
+    /* Bounded error history: a long session of failing batch
+       downloads must not grow this map without limit. The newest
+       MAX_DOWNLOAD_ERRORS failures are kept (a repeat failure
+       refreshes its entry to newest); the UI only ever reads the
+       entry for the track it is showing. */
+    private fun recordDownloadError(trackId: String, message: String) {
+        _downloadErrors.update { current ->
+            val next = LinkedHashMap(current)
+            next.remove(trackId)
+            next[trackId] = message
+            while (next.size > MAX_DOWNLOAD_ERRORS) {
+                next.remove(next.keys.first())
+            }
+            next
+        }
+    }
+
     private fun failDownload(trackId: String, message: String) {
-        _downloadErrors.update { it + (trackId to message) }
+        recordDownloadError(trackId, message)
         clearProgress(trackId)
     }
 
@@ -1095,9 +1147,7 @@ class OfflineMusicManager private constructor(private val context: Context) {
                corrupt-index path as a parse failure. Legitimate
                indexes are depth 3 with ~27 nodes per track (see
                MAX_INDEX_JSON_NODES). */
-            if (JsonGuard.depthExceeds(raw) ||
-                JsonGuard.nodeCountExceeds(raw, MAX_INDEX_JSON_NODES)
-            ) {
+            if (JsonGuard.exceeds(raw, JsonGuard.MAX_JSON_DEPTH, MAX_INDEX_JSON_NODES)) {
                 throw IllegalArgumentException("Offline index exceeds JSON budget")
             }
             val arr = JSONArray(raw)
@@ -1142,7 +1192,7 @@ class OfflineMusicManager private constructor(private val context: Context) {
                     )
                 )
             }
-            _offlineTracks.value = list
+            setOfflineTracks(list)
         } catch (_: Exception) {
             quarantineCorruptIndex(raw)
         } catch (_: StackOverflowError) {
@@ -1289,6 +1339,16 @@ class OfflineMusicManager private constructor(private val context: Context) {
            (nodes run at roughly half the token count); at ~27 nodes
            per downloaded track this admits roughly 4,600 tracks. */
         private const val MAX_INDEX_JSON_NODES = 125_000
+        /* Progress emissions during a transfer are spaced by this
+           interval (the first chunk and the final 100% always emit),
+           so a fast download does not churn the progress StateFlow
+           and every collector recomposing from it. */
+        private const val PROGRESS_EMIT_INTERVAL_MS = 500L
+        /* Newest download failures retained; see recordDownloadError. */
+        private const val MAX_DOWNLOAD_ERRORS = 100
+        /* Hoisted: sanitizeIdForFilename runs per download, delete
+           and index entry and must not recompile the pattern. */
+        private val UNSAFE_FILENAME_CHARS = Regex("[^A-Za-z0-9_-]")
 
         @Volatile
         private var INSTANCE: OfflineMusicManager? = null

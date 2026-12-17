@@ -38,6 +38,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -82,8 +83,9 @@ fun MiniPlayer(
     track: Track,
     isPlaying: Boolean,
     isLoading: Boolean = false,
-    progress: Float = 0f,
-    progressProvider: (() -> Float)? = null,
+    /* Rasio progress sebagai State: hanya dibaca di drawBehind bar di
+       bawah, tick posisi tidak me-recompose MiniPlayer (batch C). */
+    progressState: State<Float>,
     onPlayPauseClick: () -> Unit,
     onSkipNextClick: () -> Unit,
     onSkipPreviousClick: (() -> Unit)? = null,
@@ -453,7 +455,7 @@ fun MiniPlayer(
                 .fillMaxWidth()
                 .height(2.dp)
                 .drawBehind {
-                    val p = (progressProvider?.invoke() ?: progress).coerceIn(0f, 1f)
+                    val p = progressState.value.coerceIn(0f, 1f)
                     drawRect(color = trackLineColor, size = size)
                     if (p > 0f) {
                         drawRect(

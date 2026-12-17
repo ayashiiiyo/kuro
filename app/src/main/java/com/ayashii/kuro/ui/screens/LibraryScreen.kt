@@ -94,6 +94,7 @@ import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.ayashii.kuro.R
 import com.ayashii.kuro.data.model.Track
+import com.ayashii.kuro.data.offline.OfflineTrack
 import com.ayashii.kuro.data.playlist.Playlist
 import com.ayashii.kuro.ui.components.AddToPlaylistDialog
 import com.ayashii.kuro.ui.components.QueueBottomSheet
@@ -124,6 +125,28 @@ private fun capPlaylistNameInput(value: String): String {
         capped
     }
 }
+
+/**
+ * Resolusi malas track sheet/dialog dari id (batch C): sebelumnya pool
+ * gabungan (concat + distinctBy seluruh favorites/watchLater/offline/
+ * playlist) dibangun ulang setiap salah satu sumber berubah, padahal
+ * hampir selalu tidak ada sheet terbuka. Urutan sumber dan hasil Track
+ * persis pool lama (kemunculan pertama menang): favorites, watchLater,
+ * offline, lalu tracks tiap playlist sesuai urutan playlist.
+ */
+private fun resolveLibraryTrack(
+    id: String,
+    favorites: List<Track>,
+    watchLaterTracks: List<Track>,
+    offlineTracks: List<OfflineTrack>,
+    playlists: List<Playlist>
+): Track? =
+    favorites.firstOrNull { it.id == id }
+        ?: watchLaterTracks.firstOrNull { it.id == id }
+        ?: offlineTracks.firstOrNull { it.track.id == id }?.track
+        ?: playlists.firstNotNullOfOrNull { playlist ->
+            playlist.tracks.firstOrNull { it.id == id }
+        }
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -174,16 +197,20 @@ fun LibraryScreen(
     var playlistToDeleteId by rememberSaveable { mutableStateOf<String?>(null) }
     var newPlaylistName by rememberSaveable { mutableStateOf("") }
 
-    val trackLookupPool = remember(playlists, favorites, watchLaterTracks, offlineTracks) {
-        (favorites + watchLaterTracks + offlineTracks.map { it.track } + playlists.flatMap { it.tracks })
-            .distinctBy { it.id }
-    }
-    val trackForOptions: Track? = remember(trackForOptionsId, trackLookupPool) {
-        trackForOptionsId?.let { id -> trackLookupPool.firstOrNull { it.id == id } }
-    }
-    val trackForPlaylist: Track? = remember(trackForPlaylistId, trackLookupPool) {
-        trackForPlaylistId?.let { id -> trackLookupPool.firstOrNull { it.id == id } }
-    }
+    /* Scan hanya berjalan bila id non-null; id null langsung null tanpa
+       menyentuh sumber mana pun (lihat resolveLibraryTrack). */
+    val trackForOptions: Track? =
+        remember(trackForOptionsId, favorites, watchLaterTracks, offlineTracks, playlists) {
+            trackForOptionsId?.let { id ->
+                resolveLibraryTrack(id, favorites, watchLaterTracks, offlineTracks, playlists)
+            }
+        }
+    val trackForPlaylist: Track? =
+        remember(trackForPlaylistId, favorites, watchLaterTracks, offlineTracks, playlists) {
+            trackForPlaylistId?.let { id ->
+                resolveLibraryTrack(id, favorites, watchLaterTracks, offlineTracks, playlists)
+            }
+        }
     val playlistToDelete: Playlist? = remember(playlistToDeleteId, playlists) {
         playlistToDeleteId?.let { id -> playlists.firstOrNull { it.id == id } }
     }
@@ -330,7 +357,7 @@ fun LibraryScreen(
                             contentPadding = PaddingValues(horizontal = 16.dp),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            items(tabLabels.size) { index ->
+                            items(count = tabLabels.size, contentType = { "library_tab" }) { index ->
                                 val isSelected = selectedTab == index
                                 Box(
                                     modifier = Modifier
@@ -381,7 +408,7 @@ fun LibraryScreen(
                                 when (tab) {
                                     0 -> {
                                         LazyColumn(modifier = Modifier.fillMaxSize()) {
-                                            item(key = "vibe_entry") {
+                                            item(key = "vibe_entry", contentType = "pinned_card") {
                                                 PinnedLibraryCard(
                                                     title = stringResource(R.string.tab_vibe),
                                                     subtitle = stringResource(R.string.vibe_subtitle),
@@ -390,7 +417,7 @@ fun LibraryScreen(
                                                     onClick = { showVibe = true }
                                                 )
                                             }
-                                            item(key = "section_pinned") {
+                                            item(key = "section_pinned", contentType = "section_header") {
                                                 Text(
                                                     text = stringResource(R.string.lib_section_pinned),
                                                     style = Typography.labelSmall.copy(
@@ -401,7 +428,7 @@ fun LibraryScreen(
                                                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
                                                 )
                                             }
-                                            item(key = "pinned_favorites") {
+                                            item(key = "pinned_favorites", contentType = "pinned_card") {
                                                 PinnedLibraryCard(
                                                     title = stringResource(R.string.lib_tab_favorites),
                                                     subtitle = "${stringResource(R.string.lib_auto_playlist)} • ${stringResource(R.string.lib_songs_count, favorites.size)}",
@@ -414,7 +441,7 @@ fun LibraryScreen(
                                                     }
                                                 )
                                             }
-                                            item(key = "pinned_watch_later") {
+                                            item(key = "pinned_watch_later", contentType = "pinned_card") {
                                                 PinnedLibraryCard(
                                                     title = stringResource(R.string.lib_tab_watch_later),
                                                     subtitle = stringResource(R.string.lib_watch_later_count, watchLaterTracks.size),
@@ -427,7 +454,7 @@ fun LibraryScreen(
                                                     }
                                                 )
                                             }
-                                            item(key = "pinned_offline") {
+                                            item(key = "pinned_offline", contentType = "pinned_card") {
                                                 PinnedLibraryCard(
                                                     title = stringResource(R.string.lib_tab_offline),
                                                     subtitle = stringResource(R.string.lib_offline_count, offlineTracks.size),
@@ -441,7 +468,7 @@ fun LibraryScreen(
                                                 )
                                             }
 
-                                            item(key = "section_playlists") {
+                                            item(key = "section_playlists", contentType = "section_header") {
                                                 Spacer(modifier = Modifier.height(12.dp))
                                                 Row(
                                                     modifier = Modifier
@@ -487,7 +514,7 @@ fun LibraryScreen(
                                                 }
                                             }
 
-                                            items<Playlist>(sortedPlaylists, key = { "all_pl_${it.id}" }) { playlist ->
+                                            items<Playlist>(sortedPlaylists, key = { "all_pl_${it.id}" }, contentType = { "playlist" }) { playlist ->
                                                 LibraryPlaylistCard(
                                                     playlist = playlist,
                                                     onClick = { selectedPlaylistId = playlist.id },
@@ -495,7 +522,7 @@ fun LibraryScreen(
                                                 )
                                             }
 
-                                            item {
+                                            item(contentType = "spacer") {
                                                 Spacer(modifier = Modifier.height(150.dp))
                                             }
                                         }
@@ -544,7 +571,7 @@ fun LibraryScreen(
                                                         reducedMotion = reducedMotion
                                                     )
                                                 }
-                                                item {
+                                                item(contentType = "spacer") {
                                                     Spacer(modifier = Modifier.height(150.dp))
                                                 }
                                             }
@@ -575,14 +602,14 @@ fun LibraryScreen(
                                             }
                                         } else {
                                             LazyColumn(modifier = Modifier.fillMaxSize()) {
-                                                items<Playlist>(sortedPlaylists, key = { it.id }) { playlist ->
+                                                items<Playlist>(sortedPlaylists, key = { it.id }, contentType = { "playlist" }) { playlist ->
                                                     LibraryPlaylistCard(
                                                         playlist = playlist,
                                                         onClick = { selectedPlaylistId = playlist.id },
                                                         onDeleteClick = { playlistToDeleteId = playlist.id }
                                                     )
                                                 }
-                                                item {
+                                                item(contentType = "spacer") {
                                                     Spacer(modifier = Modifier.height(150.dp))
                                                 }
                                             }
@@ -618,7 +645,7 @@ fun LibraryScreen(
                                                         reducedMotion = reducedMotion
                                                     )
                                                 }
-                                                item {
+                                                item(contentType = "spacer") {
                                                     Spacer(modifier = Modifier.height(150.dp))
                                                 }
                                             }
@@ -639,7 +666,7 @@ fun LibraryScreen(
                                         } else {
                                             val offlineQueue = remember(offlineTracks) { offlineTracks.map { it.track } }
                                             LazyColumn(modifier = Modifier.fillMaxSize()) {
-                                                items(offlineTracks, key = { "offline_${it.track.id}" }) { item ->
+                                                items(offlineTracks, key = { "offline_${it.track.id}" }, contentType = { "track" }) { item ->
                                                     val isFav = item.track.id in favoriteIds
                                                     TrackItem(
                                                         track = item.track,
@@ -655,7 +682,7 @@ fun LibraryScreen(
                                                         reducedMotion = reducedMotion
                                                     )
                                                 }
-                                                item {
+                                                item(contentType = "spacer") {
                                                     Spacer(modifier = Modifier.height(150.dp))
                                                 }
                                             }
@@ -895,6 +922,31 @@ fun LibraryScreen(
 fun PlaylistCollageIcon(playlist: Playlist, size: Int = 50) {
     val colors = KuroAppTheme.colors
     val tracks = playlist.tracks
+    /* artworkUrl (sanitasi + regex ukuran) hanya dihitung ulang bila
+       thumbnail yang benar-benar ditampilkan berubah; kunci thumbnailUrl
+       track 0..3 juga menangkap lintasan ambang <4 -> >=4 track. */
+    val collageArtworkUrls = remember(
+        tracks.getOrNull(0)?.thumbnailUrl,
+        tracks.getOrNull(1)?.thumbnailUrl,
+        tracks.getOrNull(2)?.thumbnailUrl,
+        tracks.getOrNull(3)?.thumbnailUrl,
+        size
+    ) {
+        when {
+            tracks.size >= 4 -> listOf(
+                tracks[0].artworkUrl(ArtworkBucket.SMALL),
+                tracks[1].artworkUrl(ArtworkBucket.SMALL),
+                tracks[2].artworkUrl(ArtworkBucket.SMALL),
+                tracks[3].artworkUrl(ArtworkBucket.SMALL)
+            )
+            tracks.isNotEmpty() -> listOf(
+                tracks[0].artworkUrl(
+                    if (size > 90) ArtworkBucket.MEDIUM else ArtworkBucket.SMALL
+                )
+            )
+            else -> emptyList()
+        }
+    }
 
     Box(
         modifier = Modifier
@@ -915,13 +967,13 @@ fun PlaylistCollageIcon(playlist: Playlist, size: Int = 50) {
                     horizontalArrangement = Arrangement.spacedBy(1.dp)
                 ) {
                     AsyncImage(
-                        model = tracks[0].artworkUrl(ArtworkBucket.SMALL),
+                        model = collageArtworkUrls[0],
                         contentDescription = null,
                         modifier = Modifier.weight(1f).fillMaxSize(),
                         contentScale = ContentScale.Crop
                     )
                     AsyncImage(
-                        model = tracks[1].artworkUrl(ArtworkBucket.SMALL),
+                        model = collageArtworkUrls[1],
                         contentDescription = null,
                         modifier = Modifier.weight(1f).fillMaxSize(),
                         contentScale = ContentScale.Crop
@@ -932,13 +984,13 @@ fun PlaylistCollageIcon(playlist: Playlist, size: Int = 50) {
                     horizontalArrangement = Arrangement.spacedBy(1.dp)
                 ) {
                     AsyncImage(
-                        model = tracks[2].artworkUrl(ArtworkBucket.SMALL),
+                        model = collageArtworkUrls[2],
                         contentDescription = null,
                         modifier = Modifier.weight(1f).fillMaxSize(),
                         contentScale = ContentScale.Crop
                     )
                     AsyncImage(
-                        model = tracks[3].artworkUrl(ArtworkBucket.SMALL),
+                        model = collageArtworkUrls[3],
                         contentDescription = null,
                         modifier = Modifier.weight(1f).fillMaxSize(),
                         contentScale = ContentScale.Crop
@@ -947,9 +999,7 @@ fun PlaylistCollageIcon(playlist: Playlist, size: Int = 50) {
             }
         } else if (tracks.isNotEmpty()) {
             AsyncImage(
-                model = tracks[0].artworkUrl(
-                    if (size > 90) ArtworkBucket.MEDIUM else ArtworkBucket.SMALL
-                ),
+                model = collageArtworkUrls[0],
                 contentDescription = null,
                 modifier = Modifier.fillMaxSize(),
                 contentScale = ContentScale.Crop
@@ -1057,7 +1107,7 @@ fun PlaylistDetailView(
         }
 
         LazyColumn(modifier = Modifier.fillMaxSize()) {
-            item {
+            item(contentType = "playlist_header") {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1119,7 +1169,7 @@ fun PlaylistDetailView(
             }
 
             if (playlist.tracks.isEmpty()) {
-                item {
+                item(contentType = "empty") {
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1153,7 +1203,7 @@ fun PlaylistDetailView(
                 }
             }
 
-            item {
+            item(contentType = "spacer") {
                 Spacer(modifier = Modifier.height(130.dp))
             }
         }

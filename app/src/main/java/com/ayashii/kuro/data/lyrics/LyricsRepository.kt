@@ -151,6 +151,9 @@ class LyricsRepository(private val context: Context) {
     private val diskCacheDir = File(appContext.cacheDir, "lyrics_cache_v10").apply {
         mkdirs()
     }
+    /* Canonical form resolved once; lyricsCacheFile compares against
+       this instead of re-canonicalizing the directory per call. */
+    private val diskCacheCanonicalDir: File = diskCacheDir.canonicalFile
 
     companion object {
         /* Global Musixmatch circuit breaker, shared across tracks and
@@ -173,7 +176,7 @@ class LyricsRepository(private val context: Context) {
         private const val MAX_MEM_CACHE_BYTES = 8 * 1024 * 1024
         private const val MAX_MEM_CACHE_ENTRY_BYTES = 2 * 1024 * 1024
 
-        /* Finding 12/36 node budgets (JsonGuard.nodeCountExceeds),
+        /* Finding 12/36 node budgets (JsonGuard.exceeds),
            sized well above legitimate payloads: LRCLIB get is one
            track object, search is limit=5 candidates; Google
            Translate answers with roughly one segment array per input
@@ -187,6 +190,28 @@ class LyricsRepository(private val context: Context) {
         /* How recent a token success must be for a budget timeout to
            be excused instead of tripping the breaker. */
         private const val MUSIXMATCH_TOKEN_SUCCESS_WINDOW_MS = 60_000L
+
+        /* Hoisted: these patterns used to be recompiled on every
+           cleanSearchTerm / lyricsCacheFile / Google-fallback call
+           (the tag-only one once per lyric line). Patterns unchanged. */
+        private val CACHE_STEM_REGEX = Regex("[^A-Za-z0-9_-]")
+        private val CLEAN_PAREN_REGEX = Regex(
+            """\((?:official|audio|video|lyric|lyrics|remastered|remaster|hd|4k|hq|visualizer|mv).*?\)""",
+            RegexOption.IGNORE_CASE
+        )
+        private val CLEAN_BRACKET_REGEX = Regex(
+            """\[(?:official|audio|video|lyric|lyrics|remastered|remaster|hd|4k|hq|visualizer|mv).*?\]""",
+            RegexOption.IGNORE_CASE
+        )
+        private val CLEAN_FEAT_REGEX = Regex("""feat\..*""", RegexOption.IGNORE_CASE)
+        private val CLEAN_FT_REGEX = Regex("""ft\..*""", RegexOption.IGNORE_CASE)
+        private val CLEAN_WHITESPACE_REGEX = Regex("""\s+""")
+        private val GOOGLE_TAG_REGEX = Regex(
+            """\[\s*\[\s*\[\s*(\d+)\s*\]\s*\]\s*\]\s*([\s\S]*?)(?=(?:\[\s*\[\s*\[\s*\d+\s*\]\s*\]\s*\]|\Z))"""
+        )
+        private val GOOGLE_TAG_ONLY_REGEX = Regex(
+            """^\[\s*\[\s*\[.*\]\s*\]\s*\]$"""
+        )
 
         @Volatile
         private var musixmatchCircuitOpenUntilMs = 0L
@@ -305,7 +330,7 @@ class LyricsRepository(private val context: Context) {
        colliding with (and poisoning) a legitimate id's cache file.
        Legitimate YouTube ids pass through unchanged. */
     private fun lyricsCacheFile(stem: String, extension: String): File {
-        val safeStem = stem.replace(Regex("[^A-Za-z0-9_-]"), "_").take(80)
+        val safeStem = stem.replace(CACHE_STEM_REGEX, "_").take(80)
             .ifBlank { "unknown" }
         val uniqueStem = if (safeStem == stem) safeStem else {
             val digest = java.security.MessageDigest.getInstance("SHA-256")
@@ -313,7 +338,7 @@ class LyricsRepository(private val context: Context) {
             safeStem + "_" + digest.take(8).joinToString("") { "%02x".format(it) }
         }
         val file = File(diskCacheDir, "$uniqueStem.$extension")
-        return if (file.canonicalFile.parentFile == diskCacheDir.canonicalFile) file
+        return if (file.canonicalFile.parentFile == diskCacheCanonicalDir) file
             else File(diskCacheDir, "unknown.$extension")
     }
 
@@ -615,7 +640,7 @@ class LyricsRepository(private val context: Context) {
                 lines = LrcParser.sanitizeLines(foundLyrics.lines)
             )
             try {
-                pruneDiskCacheIfNeeded()
+                /* No prune here: writeLyricsCache prunes first. */
                 writeLyricsCache(baseDiskFile, currentLyrics)
                 if (emptyMarker.exists()) emptyMarker.delete()
             } catch (_: Exception) {}
@@ -710,11 +735,11 @@ class LyricsRepository(private val context: Context) {
 
     private fun cleanSearchTerm(term: String): String {
         return term
-            .replace(Regex("""\((?:official|audio|video|lyric|lyrics|remastered|remaster|hd|4k|hq|visualizer|mv).*?\)""", RegexOption.IGNORE_CASE), "")
-            .replace(Regex("""\[(?:official|audio|video|lyric|lyrics|remastered|remaster|hd|4k|hq|visualizer|mv).*?\]""", RegexOption.IGNORE_CASE), "")
-            .replace(Regex("""feat\..*""", RegexOption.IGNORE_CASE), "")
-            .replace(Regex("""ft\..*""", RegexOption.IGNORE_CASE), "")
-            .replace(Regex("""\s+"""), " ")
+            .replace(CLEAN_PAREN_REGEX, "")
+            .replace(CLEAN_BRACKET_REGEX, "")
+            .replace(CLEAN_FEAT_REGEX, "")
+            .replace(CLEAN_FT_REGEX, "")
+            .replace(CLEAN_WHITESPACE_REGEX, " ")
             .trim()
     }
 
@@ -901,8 +926,7 @@ class LyricsRepository(private val context: Context) {
         }
         /* Findings 12/36-class: depth + node budget before the DOM.
            Over-budget is malformed (Error), not verified-empty. */
-        if (JsonGuard.depthExceeds(body) ||
-            JsonGuard.nodeCountExceeds(body, MAX_LRCLIB_JSON_NODES)
+        if (JsonGuard.exceeds(body, JsonGuard.MAX_JSON_DEPTH, MAX_LRCLIB_JSON_NODES)
         ) return LrclibResult.Error
         return try {
             val obj = JSONObject(body)
@@ -931,8 +955,7 @@ class LyricsRepository(private val context: Context) {
             LrclibResult.NotFound -> return LrclibResult.NotFound
             LrclibResult.Error -> return LrclibResult.Error
         }
-        if (JsonGuard.depthExceeds(body) ||
-            JsonGuard.nodeCountExceeds(body, MAX_LRCLIB_JSON_NODES)
+        if (JsonGuard.exceeds(body, JsonGuard.MAX_JSON_DEPTH, MAX_LRCLIB_JSON_NODES)
         ) return LrclibResult.Error
         return try {
             val arr = JSONArray(body)
@@ -1334,8 +1357,10 @@ class LyricsRepository(private val context: Context) {
                     val googleBody = readBodyCapped(resp.body).orEmpty()
                     /* Findings 12/36: depth + node budget before the
                        JSONArray DOM; only segment 0 is ever used. */
-                    if (JsonGuard.depthExceeds(googleBody) ||
-                        JsonGuard.nodeCountExceeds(googleBody, MAX_GOOGLE_TRANSLATE_JSON_NODES)
+                    if (JsonGuard.exceeds(
+                            googleBody, JsonGuard.MAX_JSON_DEPTH,
+                            MAX_GOOGLE_TRANSLATE_JSON_NODES
+                        )
                     ) {
                         throw IOException("Google Translate response exceeds JSON budget")
                     }
@@ -1369,7 +1394,6 @@ class LyricsRepository(private val context: Context) {
                         }
                         val fullTranslated = sb.toString()
 
-                        val tagRegex = Regex("""\[\s*\[\s*\[\s*(\d+)\s*\]\s*\]\s*\]\s*([\s\S]*?)(?=(?:\[\s*\[\s*\[\s*\d+\s*\]\s*\]\s*\]|\Z))""")
                         val translatedMap = mutableMapOf<Int, String>()
                         /* Lazy scan, only in-range indexes retained
                            (finding 35 cap per line), stop once every
@@ -1378,7 +1402,7 @@ class LyricsRepository(private val context: Context) {
                            a whitespace-only response goes straight
                            to the linear delimiter scan below). */
                         val tagMatches = if (fullTranslated.indexOf('[') >= 0) {
-                            tagRegex.findAll(fullTranslated)
+                            GOOGLE_TAG_REGEX.findAll(fullTranslated)
                         } else {
                             emptySequence<MatchResult>()
                         }
@@ -1413,7 +1437,7 @@ class LyricsRepository(private val context: Context) {
 
                         return@withTimeoutOrNull cleanInput.mapIndexed { idx, line ->
                             val trans = translatedBlocks.getOrNull(idx)?.trim()
-                            val validTrans = if (!trans.isNullOrBlank() && !trans.equals(line.text.trim(), ignoreCase = true) && !trans.matches(Regex("""^\[\s*\[\s*\[.*\]\s*\]\s*\]$""")) && !LrcParser.isJunkOrCreditLine(trans)) trans else null
+                            val validTrans = if (!trans.isNullOrBlank() && !trans.equals(line.text.trim(), ignoreCase = true) && !trans.matches(GOOGLE_TAG_ONLY_REGEX) && !LrcParser.isJunkOrCreditLine(trans)) trans else null
                             line.copy(translation = validTrans)
                         }
                     }
@@ -1581,8 +1605,7 @@ class LyricsRepository(private val context: Context) {
         /* Finding 12: cached JSON gets the same depth + node budget
            as provider JSON, so a corrupt/planted cache file cannot
            crash or OOM the app on every playback. */
-        if (JsonGuard.depthExceeds(jsonStr) ||
-            JsonGuard.nodeCountExceeds(jsonStr, MAX_CACHE_JSON_NODES)
+        if (JsonGuard.exceeds(jsonStr, JsonGuard.MAX_JSON_DEPTH, MAX_CACHE_JSON_NODES)
         ) return null
         return try {
             val root = JSONObject(jsonStr)

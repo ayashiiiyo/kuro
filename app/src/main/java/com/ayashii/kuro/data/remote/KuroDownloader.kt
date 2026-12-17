@@ -11,7 +11,6 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.schabi.newpipe.extractor.downloader.Downloader
 import org.schabi.newpipe.extractor.downloader.Request
 import org.schabi.newpipe.extractor.downloader.Response
-import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.util.concurrent.TimeUnit
@@ -302,30 +301,13 @@ class KuroDownloader private constructor(context: Context? = null) : Downloader(
     /* Streams the extractor response with a hard cap (finding 14) instead
        of body.string() buffering unboundedly. 32 MB is far above any real
        Innertube/page payload; counting decompressed bytes also bounds
-       gzip amplification. Throws IOException, which extractor callers
-       already handle as a fetch failure. */
-    private fun readBodyCapped(body: okhttp3.ResponseBody?): String {
-        if (body == null) return ""
-        if (body.contentLength() > MAX_RESPONSE_BYTES) {
-            throw IOException("Extractor response exceeds $MAX_RESPONSE_BYTES bytes")
-        }
-        val out = ByteArrayOutputStream()
-        body.byteStream().use { input ->
-            val buf = ByteArray(16 * 1024)
-            var total = 0L
-            while (true) {
-                val read = input.read(buf)
-                if (read == -1) break
-                total += read
-                if (total > MAX_RESPONSE_BYTES) {
-                    throw IOException("Extractor response exceeds $MAX_RESPONSE_BYTES bytes")
-                }
-                out.write(buf, 0, read)
-            }
-        }
-        val charset = body.contentType()?.charset(Charsets.UTF_8) ?: Charsets.UTF_8
-        return String(out.toByteArray(), charset)
-    }
+       gzip amplification. Shares readStringCapped with the InnerTube
+       paths: same cap semantics (declared length and streamed bytes
+       both bounded) and same IOException on overflow, which extractor
+       callers already handle as a fetch failure. Only the null-body
+       result differs ("" here, null there), hence the elvis. */
+    private fun readBodyCapped(body: okhttp3.ResponseBody?): String =
+        body.readStringCapped(MAX_RESPONSE_BYTES) ?: ""
 
     companion object {
         private const val MAX_RESPONSE_BYTES = 32L * 1024L * 1024L

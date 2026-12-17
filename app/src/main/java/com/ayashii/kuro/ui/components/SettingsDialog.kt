@@ -158,6 +158,12 @@ fun SettingsDialog(
 
     val scrollState = rememberScrollState()
 
+    /* values() mengalokasi array baru tiap panggilan; daftar enum tetap
+       selama dialog hidup (batch C). */
+    val audioQualities = remember { AudioQuality.values().toList() }
+    val audioSubQualities = remember { AudioSubQuality.values().toList() }
+    val appLanguages = remember { AppLanguage.values().toList() }
+
     LaunchedEffect(Unit) {
         cacheSize = settingsManager.getFormattedCacheSizeAsync()
     }
@@ -573,7 +579,7 @@ fun SettingsDialog(
                         .verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    AudioQuality.values().forEach { quality ->
+                    audioQualities.forEach { quality ->
                         val isSelected = currentQuality == quality
                         val subOptions = remember(quality) { AudioSubQuality.optionsFor(quality) }
                         Column(
@@ -699,7 +705,7 @@ fun SettingsDialog(
                         .heightIn(max = 360.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    items(AudioSubQuality.values().toList()) { sub ->
+                    items(audioSubQualities, contentType = { "audio_sub_quality" }) { sub ->
                         val selected = sub == downloadSubQuality
                         Row(
                             modifier = Modifier
@@ -770,7 +776,7 @@ fun SettingsDialog(
                         .heightIn(max = 360.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    items(AppLanguage.values().toList()) { lang ->
+                    items(appLanguages, contentType = { "app_language" }) { lang ->
                         val isSelected = currentLanguage == lang
                         val label = when (lang) {
                             AppLanguage.SYSTEM -> stringResource(R.string.lang_system)
@@ -978,6 +984,7 @@ fun LyricsLanguagePickerDialog(
     onDismiss: () -> Unit
 ) {
     val colors = KuroAppTheme.colors
+    val lyricsLanguages = remember { LyricsLanguage.values().toList() }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = {
@@ -1003,7 +1010,7 @@ fun LyricsLanguagePickerDialog(
                     .heightIn(max = 380.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                items(LyricsLanguage.values().toList()) { lang ->
+                items(lyricsLanguages, contentType = { "lyrics_language" }) { lang ->
                     val isSelected = currentLyricsLanguage == lang
                     Row(
                         modifier = Modifier

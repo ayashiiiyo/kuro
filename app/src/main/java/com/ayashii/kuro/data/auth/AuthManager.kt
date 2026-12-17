@@ -54,6 +54,17 @@ class AuthManager private constructor(private val context: Context) {
     private val _authState = MutableStateFlow<UserAccount?>(loadStoredAccount())
     val authState: StateFlow<UserAccount?> = _authState.asStateFlow()
 
+    /* One-entry fingerprint cache keyed by the exact cookie string:
+       currentAccountFingerprint() is called on hot paths (every
+       snapshot/history/playlist account check) and used to re-parse
+       the cookie, re-hash and re-hex on every call. Only the current
+       session's cookie is ever stored (see fingerprintForCookie), and
+       the entry is dropped on login, cookie merge and logout, so no
+       previous account's cookie is retained after a switch. The
+       cached value is byte-identical to a fresh computation. */
+    @Volatile
+    private var fingerprintCache: Pair<String, String>? = null
+
     /* Monotonic account-session generation. It changes on every login and
        logout (including re-login as the same account), but NOT on profile
        refreshes or cookie merges. Async work captures the generation when it
@@ -73,13 +84,22 @@ class AuthManager private constructor(private val context: Context) {
        account does not. Used only to tell "re-authenticated as the same
        account" apart from an actual account switch; never logged or sent. */
     fun accountFingerprint(account: UserAccount?): String? {
-        val cookie = account?.cookie?.takeIf { it.isNotBlank() } ?: return null
+        if (account == null) {
+            /* Signed out: never retain the previous session's cookie
+               in the fingerprint cache. */
+            fingerprintCache = null
+            return null
+        }
+        val cookie = account.cookie.takeIf { it.isNotBlank() } ?: return null
         return fingerprintForCookie(cookie)
     }
 
     fun currentAccountFingerprint(): String? = accountFingerprint(_authState.value)
 
     private fun fingerprintForCookie(cookie: String): String {
+        fingerprintCache?.let { cached ->
+            if (cached.first == cookie) return cached.second
+        }
         val map = parseCookies(cookie)
         val identity = map["SAPISID"]
             ?: map["__Secure-3PAPISID"]
@@ -87,7 +107,32 @@ class AuthManager private constructor(private val context: Context) {
             ?: cookie
         val bytes = MessageDigest.getInstance("SHA-256")
             .digest(identity.toByteArray(Charsets.UTF_8))
-        return bytes.joinToString("") { "%02x".format(it) }
+        val fingerprint = bytes.toHex()
+        /* Cache only the live session's cookie: a fingerprint computed
+           for a stored/previous cookie (login comparison, a fetch
+           racing logout or an account switch) must not leave that
+           cookie retained here. Check-and-store holds this monitor,
+           the same one login/merge/logout hold while clearing the
+           cache and publishing the new state, so a racing store can
+           never land after logout's clear. */
+        synchronized(this) {
+            if (_authState.value?.cookie == cookie) {
+                fingerprintCache = cookie to fingerprint
+            }
+        }
+        return fingerprint
+    }
+
+    /* Lowercase hex via a char table; identical output to the old
+       "%02x".format per byte, without the formatter allocation. */
+    private fun ByteArray.toHex(): String {
+        val chars = CharArray(size * 2)
+        for (i in indices) {
+            val v = this[i].toInt() and 0xFF
+            chars[i * 2] = HEX_CHARS[v ushr 4]
+            chars[i * 2 + 1] = HEX_CHARS[v and 0x0F]
+        }
+        return String(chars)
     }
 
     private fun loadStoredAccount(): UserAccount? {
@@ -148,7 +193,7 @@ class AuthManager private constructor(private val context: Context) {
            account payload) is dropped; callers keep the previous avatar
            or fall back to the placeholder. */
         if (!com.ayashii.kuro.data.remote.TrustedHosts.isAvatarUrl(u)) return ""
-        u = u.replace(Regex("=s\\d+(-c)?[^&?\"']*"), "=s240-c")
+        u = u.replace(AVATAR_SIZE_REGEX, "=s240-c")
         if (!u.contains("=s") && !u.contains("=w")) {
             u = "$u=s240-c"
         }
@@ -169,8 +214,9 @@ class AuthManager private constructor(private val context: Context) {
        name / empty email/handle) instead of surfacing raw JSON. */
     private fun parseRawJsonRuns(jsonStr: String): String {
         if (jsonStr.length > MAX_LEGACY_PROFILE_JSON_LENGTH ||
-            JsonGuard.depthExceeds(jsonStr) ||
-            JsonGuard.nodeCountExceeds(jsonStr, MAX_LEGACY_PROFILE_JSON_NODES)
+            JsonGuard.exceeds(
+                jsonStr, JsonGuard.MAX_JSON_DEPTH, MAX_LEGACY_PROFILE_JSON_NODES
+            )
         ) {
             return ""
         }
@@ -328,7 +374,7 @@ class AuthManager private constructor(private val context: Context) {
 
     private fun sha1Hex(input: String): String {
         val bytes = MessageDigest.getInstance("SHA-1").digest(input.toByteArray(Charsets.UTF_8))
-        return bytes.joinToString("") { "%02x".format(it) }
+        return bytes.toHex()
     }
 
     /* Returns true only when the new session was accepted (published in
@@ -439,6 +485,7 @@ class AuthManager private constructor(private val context: Context) {
            the new state already observe the new generation, and any async
            work captured under the old generation is stale from here on. */
         val generation = accountGeneration.incrementAndGet()
+        fingerprintCache = null
         _authState.value = initialAccount
 
         authScope.launch {
@@ -578,6 +625,7 @@ class AuthManager private constructor(private val context: Context) {
                 return
             }
             editor.apply()
+            fingerprintCache = null
             _authState.value = current.copy(cookie = updatedCookie)
         }
     }
@@ -653,6 +701,19 @@ class AuthManager private constructor(private val context: Context) {
             sanitizePageId(pageId)
         } else {
             sanitizePageId(pageId).ifBlank { current.pageId }
+        }
+
+        /* No-op refresh (the common case once the profile is known):
+           every resulting field already equals the live account, so
+           skip the prefs rewrite and the StateFlow emission. The
+           persisted values already describe this same profile; a
+           legacy raw value in prefs re-normalizes to these fields on
+           load exactly as it did for the live account. */
+        if (newName == current.name && newEmail == current.email &&
+            newAvatar == current.avatarUrl && newHandle == current.channelHandle &&
+            newAuthUser == current.authUser && newPageId == current.pageId
+        ) {
+            return
         }
 
         prefs.edit()
@@ -840,8 +901,10 @@ class AuthManager private constructor(private val context: Context) {
        Real account-menu/accounts-list payloads are far below it;
        over-budget bodies are a fetch failure, like over-size ones. */
     private fun parseAccountInfoJson(text: String): JSONObject? {
-        if (text.isBlank() || JsonGuard.depthExceeds(text)) return null
-        if (JsonGuard.nodeCountExceeds(text, MAX_ACCOUNT_INFO_JSON_NODES)) return null
+        if (text.isBlank() || JsonGuard.exceeds(
+                text, JsonGuard.MAX_JSON_DEPTH, MAX_ACCOUNT_INFO_JSON_NODES
+            )
+        ) return null
         return JsonGuard.parseObjectOrNull(text)
     }
 
@@ -1179,6 +1242,7 @@ class AuthManager private constructor(private val context: Context) {
            captured under it becomes stale before collectors react to the
            signed-out state and clear account-scoped local data. */
         accountGeneration.incrementAndGet()
+        fingerprintCache = null
         prefs.edit().clear().commit()
         _authState.value = null
         try {
@@ -1190,6 +1254,9 @@ class AuthManager private constructor(private val context: Context) {
     }
 
     companion object {
+        private val HEX_CHARS = "0123456789abcdef".toCharArray()
+        /* Avatar size suffix rewritten to =s240-c in normalizeAvatarUrl. */
+        private val AVATAR_SIZE_REGEX = Regex("=s\\d+(-c)?[^&?\"']*")
         /* Long-lived Google identity cookies. Only login may set these. */
         private val IDENTITY_COOKIE_KEYS = setOf(
             "SAPISID", "__Secure-1PAPISID", "__Secure-3PAPISID",

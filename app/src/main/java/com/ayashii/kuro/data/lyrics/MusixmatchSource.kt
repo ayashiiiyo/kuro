@@ -668,8 +668,8 @@ object MusixmatchSource {
         httpClient.newCall(request).executeCancellable().use { response ->
             val raw = response.body.readStringCapped(MAX_RESPONSE_BYTES).orEmpty()
             if (!response.isSuccessful) throw ApiException(response.code)
-            if (raw.isBlank() || JsonGuard.depthExceeds(raw, MAX_JSON_DEPTH) ||
-                JsonGuard.nodeCountExceeds(raw, MAX_JSON_NODES)
+            if (raw.isBlank() ||
+                JsonGuard.exceeds(raw, MAX_JSON_DEPTH, MAX_JSON_NODES)
             ) {
                 throw IOException("Malformed Musixmatch response")
             }

@@ -68,6 +68,8 @@ import com.ayashii.kuro.ui.theme.KuroAppTheme
 import com.ayashii.kuro.ui.theme.artworkUrl
 import com.ayashii.kuro.ui.theme.Typography
 import com.ayashii.kuro.viewmodel.MusicViewModel
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -85,19 +87,50 @@ fun TrackOptionsBottomSheet(
     val scrollState = rememberScrollState()
     val colors = KuroAppTheme.colors
     val context = LocalContext.current
-    val watchLaterTracks by viewModel.watchLaterTracks.collectAsState()
     val lyricsLang by remember { SettingsManager.getInstance().lyricsLanguage }.collectAsState()
-    val isInWatchLater = remember(watchLaterTracks, track.id) {
-        watchLaterTracks.any { it.id == track.id }
+    /* Collect per-lagu (batch C): sheet hanya recompose bila nilai lagu
+       ini berubah — progress/error download lagu lain, atau perubahan
+       daftar watchLater/offline yang tidak menyentuh lagu ini, tidak
+       lagi menginvalidasi sheet. Nilai awal dari .value StateFlow
+       supaya frame pertama persis seperti collect penuh sebelumnya. */
+    val initialInWatchLater = remember(viewModel, track.id) {
+        viewModel.watchLaterTracks.value.any { it.id == track.id }
     }
+    val isInWatchLater by remember(viewModel, track.id) {
+        viewModel.watchLaterTracks
+            .map { tracks -> tracks.any { it.id == track.id } }
+            .distinctUntilChanged()
+    }.collectAsState(initial = initialInWatchLater)
     var showSleepTimerDialog by remember { mutableStateOf(false) }
     var showDownloadQualityDialog by remember { mutableStateOf(false) }
-    val offlineTracks by viewModel.offlineTracks.collectAsState()
-    val downloadProgress by viewModel.downloadProgress.collectAsState()
-    val downloadErrors by viewModel.downloadErrors.collectAsState()
-    val activeProgress = downloadProgress[track.id]
-    val downloadError = downloadErrors[track.id]
-    val isOffline = remember(offlineTracks, track.id) { offlineTracks.any { it.track.id == track.id } }
+    val initialOffline = remember(viewModel, track.id) {
+        viewModel.offlineTracks.value.any { it.track.id == track.id }
+    }
+    val isOffline by remember(viewModel, track.id) {
+        viewModel.offlineTracks
+            .map { tracks -> tracks.any { it.track.id == track.id } }
+            .distinctUntilChanged()
+    }.collectAsState(initial = initialOffline)
+    val initialProgress = remember(viewModel, track.id) {
+        viewModel.downloadProgress.value[track.id]
+    }
+    val activeProgress by remember(viewModel, track.id) {
+        viewModel.downloadProgress
+            .map { progress -> progress[track.id] }
+            .distinctUntilChanged()
+    }.collectAsState(initial = initialProgress)
+    val initialError = remember(viewModel, track.id) {
+        viewModel.downloadErrors.value[track.id]
+    }
+    val downloadError by remember(viewModel, track.id) {
+        viewModel.downloadErrors
+            .map { errors -> errors[track.id] }
+            .distinctUntilChanged()
+    }.collectAsState(initial = initialError)
+    val audioSubQualities = remember { AudioSubQuality.values().toList() }
+    val artworkRequest = remember(track.thumbnailUrl) {
+        track.artworkUrl(ArtworkBucket.SMALL)
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -127,7 +160,7 @@ fun TrackOptionsBottomSheet(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 AsyncImage(
-                    model = track.artworkUrl(ArtworkBucket.SMALL),
+                    model = artworkRequest,
                     contentDescription = track.title,
                     modifier = Modifier
                         .size(48.dp)
@@ -341,7 +374,7 @@ fun TrackOptionsBottomSheet(
             title = { Text(stringResource(R.string.player_choose_download_quality), style = Typography.titleLarge, color = colors.textPrimary) },
             text = {
                 Column {
-                    AudioSubQuality.values().forEach { sub ->
+                    audioSubQualities.forEach { sub ->
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()

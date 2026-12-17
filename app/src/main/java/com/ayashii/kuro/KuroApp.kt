@@ -109,9 +109,10 @@ class KuroApp : Application(), ImageLoaderFactory {
            Building the downloader (second OkHttpClient + 30MB disk Cache)
            and loading the extractor classes used to block the main thread
            here, so run it on a background thread started immediately.
-           ensureNewPipeInitialized() is idempotent and also called from
-           newImageLoader(), which Coil invokes for the first artwork —
-           before any UI-initiated playback can happen. */
+           ensureNewPipeInitialized() is idempotent and every extractor
+           user (MusicRepository.ensureExtractorReady, SettingsManager's
+           cache clear) calls it before touching ServiceList/StreamInfo,
+           so no other path needs to wait for it. */
         Thread({ ensureNewPipeInitialized(this) }, "kuro-newpipe-init").apply {
             isDaemon = true
             start()
@@ -122,12 +123,10 @@ class KuroApp : Application(), ImageLoaderFactory {
     }
 
     override fun newImageLoader(): ImageLoader {
-        /* First artwork load: make sure the extractor is ready before the
-           user can tap anything playable. Normally a no-op volatile read
-           because the background thread from onCreate already finished;
-           worst case it waits for that thread, i.e. no slower than the
-           old synchronous init. */
-        ensureNewPipeInitialized(this)
+        /* No extractor wait here: artwork loading never touches NewPipe,
+           and every extractor user ensures init itself (see onCreate).
+           Blocking the first artwork on the init thread only delayed
+           the first frame's images. */
         val is64BitRuntime = try {
             Process.is64Bit()
         } catch (_: Throwable) {
