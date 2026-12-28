@@ -1,5 +1,7 @@
 package com.ayashii.kuro.ui.components
 
+import com.ayashii.kuro.ui.icons.KuroIcons
+
 import android.content.Intent
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
@@ -55,34 +57,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Favorite
-import androidx.compose.material.icons.filled.KeyboardArrowDown
-import androidx.compose.material.icons.filled.KeyboardArrowRight
 import androidx.compose.animation.core.animateDpAsState
-import androidx.compose.material.icons.filled.MoreVert
-import androidx.compose.material.icons.filled.Repeat
-import androidx.compose.material.icons.filled.RepeatOne
-import androidx.compose.material.icons.filled.Shuffle
-import androidx.compose.material.icons.filled.ThumbUp
-import androidx.compose.material.icons.outlined.AddCircleOutline
-import androidx.compose.material.icons.outlined.Bedtime
-import androidx.compose.material.icons.outlined.BluetoothAudio
-import androidx.compose.material.icons.outlined.ChatBubbleOutline
-import androidx.compose.material.icons.outlined.Download
-import androidx.compose.material.icons.outlined.ErrorOutline
-import androidx.compose.material.icons.outlined.Headphones
-import androidx.compose.material.icons.outlined.Lyrics
-import androidx.compose.material.icons.outlined.PlaylistAdd
-import androidx.compose.material.icons.outlined.Radio
-import androidx.compose.material.icons.outlined.Share
-import androidx.compose.material.icons.outlined.Speaker
-import androidx.compose.material.icons.outlined.ThumbDown
-import androidx.compose.material.icons.outlined.ThumbUp
-import androidx.compose.material.icons.outlined.Translate
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -481,7 +456,7 @@ fun FullPlayerSheet(
                             modifier = Modifier.size(48.dp)
                         ) {
                             Icon(
-                                imageVector = Icons.Default.KeyboardArrowDown,
+                                imageVector = KuroIcons.ChevronDown,
                                 contentDescription = "Collapse Player",
                                 tint = colors.textPrimary,
                                 modifier = Modifier.size(30.dp)
@@ -497,8 +472,8 @@ fun FullPlayerSheet(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             val switchIcons = listOf(
-                                Icons.Outlined.Headphones to "Song",
-                                Icons.Outlined.Lyrics to "Lyrics"
+                                KuroIcons.Headphones to "Song",
+                                KuroIcons.Lyrics to "Lyrics"
                             )
                             switchIcons.forEachIndexed { idx, (iconVec, desc) ->
                                 val active = topSwitchMode == idx
@@ -536,9 +511,9 @@ fun FullPlayerSheet(
                                 modifier = Modifier.size(36.dp)
                             ) {
                                 val outIcon = when (audioDeviceState.iconType) {
-                                    com.ayashii.kuro.data.audio.OutputType.WIRED -> Icons.Outlined.Headphones
-                                    com.ayashii.kuro.data.audio.OutputType.BLUETOOTH -> Icons.Outlined.BluetoothAudio
-                                    com.ayashii.kuro.data.audio.OutputType.SPEAKER -> Icons.Outlined.Speaker
+                                    com.ayashii.kuro.data.audio.OutputType.WIRED -> KuroIcons.Headphones
+                                    com.ayashii.kuro.data.audio.OutputType.BLUETOOTH -> KuroIcons.BluetoothAudio
+                                    com.ayashii.kuro.data.audio.OutputType.SPEAKER -> KuroIcons.Speaker
                                 }
                                 Icon(
                                     imageVector = outIcon,
@@ -552,7 +527,7 @@ fun FullPlayerSheet(
                                 modifier = Modifier.size(48.dp)
                             ) {
                                 Icon(
-                                    imageVector = Icons.Default.MoreVert,
+                                    imageVector = KuroIcons.MoreVert,
                                     contentDescription = "Options",
                                     tint = colors.textPrimary,
                                     modifier = Modifier.size(22.dp)
@@ -621,7 +596,7 @@ fun FullPlayerSheet(
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
-                                imageVector = Icons.Default.Favorite,
+                                imageVector = KuroIcons.FavoriteFilled,
                                 contentDescription = null,
                                 tint = PureWhite,
                                 modifier = Modifier.size(48.dp)
@@ -686,7 +661,7 @@ fun FullPlayerSheet(
                                 )
                                 Spacer(modifier = Modifier.width(4.dp))
                                 Icon(
-                                    imageVector = Icons.Default.KeyboardArrowRight,
+                                    imageVector = KuroIcons.ChevronRight,
                                     contentDescription = "Related Info",
                                     tint = colors.textMuted,
                                     modifier = Modifier.size(22.dp)
@@ -762,7 +737,7 @@ fun FullPlayerSheet(
                                     label = "player_fav_icon_morph"
                                 ) { isFav ->
                                     Icon(
-                                        imageVector = if (isFav) Icons.Filled.ThumbUp else Icons.Outlined.ThumbUp,
+                                        imageVector = if (isFav) KuroIcons.ThumbUpFilled else KuroIcons.ThumbUp,
                                         contentDescription = "Like",
                                         tint = favTint,
                                         modifier = Modifier.size(16.dp)
@@ -791,7 +766,7 @@ fun FullPlayerSheet(
                                 contentAlignment = Alignment.Center
                             ) {
                                 Icon(
-                                    imageVector = Icons.Outlined.ThumbDown,
+                                    imageVector = KuroIcons.ThumbDown,
                                     contentDescription = "Dislike / Skip",
                                     tint = colors.textMuted,
                                     modifier = Modifier.size(16.dp)
@@ -802,7 +777,7 @@ fun FullPlayerSheet(
 
                     item(key = "pill_lyrics") {
                         YtmActionPill(
-                            icon = Icons.Outlined.Lyrics,
+                            icon = KuroIcons.Lyrics,
                             label = stringResource(R.string.player_lyrics),
                             isActive = showFullScreenLyrics || topSwitchMode == 1,
                             onClick = { showFullScreenLyrics = true }
@@ -817,7 +792,7 @@ fun FullPlayerSheet(
                             "Comments"
                         }
                         YtmActionPill(
-                            icon = Icons.Outlined.ChatBubbleOutline,
+                            icon = KuroIcons.ChatBubble,
                             label = cLabel,
                             onClick = { showCommentsSheet = true }
                         )
@@ -825,7 +800,7 @@ fun FullPlayerSheet(
 
                     item(key = "pill_save") {
                         YtmActionPill(
-                            icon = Icons.Outlined.PlaylistAdd,
+                            icon = KuroIcons.PlaylistAdd,
                             label = stringResource(R.string.player_save),
                             onClick = { showAddToPlaylist = true }
                         )
@@ -842,9 +817,9 @@ fun FullPlayerSheet(
                         }
                         YtmActionPill(
                             icon = when {
-                                downloadError != null -> Icons.Outlined.ErrorOutline
-                                isDownloaded -> Icons.Default.Check
-                                else -> Icons.Outlined.Download
+                                downloadError != null -> KuroIcons.Error
+                                isDownloaded -> KuroIcons.Check
+                                else -> KuroIcons.Download
                             },
                             label = dlLabel,
                             isActive = isDownloaded,
@@ -858,7 +833,7 @@ fun FullPlayerSheet(
 
                     item(key = "pill_share") {
                         YtmActionPill(
-                            icon = Icons.Outlined.Share,
+                            icon = KuroIcons.Share,
                             label = stringResource(R.string.player_share),
                             onClick = {
                                 val shareUrl = canonicalTrackShareUrl(track)
@@ -881,7 +856,7 @@ fun FullPlayerSheet(
 
                     item(key = "pill_radio") {
                         YtmActionPill(
-                            icon = Icons.Outlined.Radio,
+                            icon = KuroIcons.Radio,
                             label = "Radio",
                             onClick = { showRelatedSheet = true }
                         )
@@ -912,7 +887,7 @@ fun FullPlayerSheet(
                     ) {
                         Box(contentAlignment = Alignment.Center) {
                             Icon(
-                                imageVector = Icons.Default.Shuffle,
+                                imageVector = KuroIcons.Shuffle,
                                 contentDescription = "Shuffle",
                                 tint = if (isShuffle) colors.textPrimary else colors.textSecondary.copy(alpha = 0.4f),
                                 modifier = Modifier.size(24.dp)
@@ -1016,7 +991,7 @@ fun FullPlayerSheet(
                         onClick = onRepeatClick,
                         modifier = Modifier.size(48.dp)
                     ) {
-                        val icon = if (repeatMode == Player.REPEAT_MODE_ONE) Icons.Default.RepeatOne else Icons.Default.Repeat
+                        val icon = if (repeatMode == Player.REPEAT_MODE_ONE) KuroIcons.RepeatOne else KuroIcons.Repeat
                         val tint = if (repeatMode != Player.REPEAT_MODE_OFF) colors.textPrimary else colors.textSecondary.copy(alpha = 0.4f)
                         Icon(
                             imageVector = icon,
@@ -1293,7 +1268,7 @@ private fun InlineArtworkLyricsPane(
                     modifier = Modifier.size(48.dp)
                 ) {
                     Icon(
-                        imageVector = Icons.Outlined.Translate,
+                        imageVector = KuroIcons.Translate,
                         contentDescription = "Toggle Translation",
                         tint = if (showTranslation) colors.textPrimary else colors.textMuted,
                         modifier = Modifier.size(16.dp)
@@ -1398,7 +1373,7 @@ private fun RelatedTracksBottomSheet(
                 }
                 IconButton(onClick = onDismiss, modifier = Modifier.size(48.dp)) {
                     Icon(
-                        imageVector = Icons.Default.Close,
+                        imageVector = KuroIcons.Close,
                         contentDescription = "Close",
                         tint = colors.textMuted,
                         modifier = Modifier.size(20.dp)
@@ -1689,7 +1664,7 @@ fun SleepTimerDialog(
         title = {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(
-                    imageVector = Icons.Outlined.Bedtime,
+                    imageVector = KuroIcons.Bedtime,
                     contentDescription = null,
                     tint = colors.textPrimary,
                     modifier = Modifier.size(22.dp)

@@ -1,5 +1,7 @@
 package com.ayashii.kuro.ui.components
 
+import com.ayashii.kuro.ui.icons.KuroIcons
+
 import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -26,14 +28,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Favorite
-import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Send
-import androidx.compose.material.icons.filled.ThumbUp
-import androidx.compose.material.icons.outlined.ChatBubbleOutline
-import androidx.compose.material.icons.outlined.ThumbUp
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -175,7 +169,7 @@ fun CommentsBottomSheet(
                         modifier = Modifier.size(34.dp)
                     ) {
                         Icon(
-                            imageVector = Icons.Default.Refresh,
+                            imageVector = KuroIcons.Refresh,
                             contentDescription = "Refresh Comments",
                             tint = colors.textMuted,
                             modifier = Modifier.size(19.dp)
@@ -187,7 +181,7 @@ fun CommentsBottomSheet(
                         modifier = Modifier.size(48.dp)
                     ) {
                         Icon(
-                            imageVector = Icons.Default.Close,
+                            imageVector = KuroIcons.Close,
                             contentDescription = "Close",
                             tint = colors.textMuted,
                             modifier = Modifier.size(20.dp)
@@ -251,7 +245,7 @@ fun CommentsBottomSheet(
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
                         Icon(
-                            imageVector = Icons.Outlined.ChatBubbleOutline,
+                            imageVector = KuroIcons.ChatBubble,
                             contentDescription = null,
                             tint = colors.textMuted,
                             modifier = Modifier.size(38.dp)
@@ -386,7 +380,7 @@ fun CommentsBottomSheet(
                                             horizontalArrangement = Arrangement.spacedBy(4.dp)
                                         ) {
                                             Icon(
-                                                imageVector = if (isLikedLocal) Icons.Filled.ThumbUp else Icons.Outlined.ThumbUp,
+                                                imageVector = if (isLikedLocal) KuroIcons.ThumbUpFilled else KuroIcons.ThumbUp,
                                                 contentDescription = "Like comment",
                                                 tint = if (isLikedLocal) colors.textPrimary else colors.textMuted,
                                                 modifier = Modifier.size(13.dp)
@@ -401,7 +395,7 @@ fun CommentsBottomSheet(
                                         }
                                         if (comment.isHearted) {
                                             Icon(
-                                                imageVector = Icons.Default.Favorite,
+                                                imageVector = KuroIcons.FavoriteFilled,
                                                 contentDescription = "Liked by artist",
                                                 tint = colors.textPrimary,
                                                 modifier = Modifier.size(13.dp)
@@ -506,7 +500,7 @@ fun CommentsBottomSheet(
                             )
                         } else {
                             Icon(
-                                imageVector = Icons.Default.Send,
+                                imageVector = KuroIcons.Send,
                                 contentDescription = "Send Comment",
                                 tint = if (commentDraft.isNotBlank()) colors.background else colors.textMuted,
                                 modifier = Modifier.size(18.dp)

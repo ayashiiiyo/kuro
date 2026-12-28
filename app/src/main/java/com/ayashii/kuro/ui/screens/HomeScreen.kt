@@ -1,5 +1,7 @@
 package com.ayashii.kuro.ui.screens
 
+import com.ayashii.kuro.ui.icons.KuroIcons
+
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
@@ -46,17 +48,7 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.KeyboardArrowRight
-import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.animation.core.animateDpAsState
-import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.outlined.History
-import androidx.compose.material.icons.outlined.Mood
-import androidx.compose.material.icons.outlined.NewReleases
-import androidx.compose.material.icons.outlined.TrendingUp
 import com.ayashii.kuro.data.model.PlaylistBrowseDetails
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -137,13 +129,7 @@ import com.ayashii.kuro.viewmodel.MusicViewModel
  * dari UI lane (PlayerQueueManager synchronized).
  */
 internal fun playNextFromUi(track: Track, viewModel: MusicViewModel) {
-    viewModel.addToQueue(track)
-    val queue = viewModel.queueState.value
-    val currentIndex = viewModel.getCurrentQueueIndex()
-    val addedIndex = queue.indexOfFirst { it.id == track.id }
-    if (addedIndex > currentIndex + 1) {
-        viewModel.moveQueueItem(addedIndex, currentIndex + 1)
-    }
+    viewModel.playNext(track)
 }
 
 /**
@@ -409,7 +395,7 @@ fun HomeScreen(
                         ) {
                         if (isResetChip) {
                             Icon(
-                                imageVector = Icons.Default.Close,
+                                imageVector = KuroIcons.Close,
                                 contentDescription = genreLabel,
                                 tint = chipContent,
                                 modifier = Modifier.size(16.dp)
@@ -615,7 +601,7 @@ fun HomeScreen(
             title = {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(
-                        imageVector = Icons.Outlined.History,
+                        imageVector = KuroIcons.History,
                         contentDescription = null,
                         tint = colors.textPrimary,
                         modifier = Modifier.size(24.dp)
@@ -806,7 +792,7 @@ private fun HomeTopBar(
                 modifier = Modifier.size(KuroSpacing.huge)
             ) {
                 Icon(
-                    imageVector = Icons.Outlined.History,
+                    imageVector = KuroIcons.History,
                     contentDescription = "History",
                     tint = colors.textPrimary,
                     modifier = Modifier.size(24.dp)
@@ -818,7 +804,7 @@ private fun HomeTopBar(
                 modifier = Modifier.size(KuroSpacing.huge)
             ) {
                 Icon(
-                    imageVector = Icons.Default.Search,
+                    imageVector = KuroIcons.Search,
                     contentDescription = "Search",
                     tint = colors.textPrimary,
                     modifier = Modifier.size(24.dp)

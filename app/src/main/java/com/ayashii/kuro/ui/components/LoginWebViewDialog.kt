@@ -1,5 +1,7 @@
 package com.ayashii.kuro.ui.components
 
+import com.ayashii.kuro.ui.icons.KuroIcons
+
 import android.annotation.SuppressLint
 import android.graphics.Bitmap
 import android.net.Uri
@@ -23,9 +25,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -76,8 +75,8 @@ private fun parseHttpsHost(url: String?): String? {
     if (url.isNullOrBlank()) return null
     return try {
         val uri = Uri.parse(url)
-        if (uri.scheme?.lowercase() != "https") return null
-        uri.host?.lowercase()?.trimEnd('.')
+        if (uri.scheme?.lowercase(java.util.Locale.ROOT) != "https") return null
+        uri.host?.lowercase(java.util.Locale.ROOT)?.trimEnd('.')
     } catch (_: Exception) {
         null
     }
@@ -102,7 +101,7 @@ private fun isInitialSignInEntryUrl(url: String?): Boolean {
     if (url.isNullOrBlank()) return true
     if (parseHttpsHost(url) != "accounts.google.com") return false
     val path = try {
-        Uri.parse(url).path?.lowercase().orEmpty()
+        Uri.parse(url).path?.lowercase(java.util.Locale.ROOT).orEmpty()
     } catch (_: Exception) {
         ""
     }
@@ -258,7 +257,7 @@ fun LoginWebViewDialog(
             ) {
                 IconButton(onClick = onDismiss) {
                     Icon(
-                        imageVector = Icons.Default.Close,
+                        imageVector = KuroIcons.Close,
                         contentDescription = "Close",
                         tint = colors.textPrimary
                     )
@@ -278,7 +277,7 @@ fun LoginWebViewDialog(
                 }
                 IconButton(onClick = { webViewInstance?.reload() }) {
                     Icon(
-                        imageVector = Icons.Default.Refresh,
+                        imageVector = KuroIcons.Refresh,
                         contentDescription = "Refresh",
                         tint = colors.textSecondary
                     )

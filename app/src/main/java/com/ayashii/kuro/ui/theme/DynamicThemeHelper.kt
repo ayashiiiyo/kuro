@@ -78,7 +78,7 @@ private fun smallestArtworkVariant(validatedUrl: String): String {
        crafted fragment/trailing-dot URL cannot defeat downsizing
        and force a full-size fetch for the 32px color probe. */
     val host = try {
-        java.net.URI(validatedUrl).host?.lowercase()?.removeSuffix(".").orEmpty()
+        java.net.URI(validatedUrl).host?.lowercase(java.util.Locale.ROOT)?.removeSuffix(".").orEmpty()
     } catch (_: Exception) {
         ""
     }

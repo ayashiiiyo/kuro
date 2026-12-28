@@ -1,5 +1,7 @@
 package com.ayashii.kuro.ui.components
 
+import com.ayashii.kuro.ui.icons.KuroIcons
+
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibilityScope
 import androidx.compose.animation.EnterTransition
@@ -31,8 +33,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Speaker
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -379,7 +379,7 @@ fun MiniPlayer(
                 modifier = Modifier.size(KuroSpacing.huge)
             ) {
                 Icon(
-                    imageVector = Icons.Outlined.Speaker,
+                    imageVector = KuroIcons.Speaker,
                     contentDescription = "Cast / Audio Output",
                     tint = colors.textMuted,
                     modifier = Modifier.size(20.dp)

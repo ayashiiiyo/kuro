@@ -1099,6 +1099,13 @@ private object WidgetRenderer {
     @Volatile private var artworkLoadedFor: String? = null
     @Volatile private var artworkLoadInProgressFor: String? = null
     @Volatile private var artworkJob: Job? = null
+    /* Batch 4: bumped by clearCachedState() under stateLock. An
+       artwork load captures it before fetching and rechecks it
+       under the same lock before filling the cache, so a load
+       cancelled by logout/account switch -- Coil's blocking
+       execute may still return a bitmap -- can never resurrect
+       the previous account's artwork into the cleared cache. */
+    @Volatile private var artworkGeneration = 0L
     @Volatile private var cachedArtworkBitmap: Bitmap? = null
     @Volatile private var cachedSourceBitmap: Bitmap? = null
     @Volatile private var cachedLargeArtKey: String? = null
@@ -1373,6 +1380,7 @@ private object WidgetRenderer {
         synchronized(stateLock) {
             /* The neutral re-render after a clear must not be throttled or
                signature-deduped away. */
+            artworkGeneration += 1
             lastFullUpdateMs = 0L
             lastRenderedSignature = null
             artworkLoadedFor = null
@@ -1420,10 +1428,27 @@ private object WidgetRenderer {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val storedFp = prefs.getString(KEY_ACCOUNT_FP, null)?.takeIf { it.isNotBlank() }
         val trackRaw = prefs.getString(KEY_TRACK, null)
-        val track = if (storedFp != null && storedFp != currentAccountFingerprint()) {
+        val snapshotTrack = if (storedFp != null && storedFp != currentAccountFingerprint()) {
             null
         } else {
             trackRaw?.let(::decodeTrack)
+        }
+        /* Batch 4: the snapshot's embedded isFavorite goes stale
+           when a liked-sync (or another writer) rewrites fav_list
+           without touching the widget snapshot. fav_list is the
+           truth: override the flag at render time whenever it is
+           readable (cachedFavoriteIds is empty, not null, for a
+           stale/unknown account, so a previous account's star
+           cannot survive either). The resolved flag joins the
+           render signature below, so a sync that only changed
+           favorites still re-renders. */
+        val track = snapshotTrack?.let { snapshot ->
+            val favoriteIds = cachedFavoriteIds(context)
+            if (favoriteIds == null) {
+                snapshot
+            } else {
+                snapshot.copy(isFavorite = snapshot.id in favoriteIds)
+            }
         }
         synchronized(stateLock) {
             if (track != null && artworkLoadedFor != track.id) {
@@ -1452,6 +1477,7 @@ private object WidgetRenderer {
         val signature = buildString {
             append(storedFp.orEmpty()).append('|')
             append(if (track != null) trackRaw.orEmpty() else "").append('|')
+            append(track?.isFavorite == true).append('|')
             append(playing).append('|').append(repeatMode).append('|').append(duration).append('|')
             append(if (playing) 0L else position / 1000L).append('|')
             append(artworkLoadedFor.orEmpty()).append('|').append(artworkInBackoff).append('|')
@@ -1764,6 +1790,28 @@ private object WidgetRenderer {
 
     private fun loadArtwork(context: Context, manager: AppWidgetManager, track: Track) {
         artworkJob?.cancel()
+        /* Batch 4: bind this load to the artwork generation and
+           to the persisted snapshot it was started for. A clear
+           (logout/account switch) bumps the generation and wipes
+           the snapshot; either signal makes this load stale.
+           The old check failed open on a null persisted id --
+           exactly the state a clear leaves behind -- so a load
+           cancelled by the clear could still fill the cache and
+           partially update widgets with the old account's art. */
+        val generation = artworkGeneration
+        fun isCurrent(): Boolean =
+            generation == artworkGeneration &&
+                context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                    .getString(KEY_TRACK, null)?.let(::decodeTrack)?.id == track.id
+        fun finishInProgress() {
+            synchronized(stateLock) {
+                if (generation == artworkGeneration &&
+                    artworkLoadInProgressFor == track.id
+                ) {
+                    artworkLoadInProgressFor = null
+                }
+            }
+        }
         artworkJob = scope.launch(Dispatchers.IO) {
             try {
                 val localThumb = com.ayashii.kuro.data.offline.OfflineMusicManager.getInstance(context).getLocalThumbnailUri(track.id)
@@ -1773,8 +1821,10 @@ private object WidgetRenderer {
                 val artworkUrl = ArtworkUrls.sanitizedArtworkUrl(localThumb, context.filesDir)
                     ?: ArtworkUrls.sanitizedArtworkUrl(track.thumbnailUrlForDisplay(256), context.filesDir)
                 if (artworkUrl == null) {
-                    recordArtworkFailure(track.id)
-                    if (artworkLoadInProgressFor == track.id) artworkLoadInProgressFor = null
+                    if (generation == artworkGeneration) {
+                        recordArtworkFailure(track.id)
+                    }
+                    finishInProgress()
                     return@launch
                 }
                 val request = ImageRequest.Builder(context)
@@ -1785,34 +1835,49 @@ private object WidgetRenderer {
                 val result = Coil.imageLoader(context).execute(request) as? SuccessResult
                 val bitmap = (result?.drawable as? BitmapDrawable)?.bitmap
                 if (bitmap == null || bitmap.width > 1024 || bitmap.height > 1024) {
-                    recordArtworkFailure(track.id)
-                    if (artworkLoadInProgressFor == track.id) artworkLoadInProgressFor = null
+                    if (generation == artworkGeneration) {
+                        recordArtworkFailure(track.id)
+                    }
+                    finishInProgress()
                     return@launch
                 }
-                val currentPersistedId = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                    .getString(KEY_TRACK, null)?.let(::decodeTrack)?.id
-                if (currentPersistedId != null && currentPersistedId != track.id) {
-                    if (artworkLoadInProgressFor == track.id) artworkLoadInProgressFor = null
+                /* Fail closed: a missing snapshot (cleared) or a
+                   different track means this bitmap is not the
+                   widget's current artwork anymore. */
+                if (!isCurrent()) {
+                    finishInProgress()
                     return@launch
                 }
                 val rounded = roundedBitmap(bitmap, 192, 192, 38f)
-                clearArtworkFailure()
-                synchronized(stateLock) {
-                    cachedArtworkBitmap = rounded
-                    cachedSourceBitmap = bitmap
-                    cachedLargeArtKey = null
-                    cachedLargeArtBitmap = null
-                    artworkLoadedFor = track.id
+                /* Recheck the generation under stateLock, the same
+                   lock clearCachedState bumps it under, so the
+                   cache fill is atomic against the clear. */
+                val cached = synchronized(stateLock) {
+                    if (generation != artworkGeneration) {
+                        false
+                    } else {
+                        cachedArtworkBitmap = rounded
+                        cachedSourceBitmap = bitmap
+                        cachedLargeArtKey = null
+                        cachedLargeArtBitmap = null
+                        artworkLoadedFor = track.id
+                        true
+                    }
                 }
+                if (!cached || !isCurrent()) {
+                    finishInProgress()
+                    return@launch
+                }
+                clearArtworkFailure()
                 val (compactIds, squareIds) = widgetIds(context)
                 compactIds.forEach { id ->
-                    if (context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_TRACK, null)?.let(::decodeTrack)?.id != track.id) return@forEach
+                    if (!isCurrent()) return@forEach
                     val views = RemoteViews(context.packageName, R.layout.widget_kuro_compact)
                     views.setImageViewBitmap(R.id.widget_artwork, rounded)
                     manager.partiallyUpdateAppWidget(id, views)
                 }
                 squareIds.forEach { id ->
-                    if (context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_TRACK, null)?.let(::decodeTrack)?.id != track.id) return@forEach
+                    if (!isCurrent()) return@forEach
                     val large = usesLargeLayout(manager, id)
                     val views = RemoteViews(context.packageName, if (large) R.layout.widget_kuro_square else R.layout.widget_kuro_compact)
                     views.setImageViewBitmap(
@@ -1821,16 +1886,16 @@ private object WidgetRenderer {
                     )
                     manager.partiallyUpdateAppWidget(id, views)
                 }
-                synchronized(stateLock) {
-                    if (artworkLoadInProgressFor == track.id) artworkLoadInProgressFor = null
-                }
+                finishInProgress()
             } catch (e: CancellationException) {
+                /* A newer load owns artworkLoadInProgressFor now;
+                   clearing it here could admit a duplicate load. */
                 throw e
             } catch (_: Exception) {
-                recordArtworkFailure(track.id)
-                synchronized(stateLock) {
-                    if (artworkLoadInProgressFor == track.id) artworkLoadInProgressFor = null
+                if (generation == artworkGeneration) {
+                    recordArtworkFailure(track.id)
                 }
+                finishInProgress()
             }
         }
     }
@@ -1924,6 +1989,44 @@ class KuroWidgetActionReceiver : android.content.BroadcastReceiver() {
             WidgetRenderer.updateNow(appContext, force = true)
             return
         }
+        /* Batch 4: a transport tap must start the service, not
+           merely bind to it. From a dead process the old
+           bind-only path let controller.play() kick off an
+           async restore/resolve, then released the controller
+           350 ms later; unbinding the only client destroyed
+           the service and cancelled the restore mid-resolve,
+           so the widget play silently never sounded. Starting
+           foreground first (a widget tap is an Android 12+
+           background-FGS exemption: user interaction with a
+           widget) makes the service started+foreground -- the
+           service answers with its placeholder notification
+           until Media3's media notification replaces it -- so
+           it survives the receiver finishing and the restore
+           can complete. The intent carries no transport
+           command the service would execute; the command still
+           goes through the authenticated controller below.
+           Favorite/repeat do not start playback and do not
+           start the service. If the start is refused anyway
+           (OEM restriction), fall through to the old bind-only
+           path rather than dropping the tap. */
+        if (command == ACTION_PLAY_PAUSE ||
+            command == ACTION_NEXT ||
+            command == ACTION_PREVIOUS
+        ) {
+            runCatching {
+                androidx.core.content.ContextCompat.startForegroundService(
+                    appContext,
+                    Intent(appContext, PlaybackService::class.java).apply {
+                        action = PlaybackService.ACTION_PLAY_CURRENT
+                    }
+                )
+            }.onFailure {
+                android.util.Log.w(
+                    TAG,
+                    "Widget foreground start refused: ${it.javaClass.simpleName}"
+                )
+            }
+        }
         val pendingResult = goAsync()
         val handler = android.os.Handler(android.os.Looper.getMainLooper())
         val finished = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -1947,12 +2050,18 @@ class KuroWidgetActionReceiver : android.content.BroadcastReceiver() {
             return
         }
 
+        /* Cold bind on a low-end device (process start, service
+           onCreate, session connect) can exceed the old 2.5 s
+           budget and silently drop the tap; the service is
+           already started foreground above, so waiting longer
+           here only holds the broadcast result, bounded well
+           inside the goAsync window. */
         handler.postDelayed({
             try {
                 MediaController.releaseFuture(future)
             } catch (_: Exception) {}
             finishOnce()
-        }, 2500L)
+        }, 8000L)
 
         future.addListener({
             try {
@@ -2027,7 +2136,7 @@ class KuroWidgetActionReceiver : android.content.BroadcastReceiver() {
            the new session and writes nothing -- it can no longer
            apply() the previous account's list after the clear. */
         val isNowLiked = synchronized(FavoritesStoreLock.lock) {
-            if (!isToggleSessionCurrent(generation, fingerprint)) return
+            if (!isSessionCurrent(generation, fingerprint)) return
             /* Run-2 #30: a stale fav_list tagged with a previous
                account's fingerprint is deleted and treated as empty,
                never imported into (and retagged as) this account's
@@ -2067,7 +2176,7 @@ class KuroWidgetActionReceiver : android.content.BroadcastReceiver() {
             /* Recheck immediately before the write, still under the
                lock, so a switch during preparation cannot land this
                account's toggle (and fingerprint) in the next one. */
-            if (!isToggleSessionCurrent(generation, fingerprint)) return
+            if (!isSessionCurrent(generation, fingerprint)) return
             prefs.edit().putString("fav_list", next.toString())
                 .putString("fav_account_fp", fingerprint.orEmpty()).apply()
             invalidateFavoriteIdsCache()
@@ -2101,6 +2210,18 @@ class KuroWidgetActionReceiver : android.content.BroadcastReceiver() {
 }
 
 internal fun persist(context: Context, controller: Player) {
+    /* Bind this snapshot to the session current before anything is read
+       from the controller: generation first, then fingerprint. A logout
+       or account switch after this capture moves the generation, and
+       the recheck under WidgetStateStoreLock below then drops the whole
+       editor instead of applying the previous account's track,
+       fingerprint, position, playing and repeat state after the clear
+       wiped them. */
+    val generation = runCatching {
+        com.ayashii.kuro.data.auth.AuthManager.getInstance()
+            .currentAccountGeneration()
+    }.getOrNull()
+    val fingerprintState = currentAccountFingerprintState()
     val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
     val item = controller.currentMediaItem
     val metadata = item?.mediaMetadata
@@ -2114,9 +2235,10 @@ internal fun persist(context: Context, controller: Player) {
     val editor = prefs.edit()
     /* Run-3 #48: while the account fingerprint is unknown, do not
        (re)tag the snapshot -- writing an empty fingerprint would
-       retag a possibly logged-in account's track as anonymous.
-       Playback fields below still update as before. */
-    val fingerprintState = currentAccountFingerprintState()
+       retag a possibly logged-in account's track as anonymous. The
+       playback fields below then land only if the session recheck
+       passes with a known fingerprint; with no capturable generation
+       nothing is written at all. */
     if (item != null && metadata != null && fingerprintState.isKnown) {
         val track = Track(
             id = item.mediaId,
@@ -2142,12 +2264,18 @@ internal fun persist(context: Context, controller: Player) {
         .putLong(KEY_POSITION, if (durationMs > 0) positionMs.coerceAtMost(durationMs) else positionMs)
         .putLong(KEY_DURATION, durationMs)
         .putInt(KEY_REPEAT_MODE, PlayerQueueManager.repeatMode.value)
-    /* Run-3 #46: land the write under the same lock the account
-       clear holds, so it cannot interleave with that clear. The
-       editor was built above (isFavorite reads favorites prefs
-       under their own lock) so no lock nesting is introduced. */
+    /* Run-3 #46: land the write under the same lock the account clear
+       holds, so it cannot interleave with that clear, and recheck the
+       captured generation/fingerprint inside that lock immediately
+       before apply(): the lock alone only serialized the write, it did
+       not stop an editor built for the previous account from landing
+       after the clear. The editor was built above (isFavorite reads
+       favorites prefs under their own lock) so no lock nesting is
+       introduced. */
     synchronized(WidgetStateStoreLock.lock) {
-        editor.apply()
+        if (isSessionCurrent(generation, fingerprintState.fingerprint)) {
+            editor.apply()
+        }
     }
     invalidatePersistedTrackPresenceCache()
 }
@@ -2198,14 +2326,14 @@ private fun currentAccountFingerprintState(): AccountFingerprintState =
         onFailure = { AccountFingerprintState(isKnown = false, fingerprint = null) }
     )
 
-/* Whether the session a favorite toggle was bound to is still the
-   current one. Generation is authoritative; the fingerprint must
-   also still match. Run-3 #48: a toggle whose generation could not
-   be captured, or whose fingerprint is now unknown, is never
-   current -- fail closed instead of treating unknown as the
-   anonymous session it may not be. Callers recheck this under
-   FavoritesStoreLock immediately before writing. */
-private fun isToggleSessionCurrent(generation: Long?, fingerprint: String?): Boolean {
+/* Whether the session a write was bound to (favorite toggle, widget
+   persist) is still the current one. Generation is authoritative; the
+   fingerprint must also still match. Run-3 #48: a write whose
+   generation could not be captured, or whose fingerprint is now
+   unknown, is never current -- fail closed instead of treating
+   unknown as the anonymous session it may not be. Callers recheck
+   this under the relevant store lock immediately before writing. */
+private fun isSessionCurrent(generation: Long?, fingerprint: String?): Boolean {
     if (generation == null) return false
     val state = currentAccountFingerprintState()
     if (!state.isKnown || state.fingerprint != fingerprint) return false
@@ -2356,17 +2484,27 @@ internal fun currentAccountFingerprint(): String? = runCatching {
    widgets to their neutral placeholder state. Run-3 #46: the clear
    holds WidgetStateStoreLock, the same lock off-main widget writers
    hold across their generation recheck + write, so a stale snapshot
-   cannot land after this clear. */
-fun clearKuroWidgetState(context: Context) {
-    synchronized(WidgetStateStoreLock.lock) {
-        runCatching {
-            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                .edit().clear().commit()
-        }
+   cannot land after this clear. Returns false when the clear could not
+   be committed even after one retry: the in-memory state is gone and
+   the render guards hide the snapshot from other accounts, but the
+   stored copy could reappear if the same account signs back in, so
+   the failure is logged and reported instead of silently claimed. */
+fun clearKuroWidgetState(context: Context): Boolean {
+    val cleared = synchronized(WidgetStateStoreLock.lock) {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        runCatching { prefs.edit().clear().commit() }.getOrDefault(false) ||
+            runCatching { prefs.edit().clear().commit() }.getOrDefault(false)
+    }
+    if (!cleared) {
+        android.util.Log.e(
+            "KuroWidget",
+            "Widget state could not be cleared on logout/account switch"
+        )
     }
     invalidatePersistedTrackPresenceCache()
     WidgetRenderer.clearCachedState()
     updateKuroWidgets(context)
+    return cleared
 }
 
 /* Service onTrimMemory entry point; see WidgetRenderer.trimMemoryCache. */

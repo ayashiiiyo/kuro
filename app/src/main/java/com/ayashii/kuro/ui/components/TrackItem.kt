@@ -1,5 +1,7 @@
 package com.ayashii.kuro.ui.components
 
+import com.ayashii.kuro.ui.icons.KuroIcons
+
 import android.provider.Settings
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.EnterTransition
@@ -38,12 +40,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Favorite
-import androidx.compose.material.icons.filled.MoreVert
-import androidx.compose.material.icons.filled.PlaylistAdd
-import androidx.compose.material.icons.filled.SkipNext
-import androidx.compose.material.icons.outlined.FavoriteBorder
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -215,7 +211,7 @@ fun TrackItem(
                     contentAlignment = if (isRightSwipe) Alignment.CenterStart else Alignment.CenterEnd
                 ) {
                     Icon(
-                        imageVector = if (isRightSwipe) Icons.Default.SkipNext else Icons.Default.PlaylistAdd,
+                        imageVector = if (isRightSwipe) KuroIcons.SkipNext else KuroIcons.PlaylistAdd,
                         contentDescription = if (isRightSwipe) "Play Next" else "Add to Queue",
                         tint = colors.accent,
                         modifier = Modifier
@@ -471,7 +467,7 @@ fun TrackItem(
                     label = "track_fav_icon"
                 ) { isFav ->
                     Icon(
-                        imageVector = if (isFav) Icons.Default.Favorite else Icons.Outlined.FavoriteBorder,
+                        imageVector = if (isFav) KuroIcons.FavoriteFilled else KuroIcons.Favorite,
                         contentDescription = "Favorite",
                         tint = favTint,
                         modifier = Modifier.size(22.dp)
@@ -492,7 +488,7 @@ fun TrackItem(
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
-                        imageVector = Icons.Default.MoreVert,
+                        imageVector = KuroIcons.MoreVert,
                         contentDescription = "More Options",
                         tint = colors.textMuted,
                         modifier = Modifier.size(20.dp)

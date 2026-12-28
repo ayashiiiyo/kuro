@@ -1,5 +1,7 @@
 package com.ayashii.kuro.ui.components
 
+import com.ayashii.kuro.ui.icons.KuroIcons
+
 import android.content.Intent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -16,22 +18,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Bookmark
-import androidx.compose.material.icons.filled.DeleteOutline
-import androidx.compose.material.icons.filled.Favorite
-import androidx.compose.material.icons.outlined.AddCircleOutline
-import androidx.compose.material.icons.outlined.Bedtime
-import androidx.compose.material.icons.outlined.Download
-import androidx.compose.material.icons.outlined.ErrorOutline
-import androidx.compose.material.icons.filled.DownloadDone
-import androidx.compose.material.icons.outlined.BookmarkBorder
-import androidx.compose.material.icons.outlined.FavoriteBorder
-import androidx.compose.material.icons.outlined.FormatListBulleted
-import androidx.compose.material.icons.outlined.QueueMusic
-import androidx.compose.material.icons.outlined.Share
-import androidx.compose.material.icons.outlined.Translate
-import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.Divider
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -195,7 +181,7 @@ fun TrackOptionsBottomSheet(
 
             if (track.isCollection || track.isArtistProfile) {
                 TrackOptionItem(
-                    icon = Icons.Outlined.FormatListBulleted,
+                    icon = KuroIcons.ListBulleted,
                     title = stringResource(R.string.player_open_item, track.title),
                     onClick = {
                         onDismiss()
@@ -204,7 +190,7 @@ fun TrackOptionsBottomSheet(
                 )
 
                 TrackOptionItem(
-                    icon = Icons.Outlined.QueueMusic,
+                    icon = KuroIcons.QueueMusic,
                     title = stringResource(R.string.player_play_mix_album),
                     onClick = {
                         onDismiss()
@@ -214,7 +200,7 @@ fun TrackOptionsBottomSheet(
             }
 
             TrackOptionItem(
-                icon = Icons.Outlined.Share,
+                icon = KuroIcons.Share,
                 title = stringResource(R.string.player_share),
                 onClick = {
                     onDismiss()
@@ -240,7 +226,7 @@ fun TrackOptionsBottomSheet(
             )
 
             TrackOptionItem(
-                icon = Icons.Outlined.Translate,
+                icon = KuroIcons.Translate,
                 title = stringResource(R.string.player_lyrics) + " • " + lyricsLang.displayName.substringBefore(" ("),
                 onClick = {
                     onDismiss()
@@ -249,7 +235,7 @@ fun TrackOptionsBottomSheet(
             )
 
             TrackOptionItem(
-                icon = if (track.isFavorite) Icons.Default.Favorite else Icons.Outlined.FavoriteBorder,
+                icon = if (track.isFavorite) KuroIcons.FavoriteFilled else KuroIcons.Favorite,
                 title = if (track.isFavorite) stringResource(R.string.player_liked_saved) else stringResource(R.string.player_add_liked),
                 iconTint = if (track.isFavorite) colors.favorite else colors.textPrimary,
                 onClick = {
@@ -259,7 +245,7 @@ fun TrackOptionsBottomSheet(
             )
 
             TrackOptionItem(
-                icon = if (isInWatchLater) Icons.Default.Bookmark else Icons.Outlined.BookmarkBorder,
+                icon = if (isInWatchLater) KuroIcons.BookmarkFilled else KuroIcons.Bookmark,
                 title = if (isInWatchLater) stringResource(R.string.player_remove_watch_later) else stringResource(R.string.player_save_watch_later),
                 iconTint = if (isInWatchLater) colors.accent else colors.textPrimary,
                 onClick = {
@@ -273,9 +259,9 @@ fun TrackOptionsBottomSheet(
                picker again so a retry is one gesture away. */
             TrackOptionItem(
                 icon = when {
-                    downloadError != null -> Icons.Outlined.ErrorOutline
-                    isOffline -> Icons.Default.DownloadDone
-                    else -> Icons.Outlined.Download
+                    downloadError != null -> KuroIcons.Error
+                    isOffline -> KuroIcons.DownloadDone
+                    else -> KuroIcons.Download
                 },
                 title = when {
                     downloadError != null -> stringResource(
@@ -310,7 +296,7 @@ fun TrackOptionsBottomSheet(
             }
 
             TrackOptionItem(
-                icon = Icons.Outlined.AddCircleOutline,
+                icon = KuroIcons.AddCircle,
                 title = stringResource(R.string.player_add_to_playlist),
                 onClick = {
                     onAddToPlaylist()
@@ -320,7 +306,7 @@ fun TrackOptionsBottomSheet(
 
             if (onRemoveFromPlaylist != null) {
                 TrackOptionItem(
-                    icon = Icons.Default.DeleteOutline,
+                    icon = KuroIcons.Delete,
                     title = stringResource(R.string.lib_remove_from_playlist),
                     iconTint = colors.error,
                     onClick = {
@@ -330,7 +316,7 @@ fun TrackOptionsBottomSheet(
             }
 
             TrackOptionItem(
-                icon = Icons.Outlined.QueueMusic,
+                icon = KuroIcons.QueueMusic,
                 title = stringResource(R.string.player_add_to_queue),
                 onClick = {
                     viewModel.addToQueue(track)
@@ -339,7 +325,7 @@ fun TrackOptionsBottomSheet(
             )
 
             TrackOptionItem(
-                icon = Icons.Outlined.FormatListBulleted,
+                icon = KuroIcons.ListBulleted,
                 title = stringResource(R.string.player_go_to_queue),
                 onClick = {
                     onDismiss()
@@ -348,7 +334,7 @@ fun TrackOptionsBottomSheet(
             )
 
             TrackOptionItem(
-                icon = Icons.Outlined.Bedtime,
+                icon = KuroIcons.Bedtime,
                 title = stringResource(R.string.sleep_timer_title),
                 onClick = {
                     showSleepTimerDialog = true
@@ -356,7 +342,7 @@ fun TrackOptionsBottomSheet(
             )
 
             TrackOptionItem(
-                icon = Icons.Outlined.Tune,
+                icon = KuroIcons.Tune,
                 title = stringResource(R.string.player_audio_settings),
                 onClick = {
                     onDismiss()

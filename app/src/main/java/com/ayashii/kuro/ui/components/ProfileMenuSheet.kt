@@ -1,5 +1,7 @@
 package com.ayashii.kuro.ui.components
 
+import com.ayashii.kuro.ui.icons.KuroIcons
+
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -21,13 +23,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.outlined.AccountCircle
-import androidx.compose.material.icons.outlined.BarChart
-import androidx.compose.material.icons.outlined.History
-import androidx.compose.material.icons.outlined.Logout
-import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -164,7 +159,7 @@ fun ProfileMenuSheet(
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
-                                imageVector = Icons.Outlined.AccountCircle,
+                                imageVector = KuroIcons.AccountCircle,
                                 contentDescription = null,
                                 tint = colors.textPrimary,
                                 modifier = Modifier.size(32.dp)
@@ -229,7 +224,7 @@ fun ProfileMenuSheet(
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
-                                imageVector = Icons.Outlined.Logout,
+                                imageVector = KuroIcons.Logout,
                                 contentDescription = "Logout",
                                 tint = colors.textPrimary,
                                 modifier = Modifier.size(16.dp)
@@ -260,7 +255,7 @@ fun ProfileMenuSheet(
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
-                                imageVector = Icons.Default.Add,
+                                imageVector = KuroIcons.Add,
                                 contentDescription = "Add",
                                 tint = colors.background,
                                 modifier = Modifier.size(16.dp)
@@ -283,21 +278,21 @@ fun ProfileMenuSheet(
                 verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
                 DrawerMenuItem(
-                    icon = Icons.Outlined.BarChart,
+                    icon = KuroIcons.BarChart,
                     title = stringResource(R.string.profile_stats),
                     subtitle = stringResource(R.string.profile_stats_sub),
                     onClick = { showStatsDialog = true }
                 )
 
                 DrawerMenuItem(
-                    icon = Icons.Outlined.History,
+                    icon = KuroIcons.History,
                     title = stringResource(R.string.home_recently_played),
                     subtitle = stringResource(R.string.profile_recents_sub, recentsSize),
                     onClick = { showRecentsDialog = true }
                 )
 
                 DrawerMenuItem(
-                    icon = Icons.Outlined.Settings,
+                    icon = KuroIcons.Settings,
                     title = stringResource(R.string.profile_settings_privacy),
                     subtitle = stringResource(R.string.profile_settings_sub),
                     onClick = {
@@ -326,13 +321,13 @@ fun ProfileMenuSheet(
                 for (track in recentlyPlayed) {
                     val artist = track.artist.trim()
                     if (artist.isBlank() || artist == "Unknown Artist") continue
-                    uniqueLowercase.add(artist.lowercase())
+                    uniqueLowercase.add(artist.lowercase(java.util.Locale.ROOT))
                     counts[artist] = (counts[artist] ?: 0) + 1
                 }
                 for (track in favorites) {
                     val artist = track.artist.trim()
                     if (artist.isBlank() || artist == "Unknown Artist") continue
-                    uniqueLowercase.add(artist.lowercase())
+                    uniqueLowercase.add(artist.lowercase(java.util.Locale.ROOT))
                     counts[artist] = (counts[artist] ?: 0) + 1
                 }
                 Triple(
@@ -350,7 +345,7 @@ fun ProfileMenuSheet(
             title = {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(
-                        imageVector = Icons.Outlined.BarChart,
+                        imageVector = KuroIcons.BarChart,
                         contentDescription = null,
                         tint = colors.textPrimary,
                         modifier = Modifier.size(24.dp)
@@ -385,7 +380,7 @@ fun ProfileMenuSheet(
             title = {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(
-                        imageVector = Icons.Outlined.History,
+                        imageVector = KuroIcons.History,
                         contentDescription = null,
                         tint = colors.textPrimary,
                         modifier = Modifier.size(24.dp)

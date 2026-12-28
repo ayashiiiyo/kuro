@@ -1,5 +1,7 @@
 package com.ayashii.kuro.ui.screens
 
+import com.ayashii.kuro.ui.icons.KuroIcons
+
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -21,10 +23,6 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Shuffle
-import androidx.compose.material.icons.outlined.GraphicEq
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -135,7 +133,7 @@ fun VibeScreen(
 
     val totalPlays = remember(recentlyPlayed) { recentlyPlayed.size }
     val uniqueArtists = remember(recentlyPlayed, favorites) {
-        (recentlyPlayed + favorites).mapNotNull { it.artist.trim().takeIf { a -> a.isNotBlank() && a != "Unknown Artist" }?.lowercase() }.distinct().size
+        (recentlyPlayed + favorites).mapNotNull { it.artist.trim().takeIf { a -> a.isNotBlank() && a != "Unknown Artist" }?.lowercase(java.util.Locale.ROOT) }.distinct().size
     }
     val topArtists = remember(recentlyPlayed, favorites) {
         (recentlyPlayed + favorites)
@@ -166,7 +164,7 @@ fun VibeScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Icon(
-                        imageVector = Icons.Outlined.GraphicEq,
+                        imageVector = KuroIcons.GraphicEq,
                         contentDescription = null,
                         tint = colors.accent,
                         modifier = Modifier.size(22.dp)
@@ -275,7 +273,7 @@ fun VibeScreen(
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
-                                imageVector = Icons.Default.Shuffle,
+                                imageVector = KuroIcons.Shuffle,
                                 contentDescription = "Shuffle Vibe",
                                 tint = colors.background,
                                 modifier = Modifier.size(18.dp)
@@ -307,7 +305,7 @@ fun VibeScreen(
                             .padding(horizontal = 16.dp, vertical = 9.dp)
                     ) {
                         Icon(
-                            imageVector = Icons.Default.PlayArrow,
+                            imageVector = KuroIcons.Play,
                             contentDescription = null,
                             tint = colors.background,
                             modifier = Modifier.size(18.dp)

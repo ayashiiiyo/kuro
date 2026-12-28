@@ -192,7 +192,6 @@ dependencies {
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-graphics")
     implementation("androidx.compose.material3:material3")
-    implementation("androidx.compose.material:material-icons-extended")
     /* Drag-to-reorder for LazyColumn (QueueBottomSheet); requires Compose 1.7+ (animateItem)*/
     implementation("sh.calvin.reorderable:reorderable:3.1.0")
     /* navigation-compose removed: no NavHost/NavController anywhere in

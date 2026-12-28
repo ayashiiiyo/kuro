@@ -1,5 +1,7 @@
 package com.ayashii.kuro.ui.components
 
+import com.ayashii.kuro.ui.icons.KuroIcons
+
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -19,10 +21,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.outlined.QueueMusic
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -158,7 +156,7 @@ fun AddToPlaylistDialog(
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
-                        imageVector = Icons.Default.Add,
+                        imageVector = KuroIcons.Add,
                         contentDescription = "New",
                         tint = colors.background,
                         modifier = Modifier.size(20.dp)
@@ -238,7 +236,7 @@ fun AddToPlaylistDialog(
                                 contentAlignment = Alignment.Center
                             ) {
                                 Icon(
-                                    imageVector = Icons.Outlined.QueueMusic,
+                                    imageVector = KuroIcons.QueueMusic,
                                     contentDescription = null,
                                     tint = colors.textPrimary,
                                     modifier = Modifier.size(22.dp)
@@ -261,7 +259,7 @@ fun AddToPlaylistDialog(
                             }
                             if (alreadyInPlaylist) {
                                 Icon(
-                                    imageVector = Icons.Default.Check,
+                                    imageVector = KuroIcons.Check,
                                     contentDescription = "Added",
                                     tint = colors.textPrimary,
                                     modifier = Modifier.size(20.dp)

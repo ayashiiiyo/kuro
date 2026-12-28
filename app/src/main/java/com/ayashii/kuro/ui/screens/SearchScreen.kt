@@ -1,18 +1,13 @@
 package com.ayashii.kuro.ui.screens
 
+import com.ayashii.kuro.ui.icons.KuroIcons
+
 import androidx.activity.compose.BackHandler
 import android.app.Activity
 import android.content.Intent
 import android.speech.RecognizerIntent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.material.icons.filled.Mic
-import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.outlined.History
-import androidx.compose.material.icons.outlined.Mood
-import androidx.compose.material.icons.outlined.NewReleases
-import androidx.compose.material.icons.outlined.Radio
-import androidx.compose.material.icons.outlined.TrendingUp
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.lerp
 import com.ayashii.kuro.ui.theme.PureBlack
@@ -73,14 +68,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.ArrowBack
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.MoreVert
-import androidx.compose.material.icons.filled.NorthWest
-import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.Shuffle
-import androidx.compose.material.icons.outlined.SearchOff
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
@@ -366,7 +353,7 @@ fun SearchScreen(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Icon(
-                                    imageVector = Icons.Default.Search,
+                                    imageVector = KuroIcons.Search,
                                     contentDescription = null,
                                     tint = colors.textMuted,
                                     modifier = Modifier.size(20.dp)
@@ -389,7 +376,7 @@ fun SearchScreen(
                                     modifier = Modifier.size(48.dp)
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Default.Mic,
+                                        imageVector = KuroIcons.Mic,
                                         contentDescription = "Voice Search",
                                         tint = colors.textPrimary,
                                         modifier = Modifier.size(19.dp)
@@ -422,7 +409,7 @@ fun SearchScreen(
                                 modifier = Modifier.size(44.dp)
                             ) {
                                 Icon(
-                                    imageVector = Icons.Default.ArrowBack,
+                                    imageVector = KuroIcons.ArrowBack,
                                     contentDescription = "Back",
                                     tint = colors.textPrimary,
                                     modifier = Modifier.size(24.dp)
@@ -440,7 +427,7 @@ fun SearchScreen(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Icon(
-                                    imageVector = Icons.Default.Search,
+                                    imageVector = KuroIcons.Search,
                                     contentDescription = null,
                                     tint = colors.textMuted,
                                     modifier = Modifier.size(19.dp)
@@ -504,7 +491,7 @@ fun SearchScreen(
                                         modifier = Modifier.size(36.dp)
                                     ) {
                                         Icon(
-                                            imageVector = Icons.Default.Close,
+                                            imageVector = KuroIcons.Close,
                                             contentDescription = "Clear",
                                             tint = colors.textMuted,
                                             modifier = Modifier.size(18.dp)
@@ -516,7 +503,7 @@ fun SearchScreen(
                                         modifier = Modifier.size(48.dp)
                                     ) {
                                         Icon(
-                                            imageVector = Icons.Default.Mic,
+                                            imageVector = KuroIcons.Mic,
                                             contentDescription = "Voice Search",
                                             tint = colors.textPrimary,
                                             modifier = Modifier.size(19.dp)
@@ -652,7 +639,7 @@ fun SearchScreen(
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
                                         Icon(
-                                            imageVector = Icons.Default.Search,
+                                            imageVector = KuroIcons.Search,
                                             contentDescription = null,
                                             tint = colors.textSecondary,
                                             modifier = Modifier.size(19.dp)
@@ -667,7 +654,7 @@ fun SearchScreen(
                                             modifier = Modifier.weight(1f)
                                         )
                                         Icon(
-                                            imageVector = Icons.Default.NorthWest,
+                                            imageVector = KuroIcons.ArrowUpRight,
                                             contentDescription = "Use suggestion",
                                             tint = colors.textMuted,
                                             modifier = Modifier.size(16.dp)
@@ -798,7 +785,7 @@ fun SearchScreen(
                                             modifier = Modifier.size(48.dp)
                                         ) {
                                             Icon(
-                                                imageVector = Icons.Default.MoreVert,
+                                                imageVector = KuroIcons.MoreVert,
                                                 contentDescription = "Options",
                                                 tint = colors.textMuted,
                                                 modifier = Modifier.size(20.dp)
@@ -823,7 +810,7 @@ fun SearchScreen(
                                                 contentAlignment = Alignment.Center
                                             ) {
                                                 Icon(
-                                                    imageVector = Icons.Outlined.SearchOff,
+                                                    imageVector = KuroIcons.SearchOff,
                                                     contentDescription = null,
                                                     tint = colors.textMuted,
                                                     modifier = Modifier.size(28.dp)
@@ -831,7 +818,15 @@ fun SearchScreen(
                                             }
                                             Spacer(modifier = Modifier.height(16.dp))
                                             Text(
-                                                text = stringResource(R.string.search_not_found),
+                                                text = stringResource(
+                                                    when (selectedFilterChip) {
+                                                        "Artists" -> R.string.search_not_found_artists
+                                                        "Albums" -> R.string.search_not_found_albums
+                                                        "Playlists" -> R.string.search_not_found_playlists
+                                                        "Videos" -> R.string.search_not_found_videos
+                                                        else -> R.string.search_not_found
+                                                    }
+                                                ),
                                                 style = Typography.titleMedium.copy(fontWeight = FontWeight.Bold),
                                                 color = colors.textPrimary
                                             )
@@ -884,7 +879,7 @@ fun SearchScreen(
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
                                         Icon(
-                                            imageVector = Icons.Outlined.History,
+                                            imageVector = KuroIcons.History,
                                             contentDescription = null,
                                             tint = colors.textMuted,
                                             modifier = Modifier.size(20.dp)
@@ -906,7 +901,7 @@ fun SearchScreen(
                                             modifier = Modifier.size(36.dp)
                                         ) {
                                             Icon(
-                                                imageVector = Icons.Default.Close,
+                                                imageVector = KuroIcons.Close,
                                                 contentDescription = "Remove recent search",
                                                 tint = colors.textMuted,
                                                 modifier = Modifier.size(20.dp)
@@ -965,10 +960,10 @@ fun SearchScreen(
                             item {
                                 Spacer(modifier = Modifier.height(8.dp))
                                 val exploreCards = listOf(
-                                    Triple(Icons.Outlined.NewReleases, stringResource(R.string.search_tile_new_releases), "New Releases 2026"),
-                                    Triple(Icons.Outlined.TrendingUp, stringResource(R.string.search_tile_charts), "Top Global Charts 2026"),
-                                    Triple(Icons.Outlined.Mood, stringResource(R.string.search_tile_moods_genres), "Moods and Genres Mix"),
-                                    Triple(Icons.Default.Shuffle, stringResource(R.string.search_tile_quick_shuffle), "")
+                                    Triple(KuroIcons.Sparkle, stringResource(R.string.search_tile_new_releases), "New Releases 2026"),
+                                    Triple(KuroIcons.TrendingUp, stringResource(R.string.search_tile_charts), "Top Global Charts 2026"),
+                                    Triple(KuroIcons.Mood, stringResource(R.string.search_tile_moods_genres), "Moods and Genres Mix"),
+                                    Triple(KuroIcons.Shuffle, stringResource(R.string.search_tile_quick_shuffle), "")
                                 )
                                 Column(
                                     verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -1061,7 +1056,7 @@ fun SearchScreen(
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
                                         Icon(
-                                            imageVector = Icons.Outlined.History,
+                                            imageVector = KuroIcons.History,
                                             contentDescription = null,
                                             tint = colors.textMuted,
                                             modifier = Modifier.size(19.dp)
@@ -1076,7 +1071,7 @@ fun SearchScreen(
                                             modifier = Modifier.weight(1f)
                                         )
                                         Icon(
-                                            imageVector = Icons.Default.NorthWest,
+                                            imageVector = KuroIcons.ArrowUpRight,
                                             contentDescription = "Fill query",
                                             tint = colors.textMuted,
                                             modifier = Modifier.size(16.dp)
@@ -1373,7 +1368,7 @@ private fun YtmTopResultCard(
                 modifier = Modifier.size(48.dp)
             ) {
                 Icon(
-                    imageVector = Icons.Default.MoreVert,
+                    imageVector = KuroIcons.MoreVert,
                     contentDescription = "Options",
                     tint = colors.textMuted,
                     modifier = Modifier.size(20.dp)
@@ -1396,7 +1391,7 @@ private fun YtmTopResultCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Icon(
-                    imageVector = Icons.Default.PlayArrow,
+                    imageVector = KuroIcons.Play,
                     contentDescription = "Play",
                     tint = colors.background,
                     modifier = Modifier.size(20.dp)
@@ -1420,7 +1415,7 @@ private fun YtmTopResultCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Icon(
-                    imageVector = Icons.Outlined.Radio,
+                    imageVector = KuroIcons.Radio,
                     contentDescription = "Radio",
                     tint = colors.textPrimary,
                     modifier = Modifier.size(18.dp)

@@ -127,6 +127,10 @@
     <string name="search_explore_categories">Jelajahi Kategori</string>
     <string name="search_not_found">Lagu tidak ditemukan</string>
     <string name="search_not_found_sub">Coba gunakan kata kunci artis, judul lagu lain, atau periksa ejaanmu.</string>
+    <string name="search_not_found_artists">Artis tidak ditemukan</string>
+    <string name="search_not_found_albums">Album tidak ditemukan</string>
+    <string name="search_not_found_playlists">Playlist tidak ditemukan</string>
+    <string name="search_not_found_videos">Video tidak ditemukan</string>
     <string name="search_results">Hasil Pencarian</string>
     <string name="search_recents_title">Pencarian Terakhir</string>
     <string name="search_clear_recents">Hapus riwayat pencarian</string>
@@ -243,6 +247,7 @@ Untukmu</string>
     <string name="settings_update_checking">Memeriksa GitHub…</string>
     <string name="settings_update_latest">Kuro sudah versi terbaru!</string>
     <string name="settings_update_found">Versi baru ditemukan: v%1$s</string>
+    <string name="settings_update_failed">Pemeriksaan pembaruan gagal. Periksa koneksi lalu coba lagi.</string>
     <string name="settings_about_desc">Open source, tanpa iklan &amp; super ringan</string>
 
     <!-- Update Dialog -->

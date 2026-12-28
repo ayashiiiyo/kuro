@@ -1,5 +1,7 @@
 package com.ayashii.kuro.ui.components
 
+import com.ayashii.kuro.ui.icons.KuroIcons
+
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
@@ -24,11 +26,6 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.DeleteOutline
-import androidx.compose.material.icons.filled.DragIndicator
-import androidx.compose.material.icons.outlined.Equalizer
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -103,6 +100,7 @@ fun QueueBottomSheet(
     /* LANE-B: reactive queue index via the existing queueIndexState StateFlow —*/
     /* replaces the old one-shot getCurrentQueueIndex() call (consumes the lane TODO).*/
     val currentIndex by viewModel.queueIndexState.collectAsState()
+    val isShuffle by viewModel.isShuffle.collectAsState()
 
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
@@ -149,7 +147,7 @@ fun QueueBottomSheet(
                     )
                     IconButton(onClick = onDismiss) {
                         Icon(
-                            imageVector = Icons.Default.Close,
+                            imageVector = KuroIcons.Close,
                             contentDescription = "Close",
                             tint = colors.textPrimary
                         )
@@ -183,8 +181,15 @@ fun QueueBottomSheet(
                        dipakai bersama dragOrder + commit (batch C):
                        sebelumnya buildUpcoming jalan lagi di setiap
                        recompose, di luar remember dragOrder. */
-                    val upcoming = remember(queueTracks, currentIndex, currentTrack?.id) {
-                        buildUpcoming(queueTracks, currentIndex, currentTrack?.id)
+                    val upcoming = remember(
+                        queueTracks, currentIndex, currentTrack?.id, isShuffle
+                    ) {
+                        /* Shuffle upcoming is deck order, not queue
+                           order; snapshot indices from the manager. */
+                        buildUpcoming(
+                            queueTracks,
+                            viewModel.upcomingIndicesSnapshot()
+                        )
                     }
                     var dragOrder by remember(upcoming) {
                         mutableStateOf(upcoming)
@@ -358,38 +363,18 @@ fun QueueBottomSheet(
 /** LANE-B: upcoming segment (absolute queue index + stable key + original position). */
 private fun buildUpcoming(
     queueTracks: List<Track>,
-    currentIndex: Int,
-    currentTrackId: String?
+    upcomingIndices: List<Int>
 ): List<UpcomingEntry> {
-    /* Satu loop tanpa list Pair perantara (mapIndexed + drop/filter):
-       hasil, urutan, queueIndex, key, dan segmentPos persis sama.
-       currentIndex >= 0: semua sesudah index itu; selain itu semua
-       track kecuali currentTrackId. */
-    val capacity = if (currentIndex >= 0) {
-        (queueTracks.size - currentIndex - 1).coerceAtLeast(0)
-    } else {
-        queueTracks.size
-    }
-    val result = ArrayList<UpcomingEntry>(capacity)
+    val result = ArrayList<UpcomingEntry>(upcomingIndices.size)
     val keyCounts = HashMap<String, Int>()
     var pos = 0
-    for (qIdx in queueTracks.indices) {
-        if (currentIndex >= 0 && qIdx <= currentIndex) continue
-        val t = queueTracks[qIdx]
-        if (currentIndex < 0 && t.id == currentTrackId) continue
+    for (qIdx in upcomingIndices) {
+        val t = queueTracks.getOrNull(qIdx) ?: continue
         val n = keyCounts.merge(t.id, 1, Int::plus) ?: 1
         result.add(
             UpcomingEntry(
                 queueIndex = qIdx,
                 track = t,
-                /* Run-3 #43: every key is namespaced and suffixed, including
-                   the first occurrence. A raw id could equal a static header
-                   key ("up_next_header") or another entry's suffixed key
-                   (ids ["x", "x", "x#2"] -> x, x#2, x#2) and crash the
-                   LazyColumn with a duplicate key. "track:<id>#<n>" is
-                   injective: the last '#' splits off the occurrence number,
-                   so no id, however crafted, can collide with a header key
-                   or another entry. */
                 key = "track:${t.id}#$n",
                 segmentPos = pos
             )
@@ -461,7 +446,7 @@ private fun QueueItemRow(
                 contentAlignment = if (animatedSwipeX > 0f) Alignment.CenterStart else Alignment.CenterEnd
             ) {
                 Icon(
-                    imageVector = Icons.Default.DeleteOutline,
+                    imageVector = KuroIcons.Delete,
                     contentDescription = null,
                     tint = colors.error.copy(alpha = badgeAlpha),
                     modifier = Modifier.size(20.dp)
@@ -549,7 +534,7 @@ private fun QueueItemRow(
 
             if (isCurrent) {
                 Icon(
-                    imageVector = Icons.Outlined.Equalizer,
+                    imageVector = KuroIcons.GraphicEq,
                     contentDescription = "Now Playing",
                     tint = colors.textPrimary,
                     modifier = Modifier.size(20.dp).padding(end = 4.dp)
@@ -558,7 +543,7 @@ private fun QueueItemRow(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     /* Visual affordance: long-press anywhere on the row to lift & drag.*/
                     Icon(
-                        imageVector = Icons.Default.DragIndicator,
+                        imageVector = KuroIcons.DragIndicator,
                         contentDescription = "Reorder",
                         tint = colors.textMuted,
                         modifier = Modifier
@@ -571,7 +556,7 @@ private fun QueueItemRow(
                             modifier = Modifier.size(48.dp)
                         ) {
                             Icon(
-                                imageVector = Icons.Default.Close,
+                                imageVector = KuroIcons.Close,
                                 contentDescription = "Remove",
                                 tint = colors.textMuted,
                                 modifier = Modifier.size(18.dp)

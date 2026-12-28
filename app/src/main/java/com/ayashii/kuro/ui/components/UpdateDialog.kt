@@ -1,5 +1,7 @@
 package com.ayashii.kuro.ui.components
 
+import com.ayashii.kuro.ui.icons.KuroIcons
+
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -17,8 +19,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -28,6 +28,7 @@ import androidx.compose.material3.Text
 import androidx.compose.ui.res.stringResource
 import com.ayashii.kuro.R
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.platform.LocalContext
@@ -64,8 +65,19 @@ fun UpdateDialog(
     val scrollState = rememberScrollState()
     val context = LocalContext.current
     val downloadState by UpdateManager.getInstance(context).downloadState.collectAsState()
+    LaunchedEffect(Unit) {
+        /* Surface a verified Ready APK restored after process death. */
+        UpdateManager.getInstance(context).refreshReadyState()
+    }
     val isThisUpdate = downloadState.versionName == updateInfo.versionName
-    val status = if (isThisUpdate) downloadState.status else UpdateDownloadStatus.Idle
+    /* A Ready APK for this version stays installable even while a
+       different version's download state is on screen. */
+    val status = when {
+        isThisUpdate -> downloadState.status
+        downloadState.readyVersionName == updateInfo.versionName ->
+            UpdateDownloadStatus.Ready
+        else -> UpdateDownloadStatus.Idle
+    }
     val busy = status == UpdateDownloadStatus.Downloading || status == UpdateDownloadStatus.Verifying
 
     Dialog(
@@ -95,7 +107,7 @@ fun UpdateDialog(
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
-                            imageVector = Icons.Outlined.Download,
+                            imageVector = KuroIcons.Download,
                             contentDescription = null,
                             tint = colors.textPrimary,
                             modifier = Modifier.size(24.dp)
@@ -244,7 +256,7 @@ fun UpdateDialog(
                         )
                     ) {
                         Icon(
-                            imageVector = Icons.Outlined.Download,
+                            imageVector = KuroIcons.Download,
                             contentDescription = null,
                             modifier = Modifier.size(16.dp)
                         )

@@ -1,5 +1,7 @@
 package com.ayashii.kuro.ui.components
 
+import com.ayashii.kuro.ui.icons.KuroIcons
+
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
@@ -33,18 +35,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.ChevronRight
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.outlined.DeleteOutline
-import androidx.compose.material.icons.outlined.Download
-import androidx.compose.material.icons.outlined.FolderOpen
-import androidx.compose.material.icons.outlined.GraphicEq
-import androidx.compose.material.icons.outlined.Info
-import androidx.compose.material.icons.outlined.Language
-import androidx.compose.material.icons.outlined.Palette
-import androidx.compose.material.icons.outlined.Translate
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -84,23 +74,20 @@ import com.ayashii.kuro.data.settings.AudioSubQuality
 import com.ayashii.kuro.data.settings.LyricsLanguage
 import com.ayashii.kuro.data.settings.SettingsManager
 import com.ayashii.kuro.data.settings.ThemeMode
+import com.ayashii.kuro.data.update.UpdateCheckResult
 import com.ayashii.kuro.data.update.UpdateInfo
 import com.ayashii.kuro.data.update.UpdateManager
 import com.ayashii.kuro.ui.theme.KuroAppTheme
 import com.ayashii.kuro.ui.theme.Typography
 import kotlinx.coroutines.launch
 
-/* Release a persistable folder grant the user disconnected, so Kuro does
-   not keep read/write access (or accumulate grants toward the per-app cap). */
-private fun releasePersistableFolderGrant(context: Context, uriString: String?) {
-    if (uriString.isNullOrBlank()) return
-    runCatching {
-        context.contentResolver.releasePersistableUriPermission(
-            Uri.parse(uriString),
-            Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-        )
-    }
-}
+/* Batch 4: a replaced/reset folder grant is NOT released here.
+   Downloads already recorded under the old tree still need it to
+   stay readable and deletable; releasing it orphaned those files
+   in the user's folder. SettingsManager retains the old tree
+   URI and OfflineMusicManager releases the grant only once the
+   offline index provably references nothing under it, which
+   also bounds grant accumulation toward the per-app cap. */
 
 @Composable
 fun SettingsDialog(
@@ -136,11 +123,25 @@ fun SettingsDialog(
             }.isSuccess
             if (granted) {
                 val previous = settingsManager.downloadTreeUri.value
-                if (previous != null && previous != uri.toString()) {
-                    releasePersistableFolderGrant(context, previous)
+                if (settingsManager.setDownloadTreeUri(uri.toString())) {
+                    Toast.makeText(context, context.getString(R.string.settings_offline_folder_saved), Toast.LENGTH_SHORT).show()
+                } else {
+                    /* The choice did not commit: drop the new
+                       grant again (unless it is the folder already
+                       in use) instead of keeping access prefs do
+                       not point at, and say so. The previous
+                       folder and its downloads are untouched. */
+                    if (previous != uri.toString()) {
+                        runCatching {
+                            context.contentResolver.releasePersistableUriPermission(
+                                uri,
+                                Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                                    Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                            )
+                        }
+                    }
+                    Toast.makeText(context, "Could not save download folder", Toast.LENGTH_SHORT).show()
                 }
-                settingsManager.setDownloadTreeUri(uri.toString())
-                Toast.makeText(context, context.getString(R.string.settings_offline_folder_saved), Toast.LENGTH_SHORT).show()
             }
         }
     }
@@ -169,7 +170,7 @@ fun SettingsDialog(
     }
 
     val isIndonesianLocale = remember(currentLanguage) {
-        val loc = settingsManager.resolveEffectiveLocale(currentLanguage).language.lowercase()
+        val loc = settingsManager.resolveEffectiveLocale(currentLanguage).language.lowercase(java.util.Locale.ROOT)
         loc == "in" || loc == "id"
     }
 
@@ -220,7 +221,7 @@ fun SettingsDialog(
                             .border(1.dp, colors.border.copy(alpha = 0.6f), CircleShape)
                     ) {
                         Icon(
-                            imageVector = Icons.Default.Close,
+                            imageVector = KuroIcons.Close,
                             contentDescription = stringResource(R.string.action_close),
                             tint = colors.textPrimary,
                             modifier = Modifier.size(18.dp)
@@ -239,21 +240,21 @@ fun SettingsDialog(
                     SettingsSectionHeader(text = stringResource(R.string.settings_section_audio_offline))
                     SettingsGroupCard {
                         SettingsActionRow(
-                            icon = Icons.Outlined.GraphicEq,
+                            icon = KuroIcons.GraphicEq,
                             title = stringResource(R.string.settings_audio_quality),
                             subtitle = "${stringResource(currentQuality.titleRes)} • ${currentSubQuality.badge}",
                             onClick = { showAudioQualityPicker = true }
                         )
                         SettingsRowDivider()
                         SettingsActionRow(
-                            icon = Icons.Outlined.Download,
+                            icon = KuroIcons.Download,
                             title = stringResource(R.string.settings_download_quality),
                             subtitle = downloadSubQuality.badge,
                             onClick = { showDownloadQualityPicker = true }
                         )
                         SettingsRowDivider()
                         SettingsActionRow(
-                            icon = Icons.Outlined.FolderOpen,
+                            icon = KuroIcons.FolderOpen,
                             title = stringResource(R.string.settings_offline_folder),
                             subtitle = downloadTreeUri?.let {
                                 runCatching { Uri.parse(it).lastPathSegment }.getOrNull() ?: it
@@ -269,8 +270,15 @@ fun SettingsDialog(
                                         modifier = Modifier
                                             .clip(RoundedCornerShape(8.dp))
                                             .clickable {
-                                                releasePersistableFolderGrant(context, downloadTreeUri)
-                                                settingsManager.setDownloadTreeUri(null)
+                                                /* Reset only changes where
+                                                   new downloads land; the
+                                                   old folder's grant is
+                                                   retained for the
+                                                   downloads recorded
+                                                   under it (see above). */
+                                                if (!settingsManager.setDownloadTreeUri(null)) {
+                                                    Toast.makeText(context, "Could not save download folder", Toast.LENGTH_SHORT).show()
+                                                }
                                             }
                                             .padding(horizontal = 8.dp, vertical = 4.dp)
                                     )
@@ -279,7 +287,7 @@ fun SettingsDialog(
                         )
                         SettingsRowDivider()
                         SettingsActionRow(
-                            icon = Icons.Outlined.DeleteOutline,
+                            icon = KuroIcons.Delete,
                             title = stringResource(R.string.settings_cache),
                             subtitle = stringResource(R.string.settings_cache_size, cacheSize),
                             onClick = {
@@ -330,7 +338,7 @@ fun SettingsDialog(
                                 verticalAlignment = Alignment.CenterVertically,
                                 modifier = Modifier.weight(1f)
                             ) {
-                                SettingsIconBadge(icon = Icons.Outlined.Palette)
+                                SettingsIconBadge(icon = KuroIcons.Palette)
                                 Spacer(modifier = Modifier.width(12.dp))
                                 Text(
                                     text = stringResource(R.string.settings_theme),
@@ -378,7 +386,7 @@ fun SettingsDialog(
                         SettingsRowDivider()
 
                         SettingsActionRow(
-                            icon = Icons.Outlined.Language,
+                            icon = KuroIcons.Language,
                             title = stringResource(R.string.settings_language),
                             subtitle = currentLangLabel,
                             onClick = { showAppLangPicker = true }
@@ -400,7 +408,7 @@ fun SettingsDialog(
                                 verticalAlignment = Alignment.CenterVertically,
                                 modifier = Modifier.weight(1f)
                             ) {
-                                SettingsIconBadge(icon = Icons.Outlined.Translate)
+                                SettingsIconBadge(icon = KuroIcons.Translate)
                                 Spacer(modifier = Modifier.width(12.dp))
                                 Column {
                                     Text(
@@ -443,7 +451,7 @@ fun SettingsDialog(
                                 verticalAlignment = Alignment.CenterVertically,
                                 modifier = Modifier.weight(1f)
                             ) {
-                                SettingsIconBadge(icon = Icons.Outlined.Translate)
+                                SettingsIconBadge(icon = KuroIcons.Translate)
                                 Spacer(modifier = Modifier.width(12.dp))
                                 Column {
                                     Text(
@@ -478,9 +486,9 @@ fun SettingsDialog(
                             Column(modifier = Modifier.fillMaxWidth()) {
                                 SettingsRowDivider()
                                 SettingsActionRow(
-                                    icon = Icons.Outlined.Language,
+                                    icon = KuroIcons.Language,
                                     title = stringResource(R.string.settings_lyrics_target_lang),
-                                    subtitle = "${currentLyricsLanguage.displayName} (${currentLyricsLanguage.deeplCode.uppercase()})",
+                                    subtitle = "${currentLyricsLanguage.displayName} (${currentLyricsLanguage.deeplCode.uppercase(java.util.Locale.ROOT)})",
                                     onClick = { showLyricsLangPicker = true }
                                 )
                             }
@@ -492,7 +500,7 @@ fun SettingsDialog(
                     SettingsSectionHeader(text = stringResource(R.string.settings_section_about))
                     SettingsGroupCard {
                         SettingsActionRow(
-                            icon = Icons.Outlined.Info,
+                            icon = KuroIcons.Info,
                             title = stringResource(R.string.settings_update),
                             subtitle = updateStatusMessage ?: "v${BuildConfig.VERSION_NAME}",
                             onClick = {
@@ -500,16 +508,22 @@ fun SettingsDialog(
                                     scope.launch {
                                         isCheckingUpdate = true
                                         updateStatusMessage = context.getString(R.string.settings_update_checking)
-                                        val update = UpdateManager.getInstance(context).checkForUpdate(force = true)
+                                        val result = UpdateManager.getInstance(context).checkForUpdate(force = true)
                                         isCheckingUpdate = false
-                                        if (update != null) {
-                                            foundUpdateInfo = update
-                                            updateStatusMessage = context.getString(
-                                                R.string.settings_update_found,
-                                                update.versionName
-                                            )
-                                        } else {
-                                            updateStatusMessage = context.getString(R.string.settings_update_latest)
+                                        when (result) {
+                                            is UpdateCheckResult.Available -> {
+                                                foundUpdateInfo = result.update
+                                                updateStatusMessage = context.getString(
+                                                    R.string.settings_update_found,
+                                                    result.update.versionName
+                                                )
+                                            }
+                                            UpdateCheckResult.UpToDate ->
+                                                updateStatusMessage = context.getString(R.string.settings_update_latest)
+                                            /* A failed check must not claim
+                                               the app is up to date. */
+                                            UpdateCheckResult.Failed ->
+                                                updateStatusMessage = context.getString(R.string.settings_update_failed)
                                         }
                                     }
                                 }
@@ -616,7 +630,7 @@ fun SettingsDialog(
                                 }
                                 if (isSelected) {
                                     Icon(
-                                        imageVector = Icons.Default.Check,
+                                        imageVector = KuroIcons.Check,
                                         contentDescription = stringResource(R.string.common_selected),
                                         tint = colors.accent,
                                         modifier = Modifier.size(18.dp)
@@ -664,7 +678,7 @@ fun SettingsDialog(
                                             }
                                             if (isSubSelected) {
                                                 Icon(
-                                                    imageVector = Icons.Default.Check,
+                                                    imageVector = KuroIcons.Check,
                                                     contentDescription = null,
                                                     tint = colors.accent,
                                                     modifier = Modifier.size(16.dp)
@@ -740,7 +754,7 @@ fun SettingsDialog(
                             }
                             if (selected) {
                                 Icon(
-                                    imageVector = Icons.Default.Check,
+                                    imageVector = KuroIcons.Check,
                                     contentDescription = null,
                                     tint = colors.accent,
                                     modifier = Modifier.size(16.dp)
@@ -822,7 +836,7 @@ fun SettingsDialog(
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Default.Check,
+                                        imageVector = KuroIcons.Check,
                                         contentDescription = stringResource(R.string.common_selected),
                                         tint = colors.background,
                                         modifier = Modifier.size(14.dp)
@@ -860,6 +874,9 @@ fun SettingsDialog(
                 UpdateManager.getInstance(context).startDownloadAndInstall(foundUpdateInfo!!)
             },
             onDismiss = {
+                /* Later cancels any in-flight download and withdraws
+                   the install prompt instead of letting it finish. */
+                UpdateManager.getInstance(context).cancelDownloadAndPrompt()
                 foundUpdateInfo = null
             }
         )
@@ -968,7 +985,7 @@ private fun SettingsActionRow(
             trailing()
         } else {
             Icon(
-                imageVector = Icons.Default.ChevronRight,
+                imageVector = KuroIcons.ChevronRight,
                 contentDescription = null,
                 tint = colors.textMuted,
                 modifier = Modifier.size(20.dp)
@@ -1035,7 +1052,7 @@ fun LyricsLanguagePickerDialog(
                                 color = colors.textPrimary
                             )
                             Text(
-                                text = "DeepL · ${lang.deeplCode.uppercase()}",
+                                text = "DeepL · ${lang.deeplCode.uppercase(java.util.Locale.ROOT)}",
                                 style = Typography.labelSmall,
                                 color = colors.textMuted
                             )
@@ -1049,7 +1066,7 @@ fun LyricsLanguagePickerDialog(
                                 contentAlignment = Alignment.Center
                             ) {
                                 Icon(
-                                    imageVector = Icons.Default.Check,
+                                    imageVector = KuroIcons.Check,
                                     contentDescription = stringResource(R.string.common_selected),
                                     tint = colors.background,
                                     modifier = Modifier.size(14.dp)

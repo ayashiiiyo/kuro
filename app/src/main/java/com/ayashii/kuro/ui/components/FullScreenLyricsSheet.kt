@@ -1,5 +1,7 @@
 package com.ayashii.kuro.ui.components
 
+import com.ayashii.kuro.ui.icons.KuroIcons
+
 import android.content.Intent
 import android.os.Build
 import android.os.SystemClock
@@ -59,10 +61,6 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.KeyboardArrowDown
-import androidx.compose.material.icons.outlined.Share
-import androidx.compose.material.icons.outlined.Translate
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -101,6 +99,7 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -108,6 +107,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -211,7 +211,14 @@ fun FullScreenLyricsSheet(
     val settingsManager = remember { SettingsManager.getInstance() }
     val currentLyricsLanguage by settingsManager.lyricsLanguage.collectAsState()
     val autoTranslateSetting by settingsManager.autoTranslate.collectAsState()
-    var showTranslation by remember { mutableStateOf(autoTranslateSetting) }
+    val lyricsFetchEnabled by settingsManager.lyricsFetchEnabled.collectAsState()
+    var showTranslation by remember { mutableStateOf(autoTranslateSetting && lyricsFetchEnabled) }
+    /* Keep the sheet in step with settings changed elsewhere:
+       turning auto-translate or lyrics fetch off hides translations
+       here too instead of leaving the initial snapshot on screen. */
+    LaunchedEffect(autoTranslateSetting, lyricsFetchEnabled) {
+        showTranslation = autoTranslateSetting && lyricsFetchEnabled
+    }
     var showLangPickerDialog by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
     val isUserDragging by listState.interactionSource.collectIsDraggedAsState()
@@ -490,7 +497,7 @@ fun FullScreenLyricsSheet(
                         modifier = Modifier.size(48.dp)
                     ) {
                         Icon(
-                            imageVector = Icons.Default.KeyboardArrowDown,
+                            imageVector = KuroIcons.ChevronDown,
                             contentDescription = stringResource(R.string.action_close),
                             tint = Color.White,
                             modifier = Modifier.size(30.dp)
@@ -655,7 +662,7 @@ fun FullScreenLyricsSheet(
                     label = "",
                     icon = {
                         Icon(
-                            imageVector = Icons.Outlined.Share,
+                            imageVector = KuroIcons.Share,
                             contentDescription = null,
                             tint = Color.White,
                             modifier = Modifier.size(15.dp)
@@ -683,10 +690,10 @@ fun FullScreenLyricsSheet(
                     }
                 )
                 ActionChip(
-                    label = "${stringResource(R.string.player_translate_lyrics)} · ${currentLyricsLanguage.deeplCode.uppercase()}",
+                    label = "${stringResource(R.string.player_translate_lyrics)} · ${currentLyricsLanguage.deeplCode.uppercase(java.util.Locale.ROOT)}",
                     icon = {
                         Icon(
-                            imageVector = Icons.Outlined.Translate,
+                            imageVector = KuroIcons.Translate,
                             contentDescription = null,
                             tint = if (showTranslation) Color.Black else Color.White,
                             modifier = Modifier.size(15.dp)
@@ -695,13 +702,18 @@ fun FullScreenLyricsSheet(
                     isActive = showTranslation,
                     reduceMotion = reduceMotion,
                     onClick = {
-                        showTranslation = !showTranslation
-                        settingsManager.setAutoTranslate(showTranslation)
+                        /* Inert while lyrics fetch is opted out: do not
+                           record an auto-translate preference that would
+                           spring to life when fetching is re-enabled. */
+                        if (lyricsFetchEnabled) {
+                            showTranslation = !showTranslation
+                            settingsManager.setAutoTranslate(showTranslation)
+                        }
                         /* Lyrics loaded while translation was off (or a
                            failed attempt) carry no translation lines:
                            turning the toggle on must fetch them now,
                            not wait for the next track. */
-                        if (showTranslation &&
+                        if (showTranslation && lyricsFetchEnabled &&
                             sanitizedLyrics?.lines?.none { !it.translation.isNullOrBlank() } == true
                         ) {
                             viewModel.retranslateActiveLyrics(sanitizedLyrics, currentLyricsLanguage)
@@ -749,9 +761,11 @@ fun FullScreenLyricsSheet(
             currentLyricsLanguage = currentLyricsLanguage,
             onSelectLanguage = { selected ->
                 settingsManager.setLyricsLanguage(selected)
-                settingsManager.setAutoTranslate(true)
-                showTranslation = true
-                viewModel.retranslateActiveLyrics(sanitizedLyrics, selected)
+                if (lyricsFetchEnabled) {
+                    settingsManager.setAutoTranslate(true)
+                    showTranslation = true
+                    viewModel.retranslateActiveLyrics(sanitizedLyrics, selected)
+                }
                 showLangPickerDialog = false
             },
             onDismiss = { showLangPickerDialog = false }
@@ -996,22 +1010,32 @@ private fun LyricsSeekBar(
         label = "seek_thumb"
     )
     val thumbPx = with(density) { thumbSize.toPx() }
+    /* RTL: the fill is aligned to CenterStart (the right edge in
+       RTL) and grows leftwards, so touch fractions and the thumb
+       offset must mirror too. Before, touch stayed LTR and the
+       thumb offset always moved right, pushing it out of the bar
+       as progress grew. */
+    val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+    fun fractionAt(x: Float, width: Int): Float {
+        if (width <= 0) return 0f
+        val f = (x / width).coerceIn(0f, 1f)
+        return if (isRtl) 1f - f else f
+    }
 
     Box(
         modifier = modifier
             .fillMaxWidth()
             .height(32.dp)
             .onSizeChanged { widthPx = it.width.coerceAtLeast(1) }
-            .pointerInput(Unit) {
+            .pointerInput(isRtl) {
                 detectTapGestures { offset ->
-                    val f = (offset.x / size.width).coerceIn(0f, 1f)
-                    latestOnSeek(f)
+                    latestOnSeek(fractionAt(offset.x, size.width))
                 }
             }
-            .pointerInput(Unit) {
+            .pointerInput(isRtl) {
                 detectHorizontalDragGestures(
                     onDragStart = { offset ->
-                        val f = (offset.x / size.width).coerceIn(0f, 1f)
+                        val f = fractionAt(offset.x, size.width)
                         scrub = f
                         latestOnScrub(f)
                     },
@@ -1027,7 +1051,7 @@ private fun LyricsSeekBar(
                     },
                     onHorizontalDrag = { change, _ ->
                         change.consume()
-                        val f = (change.position.x / size.width).coerceIn(0f, 1f)
+                        val f = fractionAt(change.position.x, size.width)
                         scrub = f
                         latestOnScrub(f)
                     }
@@ -1051,7 +1075,12 @@ private fun LyricsSeekBar(
         )
         Box(
             modifier = Modifier
-                .offset { IntOffset(((widthPx - thumbPx) * shown).roundToInt(), 0) }
+                .offset {
+                    /* Start-aligned thumb sits at the right edge in
+                       RTL, so progress moves it left (negative). */
+                    val dx = ((widthPx - thumbPx) * shown).roundToInt()
+                    IntOffset(if (isRtl) -dx else dx, 0)
+                }
                 .size(thumbSize)
                 .clip(CircleShape)
                 .background(Color.White)

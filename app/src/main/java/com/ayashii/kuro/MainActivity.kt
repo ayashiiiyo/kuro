@@ -99,6 +99,7 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import com.ayashii.kuro.data.model.Track
+import com.ayashii.kuro.data.update.UpdateCheckResult
 import com.ayashii.kuro.data.update.UpdateInfo
 import com.ayashii.kuro.data.update.UpdateManager
 import com.ayashii.kuro.ui.components.FullPlayerSheet
@@ -263,7 +264,7 @@ fun MainAppScreen(viewModel: MusicViewModel, onPageChanged: (Int) -> Unit = {}) 
     var savedUpdateUrl by rememberSaveable { mutableStateOf("") }
     var savedUpdateApkName by rememberSaveable { mutableStateOf("") }
     var savedUpdateApkSize by rememberSaveable { mutableStateOf(0L) }
-    val availableUpdate = if (savedUpdateVersion.isNotBlank()) {
+    val restoredUpdate = if (savedUpdateVersion.isNotBlank()) {
         remember(
             savedUpdateVersion, savedUpdateNotes, savedUpdateUrl,
             savedUpdateApkName, savedUpdateApkSize
@@ -277,6 +278,14 @@ fun MainAppScreen(viewModel: MusicViewModel, onPageChanged: (Int) -> Unit = {}) 
             )
         }
     } else null
+    /* A restored dialog is revalidated against the installed build and
+       its release-bound URL: after updating through another path, the
+       stale prompt must not offer the installed/older version again. */
+    val availableUpdate = remember(restoredUpdate) {
+        restoredUpdate?.takeIf {
+            UpdateManager.getInstance(context).isOfferableUpdate(it)
+        }
+    }
     var navSwipeOffsetX by remember { mutableFloatStateOf(0f) }
 
     /**
@@ -314,14 +323,22 @@ fun MainAppScreen(viewModel: MusicViewModel, onPageChanged: (Int) -> Unit = {}) 
            process alive for days, so gating on it meant reopening the app
            never rechecked. checkForUpdate itself throttles the network
            fetch and returns the cached result between checks. */
-        if (savedUpdateVersion.isBlank()) {
-            val update = UpdateManager.getInstance(context).checkForUpdate(force = false)
-            if (update != null) {
-                savedUpdateVersion = update.versionName
-                savedUpdateNotes = update.releaseNotes
-                savedUpdateUrl = update.downloadUrl
-                savedUpdateApkName = update.apkFileName
-                savedUpdateApkSize = update.apkSizeBytes ?: 0L
+        if (availableUpdate == null) {
+            /* Clear any stale restored prompt, then check afresh. A
+               failed automatic check stays silent; it is not shown as
+               "up to date" anywhere. */
+            savedUpdateVersion = ""
+            savedUpdateNotes = ""
+            savedUpdateUrl = ""
+            savedUpdateApkName = ""
+            savedUpdateApkSize = 0L
+            val result = UpdateManager.getInstance(context).checkForUpdate(force = false)
+            if (result is UpdateCheckResult.Available) {
+                savedUpdateVersion = result.update.versionName
+                savedUpdateNotes = result.update.releaseNotes
+                savedUpdateUrl = result.update.downloadUrl
+                savedUpdateApkName = result.update.apkFileName
+                savedUpdateApkSize = result.update.apkSizeBytes ?: 0L
             }
         }
     }
@@ -783,6 +800,9 @@ fun MainAppScreen(viewModel: MusicViewModel, onPageChanged: (Int) -> Unit = {}) 
                     UpdateManager.getInstance(context).startDownloadAndInstall(updateInfo)
                 },
                 onDismiss = {
+                    /* Later cancels the download and withdraws any
+                       install prompt, then records the dismissal. */
+                    UpdateManager.getInstance(context).cancelDownloadAndPrompt()
                     UpdateManager.getInstance(context).markUpdateDismissed(updateInfo.versionName)
                     savedUpdateVersion = ""
                     savedUpdateNotes = ""

@@ -63,7 +63,7 @@ fun String?.artworkUrl(bucket: ArtworkBucket): String? {
        defeating downsizing). Non-Google/ytimg URLs keep returning
        exactly as given. */
     val host = try {
-        java.net.URI(url).host?.lowercase()?.removeSuffix(".").orEmpty()
+        java.net.URI(url).host?.lowercase(java.util.Locale.ROOT)?.removeSuffix(".").orEmpty()
     } catch (_: Exception) {
         ""
     }

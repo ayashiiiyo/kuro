@@ -134,6 +134,10 @@
     <string name="search_explore_categories">Explore Categories</string>
     <string name="search_not_found">Song not found</string>
     <string name="search_not_found_sub">Try using different keywords or check your spelling.</string>
+    <string name="search_not_found_artists">Artist not found</string>
+    <string name="search_not_found_albums">Album not found</string>
+    <string name="search_not_found_playlists">Playlist not found</string>
+    <string name="search_not_found_videos">Video not found</string>
     <string name="search_results">Search Results</string>
     <string name="search_recents_title">Recents</string>
     <string name="search_clear_recents">Clear recent searches</string>
@@ -236,7 +240,7 @@ You</string>
     <string name="settings_theme_dark_desc">OLED black saves battery</string>
     <string name="settings_theme_light_desc">Clean monochrome white</string>
     <string name="settings_lyrics_fetch">Fetch Lyrics Automatically</string>
-    <string name="settings_lyrics_fetch_desc">Sends track title, artist and ID to LRCLIB and api.liriqo-alfarrizi.my.id to load lyrics. Turn off to stop sharing what you play.</string>
+    <string name="settings_lyrics_fetch_desc">Sends track title, artist and ID to Musixmatch, LRCLIB, api.liriqo-alfarrizi.my.id and YouTube to load lyrics; translation may send lyric lines to DeepL or Google Translate. Turn off to stop sharing what you play.</string>
     <string name="settings_lyrics_trans">Lyrics Translation</string>
     <string name="settings_lyrics_trans_desc">Automatically translate lyrics via DeepL</string>
     <string name="settings_lyrics_target_lang">Lyrics Translation Language</string>
@@ -250,6 +254,7 @@ You</string>
     <string name="settings_update_checking">Checking GitHub…</string>
     <string name="settings_update_latest">Kuro is up to date</string>
     <string name="settings_update_found">New version found: v%1$s</string>
+    <string name="settings_update_failed">Update check failed. Check your connection and try again.</string>
     <string name="settings_about_desc">Open source, zero ads &amp; ultra lightweight</string>
 
     <!-- Update Dialog -->

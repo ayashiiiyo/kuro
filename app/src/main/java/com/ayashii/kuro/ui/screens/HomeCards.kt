@@ -1,5 +1,7 @@
 package com.ayashii.kuro.ui.screens
 
+import com.ayashii.kuro.ui.icons.KuroIcons
+
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
@@ -45,17 +47,7 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.KeyboardArrowRight
-import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.animation.core.animateDpAsState
-import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.outlined.History
-import androidx.compose.material.icons.outlined.Mood
-import androidx.compose.material.icons.outlined.NewReleases
-import androidx.compose.material.icons.outlined.TrendingUp
 import com.ayashii.kuro.data.model.PlaylistBrowseDetails
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -239,7 +231,7 @@ internal fun SpeedDialGridPage(
                                         contentAlignment = Alignment.Center
                                     ) {
                                         Icon(
-                                            imageVector = Icons.Default.PlayArrow,
+                                            imageVector = KuroIcons.Play,
                                             contentDescription = "Playing",
                                             tint = PureWhite,
                                             modifier = Modifier.size(22.dp)
@@ -279,7 +271,7 @@ internal fun SpeedDialGridPage(
 
                             if (track.isCollection || track.isArtistProfile) {
                                 Icon(
-                                    imageVector = Icons.Default.KeyboardArrowRight,
+                                    imageVector = KuroIcons.ChevronRight,
                                     contentDescription = null,
                                     tint = colors.textMuted,
                                     modifier = Modifier
@@ -400,9 +392,9 @@ internal fun HomeExploreQuickRow(
             horizontalArrangement = Arrangement.spacedBy(KuroSpacing.sm)
         ) {
             val tiles = listOf(
-                Triple(Icons.Outlined.NewReleases, "New releases", "FEmusic_new_releases"),
-                Triple(Icons.Outlined.TrendingUp, "Charts", "FEmusic_charts"),
-                Triple(Icons.Outlined.Mood, "Moods & genres", "FEmusic_moods_and_genres")
+                Triple(KuroIcons.Sparkle, "New releases", "FEmusic_new_releases"),
+                Triple(KuroIcons.TrendingUp, "Charts", "FEmusic_charts"),
+                Triple(KuroIcons.Mood, "Moods & genres", "FEmusic_moods_and_genres")
             )
             val haptic = LocalHapticFeedback.current
             tiles.forEach { (icon, label, targetBrowseId) ->
@@ -556,7 +548,7 @@ fun YtmMusicCard(
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
-                        imageVector = Icons.Default.PlayArrow,
+                        imageVector = KuroIcons.Play,
                         contentDescription = "Play Mix",
                         tint = PureWhite,
                         modifier = Modifier.size(18.dp)
@@ -670,7 +662,7 @@ internal fun HomeCompactTrackRow(
             modifier = Modifier.size(KuroSpacing.huge)
         ) {
             Icon(
-                imageVector = Icons.Default.MoreVert,
+                imageVector = KuroIcons.MoreVert,
                 contentDescription = "Options",
                 tint = colors.textMuted,
                 modifier = Modifier.size(20.dp)

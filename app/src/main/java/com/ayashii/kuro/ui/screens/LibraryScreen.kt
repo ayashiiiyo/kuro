@@ -1,5 +1,7 @@
 package com.ayashii.kuro.ui.screens
 
+import com.ayashii.kuro.ui.icons.KuroIcons
+
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
@@ -40,22 +42,6 @@ import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.ArrowBack
-import androidx.compose.material.icons.filled.ChevronRight
-import androidx.compose.material.icons.filled.DeleteOutline
-import androidx.compose.material.icons.filled.KeyboardArrowDown
-import androidx.compose.material.icons.filled.MoreVert
-import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.PushPin
-import androidx.compose.material.icons.filled.Shuffle
-import androidx.compose.material.icons.filled.Sync
-import androidx.compose.material.icons.outlined.BookmarkBorder
-import androidx.compose.material.icons.outlined.Download
-import androidx.compose.material.icons.outlined.FavoriteBorder
-import androidx.compose.material.icons.outlined.GraphicEq
-import androidx.compose.material.icons.outlined.QueueMusic
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -323,7 +309,7 @@ fun LibraryScreen(
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Default.Sync,
+                                        imageVector = KuroIcons.Sync,
                                         contentDescription = "Sync YT Music",
                                         tint = colors.textPrimary,
                                         modifier = Modifier.size(14.dp)
@@ -412,7 +398,7 @@ fun LibraryScreen(
                                                 PinnedLibraryCard(
                                                     title = stringResource(R.string.tab_vibe),
                                                     subtitle = stringResource(R.string.vibe_subtitle),
-                                                    icon = Icons.Outlined.GraphicEq,
+                                                    icon = KuroIcons.GraphicEq,
                                                     isPinned = false,
                                                     onClick = { showVibe = true }
                                                 )
@@ -432,7 +418,7 @@ fun LibraryScreen(
                                                 PinnedLibraryCard(
                                                     title = stringResource(R.string.lib_tab_favorites),
                                                     subtitle = "${stringResource(R.string.lib_auto_playlist)} • ${stringResource(R.string.lib_songs_count, favorites.size)}",
-                                                    icon = Icons.Outlined.FavoriteBorder,
+                                                    icon = KuroIcons.Favorite,
                                                     isPinned = true,
                                                     onClick = {
                                                         coroutineScope.launch {
@@ -445,7 +431,7 @@ fun LibraryScreen(
                                                 PinnedLibraryCard(
                                                     title = stringResource(R.string.lib_tab_watch_later),
                                                     subtitle = stringResource(R.string.lib_watch_later_count, watchLaterTracks.size),
-                                                    icon = Icons.Outlined.BookmarkBorder,
+                                                    icon = KuroIcons.Bookmark,
                                                     isPinned = false,
                                                     onClick = {
                                                         coroutineScope.launch {
@@ -458,7 +444,7 @@ fun LibraryScreen(
                                                 PinnedLibraryCard(
                                                     title = stringResource(R.string.lib_tab_offline),
                                                     subtitle = stringResource(R.string.lib_offline_count, offlineTracks.size),
-                                                    icon = Icons.Outlined.Download,
+                                                    icon = KuroIcons.Download,
                                                     isPinned = false,
                                                     onClick = {
                                                         coroutineScope.launch {
@@ -505,7 +491,7 @@ fun LibraryScreen(
                                                         )
                                                         Spacer(modifier = Modifier.width(2.dp))
                                                         Icon(
-                                                            imageVector = Icons.Default.KeyboardArrowDown,
+                                                            imageVector = KuroIcons.ChevronDown,
                                                             contentDescription = null,
                                                             tint = colors.textMuted,
                                                             modifier = Modifier.size(14.dp)
@@ -535,7 +521,7 @@ fun LibraryScreen(
                                             ) {
                                                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                                     Icon(
-                                                        imageVector = Icons.Outlined.QueueMusic,
+                                                        imageVector = KuroIcons.Library,
                                                         contentDescription = null,
                                                         tint = colors.textSecondary,
                                                         modifier = Modifier.size(56.dp)
@@ -587,7 +573,7 @@ fun LibraryScreen(
                                             ) {
                                                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                                     Icon(
-                                                        imageVector = Icons.Outlined.QueueMusic,
+                                                        imageVector = KuroIcons.Library,
                                                         contentDescription = null,
                                                         tint = colors.textSecondary,
                                                         modifier = Modifier.size(52.dp)
@@ -704,7 +690,7 @@ fun LibraryScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Icon(
-                            imageVector = Icons.Default.Add,
+                            imageVector = KuroIcons.Add,
                             contentDescription = stringResource(R.string.lib_create_playlist),
                             tint = colors.background,
                             modifier = Modifier.size(20.dp)
@@ -750,7 +736,7 @@ fun LibraryScreen(
                     modifier = Modifier.size(48.dp)
                 ) {
                     Icon(
-                        imageVector = Icons.Default.ArrowBack,
+                        imageVector = KuroIcons.ArrowBack,
                         contentDescription = stringResource(R.string.tab_library),
                         tint = colors.textPrimary,
                         modifier = Modifier.size(24.dp)
@@ -1006,7 +992,7 @@ fun PlaylistCollageIcon(playlist: Playlist, size: Int = 50) {
             )
         } else {
             Icon(
-                imageVector = Icons.Outlined.QueueMusic,
+                imageVector = KuroIcons.Library,
                 contentDescription = null,
                 tint = colors.textPrimary,
                 modifier = Modifier.size((size * 0.5).dp)
@@ -1089,7 +1075,7 @@ fun PlaylistDetailView(
         ) {
             IconButton(onClick = onBack) {
                 Icon(
-                    imageVector = Icons.Default.ArrowBack,
+                    imageVector = KuroIcons.ArrowBack,
                     contentDescription = "Back",
                     tint = colors.textPrimary,
                     modifier = Modifier.size(24.dp)
@@ -1144,7 +1130,7 @@ fun PlaylistDetailView(
                                 shape = RoundedCornerShape(24.dp),
                                 modifier = Modifier.weight(1f)
                             ) {
-                                Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(20.dp))
+                                Icon(KuroIcons.Play, contentDescription = null, modifier = Modifier.size(20.dp))
                                 Spacer(modifier = Modifier.width(6.dp))
                                 Text(stringResource(R.string.lib_play_all), fontWeight = FontWeight.Bold)
                             }
@@ -1158,7 +1144,7 @@ fun PlaylistDetailView(
                                 shape = RoundedCornerShape(24.dp),
                                 modifier = Modifier.weight(1f)
                             ) {
-                                Icon(Icons.Default.Shuffle, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Icon(KuroIcons.Shuffle, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(modifier = Modifier.width(6.dp))
                                 Text(stringResource(R.string.lib_shuffle), fontWeight = FontWeight.SemiBold)
                             }
@@ -1258,7 +1244,7 @@ private fun PinnedLibraryCard(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 if (isPinned) {
                     Icon(
-                        imageVector = Icons.Default.PushPin,
+                        imageVector = KuroIcons.PushPin,
                         contentDescription = null,
                         tint = colors.textMuted,
                         modifier = Modifier.size(12.dp)
@@ -1275,7 +1261,7 @@ private fun PinnedLibraryCard(
             }
         }
         Icon(
-            imageVector = Icons.Default.ChevronRight,
+            imageVector = KuroIcons.ChevronRight,
             contentDescription = null,
             tint = colors.textMuted,
             modifier = Modifier.size(20.dp)
@@ -1323,7 +1309,7 @@ private fun LibraryPlaylistCard(
         Box {
             IconButton(onClick = { menuExpanded = true }) {
                 Icon(
-                    imageVector = Icons.Default.MoreVert,
+                    imageVector = KuroIcons.MoreVert,
                     contentDescription = stringResource(R.string.action_more),
                     tint = colors.textMuted,
                     modifier = Modifier.size(20.dp)
@@ -1337,7 +1323,7 @@ private fun LibraryPlaylistCard(
                     text = { Text(stringResource(R.string.lib_delete), color = colors.textPrimary) },
                     leadingIcon = {
                         Icon(
-                            imageVector = Icons.Default.DeleteOutline,
+                            imageVector = KuroIcons.Delete,
                             contentDescription = null,
                             tint = colors.textMuted
                         )

@@ -1,5 +1,7 @@
 package com.ayashii.kuro.ui.components
 
+import com.ayashii.kuro.ui.icons.KuroIcons
+
 import android.content.Context
 import android.content.Intent
 import androidx.activity.compose.BackHandler
@@ -26,15 +28,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.ArrowBack
-import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.MoreVert
-import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Shuffle
-import androidx.compose.material.icons.outlined.Download
-import androidx.compose.material.icons.outlined.LibraryAdd
-import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -196,7 +189,7 @@ fun PlaylistDetailSheet(
                     modifier = Modifier.size(48.dp)
                 ) {
                     Icon(
-                        imageVector = Icons.Default.ArrowBack,
+                        imageVector = KuroIcons.ArrowBack,
                         contentDescription = "Back",
                         tint = colors.textPrimary,
                         modifier = Modifier.size(24.dp)
@@ -219,7 +212,7 @@ fun PlaylistDetailSheet(
                     modifier = Modifier.size(40.dp)
                 ) {
                     Icon(
-                        imageVector = Icons.Outlined.Share,
+                        imageVector = KuroIcons.Share,
                         contentDescription = "Share",
                         tint = colors.textPrimary,
                         modifier = Modifier.size(20.dp)
@@ -333,7 +326,7 @@ fun PlaylistDetailSheet(
                                 contentAlignment = Alignment.Center
                             ) {
                                 Icon(
-                                    imageVector = if (isBatchDownloading) Icons.Default.Check else Icons.Outlined.Download,
+                                    imageVector = if (isBatchDownloading) KuroIcons.Check else KuroIcons.Download,
                                     contentDescription = "Download Mix",
                                     tint = colors.textPrimary,
                                     modifier = Modifier.size(20.dp)
@@ -354,7 +347,7 @@ fun PlaylistDetailSheet(
                                 contentAlignment = Alignment.Center
                             ) {
                                 Icon(
-                                    imageVector = if (isSavedToLibrary) Icons.Default.Check else Icons.Outlined.LibraryAdd,
+                                    imageVector = if (isSavedToLibrary) KuroIcons.Check else KuroIcons.LibraryAdd,
                                     contentDescription = "Save to Library",
                                     tint = if (isSavedToLibrary) colors.background else colors.textPrimary,
                                     modifier = Modifier.size(20.dp)
@@ -376,7 +369,7 @@ fun PlaylistDetailSheet(
                                 contentAlignment = Alignment.Center
                             ) {
                                 Icon(
-                                    imageVector = Icons.Default.PlayArrow,
+                                    imageVector = KuroIcons.Play,
                                     contentDescription = "Play",
                                     tint = colors.background,
                                     modifier = Modifier.size(34.dp)
@@ -400,7 +393,7 @@ fun PlaylistDetailSheet(
                                 contentAlignment = Alignment.Center
                             ) {
                                 Icon(
-                                    imageVector = Icons.Default.Shuffle,
+                                    imageVector = KuroIcons.Shuffle,
                                     contentDescription = "Shuffle",
                                     tint = colors.textPrimary,
                                     modifier = Modifier.size(20.dp)
@@ -417,7 +410,7 @@ fun PlaylistDetailSheet(
                                 contentAlignment = Alignment.Center
                             ) {
                                 Icon(
-                                    imageVector = Icons.Outlined.Share,
+                                    imageVector = KuroIcons.Share,
                                     contentDescription = "Share",
                                     tint = colors.textPrimary,
                                     modifier = Modifier.size(19.dp)
@@ -548,7 +541,7 @@ fun PlaylistDetailSheet(
                                 modifier = Modifier.size(34.dp)
                             ) {
                                 Icon(
-                                    imageVector = Icons.Default.MoreVert,
+                                    imageVector = KuroIcons.MoreVert,
                                     contentDescription = "Options",
                                     tint = colors.textMuted,
                                     modifier = Modifier.size(18.dp)

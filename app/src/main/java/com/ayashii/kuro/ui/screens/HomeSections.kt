@@ -1,5 +1,7 @@
 package com.ayashii.kuro.ui.screens
 
+import com.ayashii.kuro.ui.icons.KuroIcons
+
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
@@ -44,17 +46,7 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.KeyboardArrowRight
-import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.animation.core.animateDpAsState
-import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.outlined.History
-import androidx.compose.material.icons.outlined.Mood
-import androidx.compose.material.icons.outlined.NewReleases
-import androidx.compose.material.icons.outlined.TrendingUp
 import com.ayashii.kuro.data.model.PlaylistBrowseDetails
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -599,7 +591,7 @@ private fun SpeedDialSectionHeader(
             modifier = Modifier.weight(1f)
         )
         Icon(
-            imageVector = Icons.Default.KeyboardArrowRight,
+            imageVector = KuroIcons.ChevronRight,
             contentDescription = "Open section",
             tint = colors.textMuted,
             modifier = Modifier.size(22.dp)
@@ -693,7 +685,7 @@ private fun HomeSectionHeader(
         } else if (showChevron) {
             IconButton(onClick = onActionClick, modifier = Modifier.size(KuroSpacing.huge)) {
                 Icon(
-                    imageVector = Icons.Default.KeyboardArrowRight,
+                    imageVector = KuroIcons.ChevronRight,
                     contentDescription = "Open section",
                     tint = colors.textMuted,
                     modifier = Modifier.size(22.dp)
