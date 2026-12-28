@@ -257,23 +257,25 @@ fun TrackOptionsBottomSheet(
             /* A failed download shows its concrete reason instead of reverting to
                a neutral "Download Offline" label; tapping it opens the quality
                picker again so a retry is one gesture away. */
+            val downloadErrorText = downloadError
+            val downloadProgress = activeProgress
             TrackOptionItem(
                 icon = when {
-                    downloadError != null -> KuroIcons.Error
+                    downloadErrorText != null -> KuroIcons.Error
                     isOffline -> KuroIcons.DownloadDone
                     else -> KuroIcons.Download
                 },
                 title = when {
-                    downloadError != null -> stringResource(
+                    downloadErrorText != null -> stringResource(
                         R.string.player_download_failed_short,
-                        downloadError
+                        downloadErrorText
                     )
-                    activeProgress != null -> stringResource(R.string.player_downloading_percent, (activeProgress * 100).toInt())
+                    downloadProgress != null -> stringResource(R.string.player_downloading_percent, (downloadProgress * 100).toInt())
                     isOffline -> stringResource(R.string.player_remove_offline)
                     else -> stringResource(R.string.player_download_offline)
                 },
                 iconTint = when {
-                    downloadError != null -> colors.error
+                    downloadErrorText != null -> colors.error
                     isOffline -> colors.accent
                     else -> colors.textPrimary
                 },
