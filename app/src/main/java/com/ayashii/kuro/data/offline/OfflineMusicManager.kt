@@ -1936,7 +1936,7 @@ class DownloadForegroundService : Service() {
             OfflineMusicManager.getInstance(this).downloadProgress.value.size
         }.getOrDefault(0)
         val openAppIntent = Intent(this, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP
+            this.flags = Intent.FLAG_ACTIVITY_SINGLE_TOP
         }
         val notification = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification)

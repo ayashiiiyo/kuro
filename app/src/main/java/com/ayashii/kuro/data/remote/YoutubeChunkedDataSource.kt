@@ -168,9 +168,9 @@ class YoutubeChunkedDataSource(
             upstream.open(chunkSpec)
         } catch (e: HttpDataSource.InvalidResponseCodeException) {
             if (e.responseCode == 416) {
-                /* A 416 response may carry Content-Range: bytes
-                   */total; learn the total from it so even the
-                   first chunk after a seek can be discriminated. */
+                // A 416 response may carry the total in Content-Range;
+                // learn it so even the first chunk after a seek can
+                // be discriminated.
                 val totalFrom416 = documentSizeFrom416Headers(e.responseHeaders)
                 if (totalFrom416 != C.LENGTH_UNSET.toLong()) {
                     documentSize = totalFrom416
@@ -311,8 +311,8 @@ class YoutubeChunkedDataSource(
         /* Same size yt-dlp uses for its documented throttling bypass.*/
         const val DEFAULT_CHUNK_LENGTH = 10L * 1024L * 1024L
         private val CONTENT_RANGE_START =
-            Regex("bytes\s+(\d+)-\d+/", RegexOption.IGNORE_CASE)
+            Regex("bytes\\s+(\\d+)-\\d+/", RegexOption.IGNORE_CASE)
         private val CONTENT_RANGE_TOTAL_ONLY =
-            Regex("bytes\s+\*/(\d+)", RegexOption.IGNORE_CASE)
+            Regex("bytes\\s+\\*/(\\d+)", RegexOption.IGNORE_CASE)
     }
 }
