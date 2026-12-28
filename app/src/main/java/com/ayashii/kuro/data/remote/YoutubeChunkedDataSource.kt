@@ -171,7 +171,7 @@ class YoutubeChunkedDataSource(
                 // A 416 response may carry the total in Content-Range;
                 // learn it so even the first chunk after a seek can
                 // be discriminated.
-                val totalFrom416 = documentSizeFrom416Headers(e.responseHeaders)
+                val totalFrom416 = documentSizeFrom416Headers(upstream.responseHeaders)
                 if (totalFrom416 != C.LENGTH_UNSET.toLong()) {
                     documentSize = totalFrom416
                 }
