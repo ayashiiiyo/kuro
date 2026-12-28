@@ -8,6 +8,7 @@ import com.ayashii.kuro.widget.sanitizedPersistedTrackUrl
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.util.Locale
 
 data class UiSnapshot(
     val lastPage: Int = 0,
@@ -68,9 +69,9 @@ object UiStateCache {
     private var nextSaveSeq: Long = 0L
     private var lastWrittenSeq: Long = 0L
     /* Bumped when the snapshot is cleared (logout / account switch) or
-       re-bound to a new account on login. Saves captured under an older
-       epoch are dropped instead of writing the previous account's
-       personalized home back to disk after the delete/re-tag. */
+       checked against a new account on login. Saves captured under an
+       older epoch are dropped instead of writing the previous account's
+       personalized home back to disk after the delete. */
     @Volatile
     private var epoch: Long = 0L
 
@@ -88,13 +89,16 @@ object UiStateCache {
         }
     }
 
-    /* Login from an anonymous session keeps the cached home; durably
-       re-tag an anonymous snapshot to the current account (without
-       clearing it) so a later switch -- even one interrupted by process
-       death -- drops it as that account's data. A snapshot tagged with
-       a different account, or a legacy untagged one that cannot be
-       attributed, is deleted instead. Pending saves from before the
-       login are invalidated via the epoch bump. */
+    /* On login, only a snapshot already tagged with this exact account
+       survives. An empty accountFp is never re-tagged to the account
+       signing in: empty means "anonymous" but also "fingerprint capture
+       failed while a previous account was signed in", and the two cannot
+       be told apart, so inheriting it could hand the previous session's
+       personalized home to the next account and then bless it as theirs.
+       It is deleted instead; the home simply refetches. A snapshot
+       tagged with a different account, or a legacy untagged one, is
+       likewise deleted. Pending saves from before the login are
+       invalidated via the epoch bump. */
     fun bindSnapshotToCurrentAccount(context: Context) {
         val currentFingerprint = currentAccountFingerprint() ?: return
         synchronized(saveLock) {
@@ -109,22 +113,8 @@ object UiStateCache {
                 val storedFingerprint = root?.let {
                     if (it.has("accountFp")) it.optString("accountFp", "") else null
                 }
-                when {
-                    root == null || storedFingerprint == null ->
-                        file.delete()
-                    storedFingerprint == currentFingerprint -> Unit
-                    storedFingerprint.isEmpty() -> {
-                        root?.put("accountFp", currentFingerprint)
-                        if (root != null) {
-                            /* Reviewer B3 L2: this re-tag rewrites the
-                               stored JSON verbatim, so strip any legacy
-                               signed googlevideo track URL first instead
-                               of re-persisting it. */
-                            sanitizeSnapshotTrackUrls(root)
-                            writeSnapshotFile(context, root.toString())
-                        }
-                    }
-                    else -> file.delete()
+                if (storedFingerprint != currentFingerprint) {
+                    file.delete()
                 }
             }
         }
@@ -247,6 +237,17 @@ object UiStateCache {
             synchronized(this) {
                 if (saveEpoch != epoch) return@runCatching
                 if (saveSeq <= lastWrittenSeq) return@runCatching
+                /* Recheck attribution at write time, under the same file
+                   lock clearSnapshot deletes under: a snapshot captured
+                   for a session that has since logged out or switched
+                   (or captured with an empty fingerprint while an
+                   account is in fact signed in) must not land on disk
+                   after the clear, where a later load could inherit it. */
+                if (snapshot.accountFingerprint.orEmpty() !=
+                    currentAccountFingerprint().orEmpty()
+                ) {
+                    return@runCatching
+                }
                 writeSnapshotFile(context, root.toString())
                 lastWrittenSeq = saveSeq
             }
@@ -275,45 +276,46 @@ object UiStateCache {
                     file.delete()
                     return null
                 }
-                /* Account binding (finding 28): a snapshot tagged with
-                   another account -- e.g. a switch interrupted by
-                   process death before the clear ran -- or a legacy
-                   untagged one is dropped, never shown. An anonymous
-                   snapshot carries into the first login and is
-                   re-tagged to that account here. */
+                /* Account binding (finding 28): a snapshot is shown only
+                   when its tag exactly matches the current session --
+                   the same account fingerprint, or empty while genuinely
+                   signed out. Anything else is dropped, never shown and
+                   never re-tagged: another account's snapshot (e.g. a
+                   switch interrupted by process death before the clear
+                   ran), a legacy untagged one, and an empty-tagged one
+                   while an account is signed in (empty can mean the
+                   fingerprint capture failed for a previous account, so
+                   it must not be inherited by, or blessed as, this one). */
                 val currentFingerprint = currentAccountFingerprint()
                 val storedFingerprint =
                     if (root.has("accountFp")) root.optString("accountFp", "") else null
-                val attributable = when {
-                    storedFingerprint == null -> false
-                    storedFingerprint.isEmpty() -> true
-                    else -> storedFingerprint == currentFingerprint
-                }
+                val attributable = storedFingerprint != null &&
+                    storedFingerprint == currentFingerprint.orEmpty()
                 if (!attributable) {
                     file.delete()
                     return null
-                }
-                if (storedFingerprint != currentFingerprint.orEmpty()) {
-                    runCatching {
-                        root.put("accountFp", currentFingerprint.orEmpty())
-                        /* Reviewer B3 L2: this re-tag rewrites the
-                           stored JSON verbatim, so strip any legacy
-                           signed googlevideo track URL first instead
-                           of re-persisting it. */
-                        sanitizeSnapshotTrackUrls(root)
-                        writeSnapshotFile(context, root.toString())
-                    }
                 }
                 val secArr = root.optJSONArray("homeSections") ?: JSONArray()
                 val sections = ArrayList<HomeSection>(
                     minOf(secArr.length(), MAX_SECTIONS)
                 )
-                for (i in 0 until minOf(secArr.length(), MAX_SECTIONS)) {
+                /* Duplicate sections/tracks from a corrupt snapshot
+                   crash keyed LazyColumns on every cold start; first
+                   copy wins, matching the ViewModel's own
+                   layout+title section dedupe. Scan past the cap so
+                   dropped duplicates do not shrink the snapshot. */
+                val seenSections = HashSet<String>()
+                for (i in 0 until secArr.length()) {
+                    if (sections.size >= MAX_SECTIONS) break
                     val obj = secArr.optJSONObject(i) ?: continue
                     val layoutName = obj.optString("layoutType", "")
                     val layoutType = runCatching {
                         com.ayashii.kuro.data.model.HomeSectionType.valueOf(layoutName)
                     }.getOrDefault(com.ayashii.kuro.data.model.HomeSectionType.SQUARE_CAROUSEL)
+                    val sectionKey = layoutType.name + "\u0000" +
+                        obj.optString("title", "").take(MAX_TEXT_LENGTH)
+                            .trim().lowercase(Locale.ROOT)
+                    if (!seenSections.add(sectionKey)) continue
                     sections.add(
                         HomeSection(
                             title = obj.optString("title", "").take(MAX_TEXT_LENGTH),
@@ -336,7 +338,11 @@ object UiStateCache {
                     trendingTracks = jsonToTracks(
                         root.optJSONArray("trendingTracks"), MAX_TRENDING
                     ),
-                    savedAtMs = root.optLong("savedAtMs", 0L),
+                    /* A future timestamp (clock rollback / corrupt
+                       value) reads as stale, not fresh until the
+                       clock catches up. */
+                    savedAtMs = root.optLong("savedAtMs", 0L)
+                        .takeIf { it in 1..System.currentTimeMillis() } ?: 0L,
                     accountFingerprint = currentFingerprint
                 )
             }
@@ -381,35 +387,10 @@ object UiStateCache {
         com.ayashii.kuro.data.auth.AuthManager.getInstance().currentAccountFingerprint()
     }.getOrNull()
 
-    /* Reviewer B3 L2: sanitize the url field of every track entry in a
-       stored snapshot that is about to be rewritten verbatim (account
-       re-tag), mirroring jsonToTracks/tracksToJson. Non-object entries
-       are left untouched rather than dropped, since this only edits
-       the copy being re-persisted. */
-    private fun sanitizeSnapshotTrackUrls(root: JSONObject) {
-        fun sanitizeArray(arr: JSONArray?) {
-            if (arr == null) return
-            for (i in 0 until arr.length()) {
-                val obj = arr.optJSONObject(i) ?: continue
-                obj.put(
-                    "url",
-                    sanitizedPersistedTrackUrl(
-                        obj.optString("url"),
-                        obj.optString("id").take(MAX_ID_LENGTH)
-                    ).take(MAX_URL_LENGTH)
-                )
-            }
-        }
-        sanitizeArray(root.optJSONArray("trendingTracks"))
-        val secArr = root.optJSONArray("homeSections") ?: return
-        for (i in 0 until secArr.length()) {
-            sanitizeArray(secArr.optJSONObject(i)?.optJSONArray("tracks"))
-        }
-    }
-
     private fun tracksToJson(tracks: List<Track>): JSONArray {
         val arr = JSONArray()
-        for (t in tracks) {
+        for (t in tracks.filter { it.id.isNotBlank() && it.id != "null" }
+            .distinctBy { it.id }) {
             arr.put(JSONObject().apply {
                 put("id", t.id.take(MAX_ID_LENGTH))
                 /* Reviewer B3 L2: never write a signed googlevideo
@@ -432,11 +413,19 @@ object UiStateCache {
 
     private fun jsonToTracks(arr: JSONArray?, maxTracks: Int): List<Track> {
         if (arr == null) return emptyList()
-        val count = minOf(arr.length(), maxTracks)
-        val list = ArrayList<Track>(count)
-        for (i in 0 until count) {
+        val list = ArrayList<Track>(minOf(arr.length(), maxTracks))
+        val seenIds = HashSet<String>()
+        for (i in 0 until arr.length()) {
+            if (list.size >= maxTracks) break
             val obj = arr.optJSONObject(i) ?: continue
             val trackId = obj.optString("id").take(MAX_ID_LENGTH)
+            /* Blank/"null" (JSON null coerced) and duplicate ids
+               crash keyed LazyColumns; first copy wins. */
+            if (trackId.isBlank() || trackId == "null" ||
+                !seenIds.add(trackId)
+            ) {
+                continue
+            }
             list.add(
                 Track(
                     id = trackId,

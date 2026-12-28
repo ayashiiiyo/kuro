@@ -88,6 +88,7 @@ import com.ayashii.kuro.widget.updateKuroWidgetProgress
 import com.ayashii.kuro.widget.updateKuroWidgets
 import com.google.common.util.concurrent.ListenableFuture
 import com.google.common.util.concurrent.SettableFuture
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -95,6 +96,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -451,6 +453,18 @@ class PlaybackService : MediaSessionService() {
        into a resurrected previous-account queue. */
     private val queuePersistLock = Any()
     private var servicePlayJob: Job? = null
+    /* Batch 2 playback intent: an explicit pause/stop/clear from any
+       controller must win over async work that started earlier
+       (stream resolve, radio fetch, error fallback). Main-thread
+       only, like the player callbacks that read it. */
+    private var userPauseIntent = false
+    private var playRequestGeneration = 0L
+    /* Generation whose item is actually loaded in Exo. ENDED/error
+       for any other generation is stale (skip target resolving,
+       duplicate ids, replay) and must not advance or be blamed. */
+    private var loadedGeneration = -1L
+    private var exoPlayerRef: ExoPlayer? = null
+    private var playbackSuccessJob: Job? = null
     private var lastFallbackTriedTrackId: String? = null
     private var lastRequestedPlayTrackId: String? = null
     private val radioAppendLock = Any()
@@ -698,12 +712,16 @@ class PlaybackService : MediaSessionService() {
             .setWakeMode(C.WAKE_MODE_NETWORK)
             .build()
 
+        exoPlayerRef = exoPlayer
         exoPlayer.addListener(object : Player.Listener {
             override fun onPlayerError(error: PlaybackException) {
                 /* Run-3 #37: never log the throwable or its message;
                    Media3 data-source causes embed the signed stream
                    URI. The numeric error code is enough to triage. */
                 Log.e(TAG, "ExoPlayer error code=${error.errorCode}")
+                if (loadedGeneration != playRequestGeneration) return
+                playbackSuccessJob?.cancel()
+                playbackSuccessJob = null
                 val current = PlayerQueueManager.currentTrack.value
                 /* Only drop the cached stream URL when the URL itself is unusable*/
                 /* (HTTP 403/404/410, expired source). Transient network I/O errors*/
@@ -726,8 +744,19 @@ class PlaybackService : MediaSessionService() {
                         it.startsWith("file://") || it.startsWith("content://")
                     } == true
                     if (current != null && diedNearEnd) {
-                        /* The stream broke in the last seconds: just go to the next song.*/
-                        advanceToNextTrack(userInitiated = false)
+                        /* The stream broke in the last seconds: go to
+                           the next song, but count it. Uncounted, a
+                           queue of streams dying near the end looped
+                           forever without ever notifying stalled. */
+                        val failureCount = PlayerQueueManager.recordPlaybackFailure()
+                        if (failureCount < 5) {
+                            advanceToNextTrack(
+                                userInitiated = false,
+                                isErrorRecovery = true
+                            )
+                        } else {
+                            notifyPlaybackStalled()
+                        }
                         return@launch
                     }
                     if (current != null &&
@@ -757,7 +786,9 @@ class PlaybackService : MediaSessionService() {
                                 .build()
                             exoPlayer.setMediaItem(item, resumePositionMs)
                             exoPlayer.prepare()
-                            exoPlayer.playWhenReady = true
+                            /* Batch 2: a pause pressed while the
+                               fallback resolved stays paused. */
+                            exoPlayer.playWhenReady = !userPauseIntent
                             syncNotificationAndWidgets()
                             return@launch
                         }
@@ -780,14 +811,45 @@ class PlaybackService : MediaSessionService() {
 
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (playbackState == Player.STATE_READY) {
-                    PlayerQueueManager.recordPlaybackSuccess()
+                    /* Batch 2: READY alone is not success. A stream
+                       that reaches READY then errors seconds later
+                       used to reset the failure counter every time,
+                       so the 5-failure bound never tripped. Only
+                       sustained playing progress resets it. */
+                    val readyMediaId = exoPlayer.currentMediaItem?.mediaId
+                    val readyPositionMs = exoPlayer.currentPosition
+                    playbackSuccessJob?.cancel()
+                    playbackSuccessJob = serviceScope.launch {
+                        delay(5_000L)
+                        val stillSameItem =
+                            exoPlayer.currentMediaItem?.mediaId == readyMediaId
+                        val progressed =
+                            exoPlayer.currentPosition - readyPositionMs >= 4_000L
+                        if (stillSameItem && exoPlayer.isPlaying && progressed) {
+                            PlayerQueueManager.recordPlaybackSuccess()
+                        }
+                    }
                     syncNotificationAndWidgets()
                 } else if (playbackState == Player.STATE_ENDED) {
                     val current = PlayerQueueManager.currentTrack.value
+                    /* Batch 2 double-advance guard: a manual skip
+                       near the end moves the queue to the target
+                       while the old item is still loaded/resolving.
+                       The old item reaching ENDED must not advance
+                       again past the skip target, nor record the
+                       target as played. Only the item that is still
+                       the queue current may end the track. */
+                    val endedMediaId = exoPlayer.currentMediaItem?.mediaId
+                    if (current == null || endedMediaId != current.id ||
+                        loadedGeneration != playRequestGeneration
+                    ) {
+                        return
+                    }
                     if (current != null) {
                         HistoryStore.getInstance(this@PlaybackService).recordTrackPlayed(current)
                     }
                     if (PlayerQueueManager.consumeSleepTimerEndOfTrack()) {
+                        userPauseIntent = true
                         exoPlayer.pause()
                         syncNotificationAndWidgets()
                         updatePauseTimeout(exoPlayer)
@@ -809,6 +871,17 @@ class PlaybackService : MediaSessionService() {
             }
 
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                /* Batch 2: repeat-one never reaches STATE_ENDED (the
+                   player loops internally), so the end-of-track
+                   sleep timer is consumed on the repeat transition
+                   instead of letting the track loop all night. */
+                if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT &&
+                    PlayerQueueManager.consumeSleepTimerEndOfTrack()
+                ) {
+                    userPauseIntent = true
+                    exoPlayer.pause()
+                    updatePauseTimeout(exoPlayer)
+                }
                 syncNotificationAndWidgets()
             }
 
@@ -832,9 +905,75 @@ class PlaybackService : MediaSessionService() {
         })
 
         val forwardingPlayer = object : androidx.media3.common.ForwardingPlayer(exoPlayer) {
+            /* Batch 2: explicit transport intent from any controller
+               (UI, notification, Bluetooth, Android Auto) is recorded
+               so async resolve/radio/fallback completions cannot
+               resurrect playback against it. */
+            override fun pause() {
+                userPauseIntent = true
+                playRequestGeneration += 1
+                super.pause()
+            }
+
+            override fun stop() {
+                userPauseIntent = true
+                playRequestGeneration += 1
+                servicePlayJob?.cancel()
+                super.stop()
+            }
+
+            override fun clearMediaItems() {
+                userPauseIntent = true
+                playRequestGeneration += 1
+                servicePlayJob?.cancel()
+                super.clearMediaItems()
+            }
+
+            override fun setPlayWhenReady(playWhenReady: Boolean) {
+                if (playWhenReady) {
+                    userPauseIntent = false
+                } else {
+                    userPauseIntent = true
+                    playRequestGeneration += 1
+                }
+                super.setPlayWhenReady(playWhenReady)
+            }
+
+            /* Batch 2: repeat/shuffle belong to the queue, not the
+               single loaded MediaItem. Translating external
+               controller writes here stops Android Auto/headunit
+               REPEAT_ALL from looping one item forever while the
+               queue/UI keep showing the old mode. */
+            override fun setRepeatMode(repeatMode: Int) {
+                PlayerQueueManager.setRepeatMode(repeatMode)
+                syncExoRepeatMode()
+            }
+
+            override fun getRepeatMode(): Int =
+                PlayerQueueManager.repeatMode.value
+
+            override fun setShuffleModeEnabled(shuffleModeEnabled: Boolean) {
+                PlayerQueueManager.setShuffle(shuffleModeEnabled)
+                super.setShuffleModeEnabled(false)
+            }
+
+            override fun getShuffleModeEnabled(): Boolean =
+                PlayerQueueManager.isShuffle.value
+
             override fun play() {
+                userPauseIntent = false
                 if (mediaItemCount == 0) {
                     restoreLastSessionAndPlay()
+                    return
+                }
+                /* Loaded item is not the queue current (pause during
+                   resolve cancelled the target): resolve current
+                   instead of replaying the stale item. */
+                if (loadedGeneration != playRequestGeneration ||
+                    PlayerQueueManager.currentTrack.value?.id !=
+                    currentMediaItem?.mediaId
+                ) {
+                    requestPlayCurrent()
                     return
                 }
                 if (playbackState == Player.STATE_IDLE) {
@@ -877,6 +1016,7 @@ class PlaybackService : MediaSessionService() {
             override fun hasPreviousMediaItem(): Boolean = true
 
             override fun seekToNext() {
+                PlayerQueueManager.resetErrorCount()
                 advanceToNextTrack(userInitiated = true)
             }
 
@@ -885,6 +1025,7 @@ class PlaybackService : MediaSessionService() {
             }
 
             override fun seekToPrevious() {
+                PlayerQueueManager.resetErrorCount()
                 handlePreviousOrRestart()
             }
 
@@ -894,6 +1035,20 @@ class PlaybackService : MediaSessionService() {
         }
 
         player = forwardingPlayer
+
+        /* Batch 2: minute sleep timer is owned by PlayerQueueManager
+           (survives ViewModel clearing on recents swipe); the
+           service supplies the real playing state and pause. */
+        PlayerQueueManager.setSleepTimerHooks(
+            isPlaying = { player?.playWhenReady == true },
+            onExpired = {
+                serviceScope.launch {
+                    userPauseIntent = true
+                    player?.pause()
+                    syncNotificationAndWidgets()
+                }
+            }
+        )
 
         val openAppIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP
@@ -1047,12 +1202,7 @@ class PlaybackService : MediaSessionService() {
                         }
                         CUSTOM_ACTION_REPEAT -> {
                             PlayerQueueManager.toggleRepeat()
-                            val nextRepeat = PlayerQueueManager.repeatMode.value
-                            player?.repeatMode = if (nextRepeat == Player.REPEAT_MODE_ONE) {
-                                Player.REPEAT_MODE_ONE
-                            } else {
-                                Player.REPEAT_MODE_OFF
-                            }
+                            syncExoRepeatMode()
                             updateNotificationCustomLayout()
                             syncNotificationAndWidgets()
                         }
@@ -1064,12 +1214,17 @@ class PlaybackService : MediaSessionService() {
         updateNotificationCustomLayout()
 
         serviceScope.launch {
-            try {
-                PlayerQueueManager.repeatMode.collect {
+            PlayerQueueManager.repeatMode.collect {
+                runCatching {
+                    syncExoRepeatMode()
+                    scheduleQueuePersist()
                     updateNotificationCustomLayout()
                 }
-            } catch (e: Exception) {
-                Log.e(TAG, "repeatMode collector failed: ${e.message}")
+            }
+        }
+        serviceScope.launch {
+            PlayerQueueManager.sleepTimerEndOfTrackState.collect {
+                runCatching { syncExoRepeatMode() }
             }
         }
         serviceScope.launch {
@@ -1082,12 +1237,16 @@ class PlaybackService : MediaSessionService() {
             }
         }
         serviceScope.launch {
-            try {
-                PlayerQueueManager.queueState.collect {
-                    scheduleQueuePersist()
-                }
-            } catch (e: Exception) {
-                Log.e(TAG, "queueState collector failed: ${e.message}")
+            /* Persist on index/mode changes too, not only queue
+               list changes: auto-advance and toggles emit no new
+               queue, so a process kill restored stale state. */
+            combine(
+                PlayerQueueManager.queueState,
+                PlayerQueueManager.currentIndex,
+                PlayerQueueManager.repeatMode,
+                PlayerQueueManager.isShuffle
+            ) { _, _, _, _ -> Unit }.collect {
+                runCatching { scheduleQueuePersist() }
             }
         }
         /* Logout / account switch must stop playback and drop the queue even
@@ -1575,6 +1734,77 @@ class PlaybackService : MediaSessionService() {
             .build()
     }
 
+    private fun isWorkInFlight(): Boolean =
+        servicePlayJob?.isActive == true ||
+            restoringSessionGuard.get() ||
+            pendingPlayCurrentRequest
+
+    /* Nothing a started/foreground service needs to stay alive for:
+       no item loaded (or an idle, not-playing player) and no
+       resolve/restore still running. A paused loaded item is NOT
+       nothing -- its session/notification survive the pause
+       timeout detached, as before. */
+    private fun hasNothingToProtect(activePlayer: Player?): Boolean =
+        !isWorkInFlight() &&
+            (activePlayer == null ||
+                activePlayer.mediaItemCount == 0 ||
+                (activePlayer.playbackState == Player.STATE_IDLE &&
+                    !activePlayer.playWhenReady))
+
+    /* Batch 4: pay the startForegroundService debt immediately.
+       The service is exported, so any app can start it with
+       startForegroundService() and an arbitrary action; the
+       framework then requires startForeground() within a few
+       seconds and stopSelf() does NOT discharge that debt
+       (Android 12+ kills the process with
+       ForegroundServiceDidNotStartInTimeException). The start
+       intent itself is never executed (no verifiable sender), so
+       the only safe answer is a placeholder foreground
+       notification on the media notification's id/channel:
+       Media3 replaces it as soon as playback is ongoing, and the
+       pause timeout below detaches it (paused item) or removes
+       it and stops the service (nothing to protect). A plain
+       startService() from our own UI takes the same path -- it
+       is indistinguishable from a forged foreground start -- so
+       the placeholder can briefly stand in for the media
+       notification while a track resolves. */
+    private fun enterForegroundPlaceholder() {
+        val title = PlayerQueueManager.currentTrack.value?.title
+            ?.takeIf { it.isNotBlank() }
+            ?: getString(R.string.app_name)
+        val openAppIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP
+            putExtra(MainActivity.EXTRA_EXPAND_PLAYER, true)
+        }
+        val notification = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle(title)
+            .setContentIntent(
+                PendingIntent.getActivity(
+                    this,
+                    1,
+                    openAppIntent,
+                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                )
+            )
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .build()
+        /* A background startService() with no foreground debt can
+           be refused foreground promotion on Android 12+; that
+           refusal must not crash a service that was only bound /
+           started in the background. When a real
+           startForegroundService debt exists and promotion is
+           refused, the framework kills the process either way. */
+        runCatching { startForeground(NOTIFICATION_ID, notification) }
+            .onSuccess { foregroundNotificationDetached = false }
+            .onFailure {
+                Log.w(TAG, "Unable to enter foreground: ${it.javaClass.simpleName}")
+            }
+    }
+
+    @OptIn(UnstableApi::class)
     private fun updatePauseTimeout(targetPlayer: Player) {
         val isPausedOrEnded = !targetPlayer.playWhenReady ||
             targetPlayer.playbackState == Player.STATE_ENDED ||
@@ -1583,13 +1813,59 @@ class PlaybackService : MediaSessionService() {
             if (pauseTimeoutJob == null) {
                 val job = serviceScope.launch {
                     delay(PAUSE_TIMEOUT_MS)
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                        stopForeground(STOP_FOREGROUND_DETACH)
-                    } else {
-                        @Suppress("DEPRECATION")
-                        stopForeground(false)
+                    if (pauseTimeoutJob === coroutineContext[Job]) {
+                        pauseTimeoutJob = null
                     }
-                    foregroundNotificationDetached = true
+                    val activePlayer = player
+                    val playbackOngoing = activePlayer != null &&
+                        activePlayer.mediaItemCount > 0 &&
+                        activePlayer.playWhenReady &&
+                        (activePlayer.playbackState == Player.STATE_BUFFERING ||
+                            activePlayer.playbackState == Player.STATE_READY)
+                    if (playbackOngoing) {
+                        foregroundNotificationDetached = false
+                        return@launch
+                    }
+                    /* A resolve/restore that outlived the timeout
+                       keeps its foreground protection; re-arm
+                       instead of detaching under it. */
+                    if (isWorkInFlight()) {
+                        activePlayer?.let { updatePauseTimeout(it) }
+                        return@launch
+                    }
+                    if (hasNothingToProtect(activePlayer)) {
+                        /* Batch 4: an idle started service (forged
+                           foreground start, widget tap with nothing
+                           to restore, sticky restart) must not
+                           linger as a zombie: remove the
+                           placeholder and stop. A bound controller
+                           keeps the instance until it unbinds. */
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                            stopForeground(STOP_FOREGROUND_REMOVE)
+                        } else {
+                            @Suppress("DEPRECATION")
+                            stopForeground(true)
+                        }
+                        foregroundNotificationDetached = true
+                        stopSelf()
+                    } else {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                            stopForeground(STOP_FOREGROUND_DETACH)
+                        } else {
+                            @Suppress("DEPRECATION")
+                            stopForeground(false)
+                        }
+                        foregroundNotificationDetached = true
+                        /* The detached notification may be the
+                           placeholder from a forged/unknown start
+                           (no media controls). Ask Media3 to
+                           re-post the real media notification,
+                           now non-foreground, so the paused
+                           session keeps its controls. */
+                        runCatching {
+                            mediaSession?.let { onUpdateNotification(it, false) }
+                        }
+                    }
                 }
                 pauseTimeoutJob = job
                 /* Release the slot when this job finishes so a later pause can*/
@@ -1629,6 +1905,7 @@ class PlaybackService : MediaSessionService() {
 
         val prevTrack = PlayerQueueManager.getPreviousTrack()
         if (prevTrack != null) {
+            userPauseIntent = false
             playTrack(prevTrack)
         } else {
             activePlayer.seekTo(0L)
@@ -1640,6 +1917,8 @@ class PlaybackService : MediaSessionService() {
     }
 
     private fun advanceToNextTrack(userInitiated: Boolean, isErrorRecovery: Boolean = false) {
+        /* An explicit next press is a play intent even if paused. */
+        if (userInitiated) userPauseIntent = false
         val nextTrack = PlayerQueueManager.getNextTrack(userInitiated = userInitiated, isErrorRecovery = isErrorRecovery)
         if (nextTrack != null) {
             playTrack(nextTrack)
@@ -1665,6 +1944,8 @@ class PlaybackService : MediaSessionService() {
         fun stillSameAccount(): Boolean = generation == null || runCatching {
             AuthManager.getInstance().isCurrentAccountGeneration(generation)
         }.getOrDefault(false)
+        val advanceFromTrackId = current.id
+        val advanceGeneration = ++playRequestGeneration
         servicePlayJob?.cancel()
         servicePlayJob = serviceScope.launch {
             val pm = getSystemService(android.content.Context.POWER_SERVICE) as? android.os.PowerManager
@@ -1678,8 +1959,16 @@ class PlaybackService : MediaSessionService() {
                 val radioTracks = withContext(Dispatchers.IO) {
                     repository.getRadioTracks(current.id)
                 }.filter { it.id != current.id }
-                if (radioTracks.isNotEmpty() && stillSameAccount()) {
+                /* Batch 2: stale radio fetch (user skipped, cleared,
+                   or paused meanwhile) must not advance or resurrect
+                   playback. Appending to a live queue is harmless;
+                   advancing against intent is not. */
+                val radioStillWanted =
+                    PlayerQueueManager.currentTrack.value?.id == advanceFromTrackId &&
+                        advanceGeneration == playRequestGeneration
+                if (radioTracks.isNotEmpty() && stillSameAccount() && radioStillWanted) {
                     appendUniqueRadioTracks(radioTracks)
+                    if (userPauseIntent && !userInitiated) return@launch
                     val fetchedNext = PlayerQueueManager.getNextTrack(userInitiated = userInitiated, isErrorRecovery = isErrorRecovery)
                     if (fetchedNext != null) {
                         playTrack(fetchedNext)
@@ -1689,8 +1978,12 @@ class PlaybackService : MediaSessionService() {
                 val fallbackPool = withContext(Dispatchers.IO) {
                     repository.getTrendingTracks()
                 }.filter { it.id != current.id }
-                if (fallbackPool.isNotEmpty() && stillSameAccount()) {
+                val fallbackStillWanted =
+                    PlayerQueueManager.currentTrack.value?.id == advanceFromTrackId &&
+                        advanceGeneration == playRequestGeneration
+                if (fallbackPool.isNotEmpty() && stillSameAccount() && fallbackStillWanted) {
                     appendUniqueRadioTracks(fallbackPool)
+                    if (userPauseIntent && !userInitiated) return@launch
                     val fallbackNext = PlayerQueueManager.getNextTrack(userInitiated = userInitiated, isErrorRecovery = isErrorRecovery)
                     if (fallbackNext != null) {
                         playTrack(fallbackNext)
@@ -1700,17 +1993,43 @@ class PlaybackService : MediaSessionService() {
                 /* Radio AND trending produced nothing playable: signal the UI so*/
                 /* the skip spinner is released instead of hanging forever.*/
                 notifyPlaybackStalled()
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Error advancing to next radio track: ${e.message}")
-                notifyPlaybackStalled()
+                notifyPlaybackStalled(advanceGeneration)
             } finally {
                 runCatching { if (resolveLock?.isHeld == true) resolveLock.release() }
             }
         }
     }
 
-    private fun notifyPlaybackStalled() {
+    /* Exo repeat is ONE only when queue repeat-one AND no
+       end-of-track sleep timer is armed; with sleep armed Exo
+       repeat stays OFF so STATE_ENDED fires at the real end and
+       the timer pauses there without a repeat blip. */
+    private fun syncExoRepeatMode() {
+        val exo = exoPlayerRef ?: return
+        exo.repeatMode = if (
+            PlayerQueueManager.repeatMode.value == Player.REPEAT_MODE_ONE &&
+            !PlayerQueueManager.sleepTimerEndOfTrack
+        ) {
+            Player.REPEAT_MODE_ONE
+        } else {
+            Player.REPEAT_MODE_OFF
+        }
+    }
+
+    private fun notifyPlaybackStalled(generation: Long? = null) {
+        if (generation != null && generation != playRequestGeneration) return
         Log.w(TAG, "Playback stalled: no next track could be resolved")
+        /* Terminal: pause whatever stale item is still loaded so
+           its ENDED cannot keep burning the queue. */
+        userPauseIntent = true
+        try {
+            exoPlayerRef?.pause()
+        } catch (_: Throwable) {}
+        syncNotificationAndWidgets()
         try {
             sendBroadcast(Intent(ACTION_PLAYBACK_STALLED).setPackage(packageName))
         } catch (_: Throwable) {}
@@ -1732,6 +2051,7 @@ class PlaybackService : MediaSessionService() {
     }
 
     private fun startPlayCurrent() {
+        userPauseIntent = false
         val current = PlayerQueueManager.currentTrack.value ?: return
         /* Dedupe overlapping requests (service listener + UI custom command)*/
         /* that target the track already being resolved.*/
@@ -1827,6 +2147,7 @@ class PlaybackService : MediaSessionService() {
     }
 
     private fun playTrack(track: Track) {
+        val requestGeneration = ++playRequestGeneration
         val generation = runCatching {
             AuthManager.getInstance().currentAccountGeneration()
         }.getOrNull()
@@ -1862,6 +2183,11 @@ class PlaybackService : MediaSessionService() {
                     }
                 }
                 if (resolved == null) {
+                    if (requestGeneration != playRequestGeneration ||
+                        PlayerQueueManager.currentTrack.value?.id != track.id
+                    ) {
+                        return@launch
+                    }
                     Log.e(TAG, "Failed to resolve stream for ${track.title}")
                     try {
                         repository.evictStreamUrl(track.url)
@@ -1870,6 +2196,9 @@ class PlaybackService : MediaSessionService() {
                     if (errorCount < 5) {
                         delay(300L)
                         advanceToNextTrack(userInitiated = false, isErrorRecovery = true)
+                    } else {
+                        /* Bounded: tell the UI instead of hanging. */
+                        notifyPlaybackStalled(requestGeneration)
                     }
                     return@launch
                 }
@@ -1890,7 +2219,13 @@ class PlaybackService : MediaSessionService() {
                 val stillSameAccount = generation == null || runCatching {
                     AuthManager.getInstance().isCurrentAccountGeneration(generation)
                 }.getOrDefault(false)
-                if (stillSameAccount) {
+                /* Batch 2: pause/stop pressed during resolve wins.
+                   The item still loads so pressing play resumes the
+                   chosen track, but it does not start by itself and
+                   is not recorded as played. */
+                val shouldPlay = !userPauseIntent &&
+                    requestGeneration == playRequestGeneration
+                if (stillSameAccount && shouldPlay) {
                     HistoryStore.getInstance(this@PlaybackService).recordTrackPlayed(updatedTrack)
                 }
                 if (offlineUri == null && stillSameAccount && AuthManager.getInstance().isLoggedIn()) {
@@ -1919,8 +2254,9 @@ class PlaybackService : MediaSessionService() {
                 player?.run {
                     setMediaItem(builder.build())
                     prepare()
-                    playWhenReady = true
+                    playWhenReady = shouldPlay
                 }
+                loadedGeneration = requestGeneration
                 syncNotificationAndWidgets()
 
                 if (offlineAudio == null) {
@@ -2000,6 +2336,8 @@ class PlaybackService : MediaSessionService() {
                     } catch (_: Exception) {}
                 }
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 /* Run-3 #37: class only; messages/throwables on the
                    playback path can embed the signed stream URI. */
@@ -2030,7 +2368,9 @@ class PlaybackService : MediaSessionService() {
         /* ACTION_PLAY_CURRENT (when mediaItemCount == 0) can race here; the*/
         /* compareAndSet guard below lets only one path resolve+play.*/
         if (!restoringSessionGuard.compareAndSet(false, true)) return
-        serviceScope.launch {
+        val restoreGeneration = ++playRequestGeneration
+        servicePlayJob?.cancel()
+        servicePlayJob = serviceScope.launch {
             try {
                 restorePersistedQueueIfNeeded()
                 val persistedQueueTrack = PlayerQueueManager.currentTrack.value
@@ -2071,12 +2411,16 @@ class PlaybackService : MediaSessionService() {
                     )
                 }
 
+                if (restoreGeneration != playRequestGeneration) return@launch
                 player?.run {
                     setMediaItem(builder.build())
                     prepare()
-                    playWhenReady = true
+                    playWhenReady = !userPauseIntent
                 }
+                loadedGeneration = restoreGeneration
                 syncNotificationAndWidgets()
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Unable to restore last session: ${e.message}")
             } finally {
@@ -2094,11 +2438,7 @@ class PlaybackService : MediaSessionService() {
         PlayerQueueManager.setQueue(persisted.tracks, persisted.index)
         PlayerQueueManager.setRepeatMode(persisted.repeatMode)
         PlayerQueueManager.setShuffle(persisted.shuffle)
-        player?.repeatMode = if (persisted.repeatMode == Player.REPEAT_MODE_ONE) {
-            Player.REPEAT_MODE_ONE
-        } else {
-            Player.REPEAT_MODE_OFF
-        }
+        syncExoRepeatMode()
     }
 
     private fun loadPersistedQueue(): PersistedQueue? {
@@ -2123,10 +2463,16 @@ class PlaybackService : MediaSessionService() {
                 return null
             }
             val tracks = ArrayList<Track>(array.length())
+            var blankBeforeStoredIndex = 0
+            val rawStoredIndex = prefs.getInt(KEY_QUEUE_INDEX, 0)
             for (i in 0 until array.length()) {
-                val obj = array.optJSONObject(i) ?: continue
-                val id = obj.optString("id")
-                if (id.isBlank()) continue
+                val obj = array.optJSONObject(i)
+                val id = obj?.optString("id").orEmpty()
+                if (id.isBlank()) {
+                    if (i < rawStoredIndex) blankBeforeStoredIndex += 1
+                    continue
+                }
+                if (obj == null) continue
                 tracks.add(
                     Track(
                         id = id,
@@ -2141,7 +2487,7 @@ class PlaybackService : MediaSessionService() {
                 )
             }
             if (tracks.isEmpty()) return null
-            val storedIndex = prefs.getInt(KEY_QUEUE_INDEX, 0)
+            val storedIndex = (rawStoredIndex - blankBeforeStoredIndex)
                 .coerceIn(0, tracks.size - 1)
             /* Restore the user queue whole up to
                MAX_RESTORE_QUEUE_SIZE; the 200 cap is for radio
@@ -2195,10 +2541,11 @@ class PlaybackService : MediaSessionService() {
                 AuthManager.getInstance().currentAccountGeneration()
             }.getOrNull()
             val fingerprint = currentAccountFingerprint()
-            val tracks = PlayerQueueManager.queueState.value
-            val currentIndex = PlayerQueueManager.currentIndex.value
-            val repeatMode = PlayerQueueManager.repeatMode.value
-            val shuffle = PlayerQueueManager.isShuffle.value
+            val snapshot = PlayerQueueManager.snapshotPersistState()
+            val tracks = snapshot.tracks
+            val currentIndex = snapshot.index
+            val repeatMode = snapshot.repeatMode
+            val shuffle = snapshot.shuffle
             val prefs = getSharedPreferences(QUEUE_PREFS, Context.MODE_PRIVATE)
             if (tracks.isEmpty()) {
                 /* A fresh process starts with an empty in-memory queue; writing*/
@@ -2291,7 +2638,7 @@ class PlaybackService : MediaSessionService() {
            (CUSTOM_ACTION_PLAY_CURRENT; MusicViewModel re-triggers it once
            its controller connects if it had to start the service first).
            The ACTION_* constants remain for the in-app broadcast
-           receiver.
+           receiver and as lifecycle hints for our own widget start.
            Run-2 #52: ACTION_MEDIA_BUTTON start intents are dropped
            without delegating to super. They carry no verifiable
            sender, so any foreground app could forge one with a
@@ -2300,56 +2647,56 @@ class PlaybackService : MediaSessionService() {
            authorization in onGetSession/onConnect. Genuine headset /
            Bluetooth / system media buttons arrive through the
            platform media session as a trusted controller, not as a
-           start-service intent, so they keep working. */
-        if (intent?.action == Intent.ACTION_MEDIA_BUTTON) {
-            /* Run-3 #38: a dropped intent must not leave an
-               unsatisfied startForegroundService requirement
-               behind (framework timeout kills/crashes the process).
-               Nothing loaded and no resolve/restore in flight:
-               stop for this start id. Paused/ended with the
-               foreground notification detached by the pause
-               timeout: re-enter foreground with a minimal
-               notification on the same id/channel (Media3 will
-               replace it on the next state sync) and re-arm the
-               pause timeout, preserving the loaded session.
-               Actively playing/buffering or work in flight is
-               already (or about to be) foreground via Media3. */
-            val activePlayer = player
-            val workInFlight = servicePlayJob?.isActive == true ||
-                restoringSessionGuard.get() ||
-                pendingPlayCurrentRequest
-            val nothingToProtect = !workInFlight &&
-                (activePlayer == null ||
-                    activePlayer.mediaItemCount == 0 ||
-                    (activePlayer.playbackState == Player.STATE_IDLE &&
-                        !activePlayer.playWhenReady))
-            if (nothingToProtect) {
-                stopSelf(startId)
-                return START_NOT_STICKY
-            }
-            val pausedNotForeground = !workInFlight && activePlayer != null &&
-                (foregroundNotificationDetached ||
-                    !activePlayer.playWhenReady ||
-                    activePlayer.playbackState == Player.STATE_ENDED ||
-                    activePlayer.playbackState == Player.STATE_IDLE)
-            if (pausedNotForeground) {
-                val title = PlayerQueueManager.currentTrack.value?.title
-                    ?.takeIf { it.isNotBlank() }
-                    ?: getString(R.string.app_name)
-                val notification = NotificationCompat.Builder(this, CHANNEL_ID)
-                    .setSmallIcon(R.drawable.ic_notification)
-                    .setContentTitle(title)
-                    .setOngoing(true)
-                    .setPriority(NotificationCompat.PRIORITY_LOW)
-                    .build()
-                startForeground(NOTIFICATION_ID, notification)
-                foregroundNotificationDetached = false
-                updatePauseTimeout(activePlayer)
-            }
-            return START_STICKY
+           start-service intent, so they keep working.
+           Batch 4: dropping an intent is not enough. Any app can
+           startForegroundService() this exported service with any
+           action (media-button included) while Kuro is paused,
+           detached or not running at all; the framework then
+           demands startForeground() within a few seconds and
+           stopSelf() does not discharge that debt, so the old
+           fall-through to START_STICKY (and the media-button
+           stopSelf branch) crashed the process with
+           ForegroundServiceDidNotStartInTimeException on
+           Android 12+. Every start therefore either finds
+           playback already ongoing -- Media3 is foreground, or
+           is in the same frame about to be: its own internal
+           startForegroundService re-entry happens exactly then
+           and must not be answered with a placeholder -- or
+           pays the debt at once with the placeholder foreground
+           notification and arms the pause timeout, which
+           detaches a paused session or removes the placeholder
+           and stops an idle service. Unknown actions are never
+           executed and never sticky; only our own lifecycle
+           starts (no action / ACTION_PLAY_CURRENT, also what
+           the widget transport start uses) and sticky restarts
+           keep START_STICKY. */
+        val isMediaButton = intent?.action == Intent.ACTION_MEDIA_BUTTON
+        if (!isMediaButton) {
+            super.onStartCommand(intent, flags, startId)
         }
-        super.onStartCommand(intent, flags, startId)
-        return START_STICKY
+        val restartMode = if (intent == null ||
+            intent.action == null ||
+            intent.action == ACTION_PLAY_CURRENT
+        ) {
+            START_STICKY
+        } else {
+            START_NOT_STICKY
+        }
+        val activePlayer = player
+        val playbackOngoing = activePlayer != null &&
+            activePlayer.mediaItemCount > 0 &&
+            activePlayer.playWhenReady &&
+            (activePlayer.playbackState == Player.STATE_BUFFERING ||
+                activePlayer.playbackState == Player.STATE_READY)
+        if (playbackOngoing) {
+            foregroundNotificationDetached = false
+            return restartMode
+        }
+        enterForegroundPlaceholder()
+        if (activePlayer != null) {
+            updatePauseTimeout(activePlayer)
+        }
+        return restartMode
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
@@ -2357,7 +2704,15 @@ class PlaybackService : MediaSessionService() {
         /* restart restores the whole session, not just the last track.*/
         persistQueueNow()
         val activePlayer = mediaSession?.player
-        if (activePlayer == null || !activePlayer.playWhenReady || activePlayer.mediaItemCount == 0) {
+        /* Batch 4: a resolve/restore in flight (cold tap, widget
+           play) has no loaded item and may not be playWhenReady
+           yet; swiping recents must not stopSelf under it. The
+           foreground placeholder from the start intent keeps the
+           service alive until playback starts or the pause
+           timeout cleans an idle service up. */
+        if (!isWorkInFlight() &&
+            (activePlayer == null || !activePlayer.playWhenReady || activePlayer.mediaItemCount == 0)
+        ) {
             stopSelf()
         }
     }
@@ -2391,6 +2746,9 @@ class PlaybackService : MediaSessionService() {
         widgetProgressJob = null
         servicePlayJob?.cancel()
         servicePlayJob = null
+        playbackSuccessJob?.cancel()
+        playbackSuccessJob = null
+        PlayerQueueManager.setSleepTimerHooks(null, null)
         serviceScope.cancel()
         mediaSession?.run {
             player.release()

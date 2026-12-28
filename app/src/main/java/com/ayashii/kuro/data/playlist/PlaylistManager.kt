@@ -4,6 +4,10 @@ import android.content.Context
 import android.content.SharedPreferences
 import com.ayashii.kuro.data.JsonGuard
 import com.ayashii.kuro.data.model.Track
+import com.ayashii.kuro.data.quarantineCorruptValue as quarantinePrefsValue
+import com.ayashii.kuro.data.safeGetBoolean
+import com.ayashii.kuro.data.safeGetString
+import com.ayashii.kuro.data.scrubQuarantinedValues
 import com.ayashii.kuro.widget.sanitizedPersistedTrackUrl
 import com.ayashii.kuro.widget.scrubGoogleVideoUrlsForBackup
 import kotlinx.coroutines.CoroutineScope
@@ -60,7 +64,7 @@ class PlaylistManager private constructor(context: Context) {
        it describes always land in the same editor. */
     @Volatile
     private var syncedClearTombstone: Boolean =
-        prefs.getBoolean(KEY_SYNCED_CLEAR_TOMBSTONE, false)
+        prefs.safeGetBoolean(KEY_SYNCED_CLEAR_TOMBSTONE, false)
     /* True when a clear arrived before the initial load completed: the
        load must drop synced disk rows even if the same account has since
        signed back in (fingerprint match alone would resurrect them).
@@ -72,6 +76,31 @@ class PlaylistManager private constructor(context: Context) {
        Such mutations only update memory; the load merges them and the
        merged list is persisted from loadPlaylists' finally block. */
     private var playlistsDirtyBeforeLoad = false
+
+    /* Watch Later gets the same pre-load protection playlists already
+       had, which it was missing: a toggle landing before the async
+       load used to persist its one-track snapshot over the stored
+       list (or be overwritten by the load, depending on timing).
+       Until loadWatchLater finishes, mutations only update memory
+       and record the desired end state here; the load replays the
+       intents onto the disk list and persists the merged result.
+       Desired state, not a flip: the heart the user saw reflected
+       the still-empty in-memory list, so "add" must stay an add even
+       if the track turns out to be on disk already. Guarded by this
+       instance's monitor, like every Watch Later mutation. */
+    private var watchLaterLoaded = false
+    private data class WatchLaterIntent(
+        val track: Track?,
+        val trackId: String,
+        val present: Boolean
+    )
+    private val pendingWatchLaterIntents = mutableListOf<WatchLaterIntent>()
+    /* Tracks of a legacy "Putar Nanti" playlist found by
+       loadPlaylists, handed to loadWatchLater as its base list
+       instead of being persisted immediately: persisting here would
+       create KEY_WATCH_LATER (and a pre-load snapshot) before any
+       pending intent is merged in. */
+    private var legacyWatchLaterSeed: List<Track>? = null
 
     /* Collection writes are coalesced per collection (efficiency audit
        #13): a burst of mutations serializes only the latest snapshot once
@@ -111,7 +140,10 @@ class PlaylistManager private constructor(context: Context) {
     /* Corrupt-store quarantine (finding 13): preserve the raw unparseable
        value under a backup key before any later save overwrites it, so the
        data stays recoverable instead of being silently replaced by an
-       empty library. Only the first corrupt copy is kept.
+       empty library. The shared helper keeps two bounded slots, so a
+       second, different corruption is not silently overwritten
+       either, and removes a backup slot stored under the wrong type
+       so quarantine itself cannot fail forever.
        Reviewer B4 L2: the backup is permanent, so a legacy signed
        googlevideo URL inside the raw value is scrubbed out first
        (structure preserved for recovery); a backup written verbatim
@@ -120,19 +152,9 @@ class PlaylistManager private constructor(context: Context) {
        scrubExistingBackups below also scrubs any pre-existing
        backup proactively at init. */
     private fun quarantineCorruptValue(backupKey: String, raw: String) {
-        runCatching {
-            val existing = prefs.getString(backupKey, null)
-            if (existing == null) {
-                prefs.edit()
-                    .putString(backupKey, scrubGoogleVideoUrlsForBackup(raw))
-                    .apply()
-            } else {
-                val scrubbed = scrubGoogleVideoUrlsForBackup(existing)
-                if (scrubbed != existing) {
-                    prefs.edit().putString(backupKey, scrubbed).apply()
-                }
-            }
-        }
+        prefs.quarantinePrefsValue(
+            backupKey, raw, scrub = ::scrubGoogleVideoUrlsForBackup
+        )
     }
 
     /* Reviewer B5: a backup written verbatim by an older build must
@@ -148,15 +170,9 @@ class PlaylistManager private constructor(context: Context) {
        key nor lose its already-scrubbed value. */
     private fun scrubExistingBackups() {
         for (backupKey in listOf(KEY_PLAYLISTS_BACKUP, KEY_WATCH_LATER_BACKUP)) {
-            runCatching {
-                val existing = prefs.getString(backupKey, null)
-                if (existing != null) {
-                    val scrubbed = scrubGoogleVideoUrlsForBackup(existing)
-                    if (scrubbed != existing) {
-                        prefs.edit().putString(backupKey, scrubbed).apply()
-                    }
-                }
-            }
+            prefs.scrubQuarantinedValues(
+                backupKey, scrub = ::scrubGoogleVideoUrlsForBackup
+            )
         }
     }
 
@@ -189,11 +205,18 @@ class PlaylistManager private constructor(context: Context) {
 
     @Synchronized
     private fun loadPlaylists() {
-        val raw = prefs.getString(KEY_PLAYLISTS, "[]") ?: "[]"
+        var raw: String? = null
+        var cleanedOnLoad = false
         try {
+            /* Safe getter + read inside the try: a poisoned key type
+               used to throw here, before the finally that sets
+               _isLoaded, leaving isLoaded false forever and every
+               later mutation treating the library as not-yet-loaded. */
+            val rawValue = prefs.safeGetString(KEY_PLAYLISTS, "[]") ?: "[]"
+            raw = rawValue
             /* Null = unparseable or over the depth/node caps; throwing
                routes it into the same quarantine path below. */
-            val arr = parseLocalJsonArray(raw)
+            val arr = parseLocalJsonArray(rawValue)
                 ?: throw JSONException("Stored playlists rejected by JSON guard")
             val list = mutableListOf<Playlist>()
             var droppedOtherAccount = false
@@ -201,10 +224,17 @@ class PlaylistManager private constructor(context: Context) {
                interrupted by process death) drops every synced disk row,
                whatever account is signed in now. */
             val dropAllSynced = pendingSyncedClearForLoad || syncedClearTombstone
+            /* Duplicate/blank ids from disk crash LazyColumn keyed by
+               id on every visit to the screen, with no way in to
+               delete the cause. First copy wins; a blank, "null"
+               (JSON null coerced by optString), over-long or
+               duplicate playlist id is replaced with a fresh UUID
+               so the playlist itself survives. */
+            val seenPlaylistIds = HashSet<String>()
+            val seenRemoteIds = HashSet<String>()
             for (i in 0 until arr.length()) {
                 val pObj = arr.optJSONObject(i) ?: continue
-                val id = pObj.optString("id", UUID.randomUUID().toString())
-                    .take(MAX_STORED_TRACK_ID_LENGTH)
+                val storedId = pObj.optString("id", "")
                 val name = cappedPlaylistName(pObj.optString("name", "Playlist"), "Playlist")
                 val createdAt = pObj.optLong("createdAt", System.currentTimeMillis())
                 /* Run-3 #12: identifier fields are length-capped on
@@ -213,7 +243,10 @@ class PlaylistManager private constructor(context: Context) {
                    dropped, which makes the row local -- the owning
                    account's next sync re-creates the synced row. */
                 val remoteId = pObj.optString("remoteId", "")
-                    .takeIf { it.isNotBlank() && it.length <= MAX_STORED_TRACK_ID_LENGTH }
+                    .takeIf {
+                        it.isNotBlank() && it != "null" &&
+                            it.length <= MAX_STORED_TRACK_ID_LENGTH
+                    }
                 val ownerFingerprint = pObj.optString("ownerFingerprint", "")
                     .takeIf { it.isNotBlank() }
                     ?.take(MAX_STORED_TRACK_ID_LENGTH)
@@ -232,9 +265,27 @@ class PlaylistManager private constructor(context: Context) {
                     droppedOtherAccount = true
                     continue
                 }
+                /* A second row for the same remote playlist is a stale
+                   copy sync would never update (it replaces the first
+                   match); drop it instead of keeping a ghost. */
+                if (remoteId != null && !seenRemoteIds.add(remoteId)) {
+                    cleanedOnLoad = true
+                    continue
+                }
+                val id = if (storedId.isBlank() || storedId == "null" ||
+                    storedId.length > MAX_STORED_TRACK_ID_LENGTH ||
+                    storedId in seenPlaylistIds
+                ) {
+                    cleanedOnLoad = true
+                    UUID.randomUUID().toString()
+                } else {
+                    storedId
+                }
+                seenPlaylistIds.add(id)
 
                 val tracksArr = pObj.optJSONArray("tracks") ?: JSONArray()
                 val tracks = mutableListOf<Track>()
+                val seenTrackIds = HashSet<String>()
                 for (j in 0 until tracksArr.length()) {
                     val tObj = tracksArr.optJSONObject(j) ?: continue
                     /* Run-3 #12: field caps on load as well; a track
@@ -254,15 +305,27 @@ class PlaylistManager private constructor(context: Context) {
                             thumbnailUrl = tObj.optString("thumbnailUrl"),
                             durationSeconds = tObj.optLong("durationSeconds", 0L)
                         )
-                    )?.let { tracks.add(it) }
+                    )?.let { track ->
+                        if (seenTrackIds.add(track.id)) {
+                            tracks.add(track)
+                        } else {
+                            cleanedOnLoad = true
+                        }
+                    }
                 }
                 list.add(Playlist(id = id, name = name, createdAt = createdAt, tracks = tracks, remoteId = remoteId, ownerFingerprint = ownerFingerprint))
             }
             if (!prefs.contains(KEY_WATCH_LATER)) {
                 val legacyWatchLater = list.firstOrNull { it.name == "Putar Nanti" && it.remoteId == null }
                 if (legacyWatchLater != null) {
-                    _watchLaterTracks.value = legacyWatchLater.tracks
-                    saveWatchLater(legacyWatchLater.tracks)
+                    /* Seed only: loadWatchLater merges any pre-load
+                       toggle intents onto this and persists the
+                       result. Show it now unless a toggle already
+                       put an optimistic list on screen. */
+                    legacyWatchLaterSeed = legacyWatchLater.tracks
+                    if (pendingWatchLaterIntents.isEmpty()) {
+                        _watchLaterTracks.value = legacyWatchLater.tracks
+                    }
                     val migratedList = mergeInMemoryPlaylists(list.filter { it.id != legacyWatchLater.id })
                     _playlists.value = migratedList
                     if (droppedOtherAccount || dropAllSynced) {
@@ -291,7 +354,7 @@ class PlaylistManager private constructor(context: Context) {
                 savePlaylists(_playlists.value, flushCommit = true)
             }
         } catch (_: Exception) {
-            quarantineCorruptValue(KEY_PLAYLISTS_BACKUP, raw)
+            raw?.let { quarantineCorruptValue(KEY_PLAYLISTS_BACKUP, it) }
             _playlists.value = mergeInMemoryPlaylists(emptyList())
             if (pendingSyncedClearForLoad || syncedClearTombstone) {
                 pendingSyncedClearForLoad = false
@@ -301,8 +364,11 @@ class PlaylistManager private constructor(context: Context) {
         } finally {
             /* Persist the merged list if anything mutated while this load
                was in flight (those mutations deliberately did not write
-               their pre-load snapshot). No-op on a plain cold start. */
-            if (playlistsDirtyBeforeLoad) {
+               their pre-load snapshot), or if the load cleaned
+               duplicate/blank ids off disk, so the cleaned library
+               replaces the crash-looping one. No-op on a plain cold
+               start with a clean library. */
+            if (playlistsDirtyBeforeLoad || cleanedOnLoad) {
                 playlistsDirtyBeforeLoad = false
                 playlistsWriter.schedule(ArrayList(_playlists.value))
             }
@@ -328,7 +394,17 @@ class PlaylistManager private constructor(context: Context) {
         }
         if (live.isEmpty()) return loaded
         val result = ArrayList<Playlist>(live.size + loaded.size)
-        result.addAll(live)
+        /* Live rows are deduped among themselves too, so the merged
+           list can never carry a duplicate id/remoteId into a
+           keyed LazyColumn. */
+        val liveIds = HashSet<String>()
+        val liveRemoteIds = HashSet<String>()
+        for (playlist in live) {
+            val remoteId = playlist.remoteId?.takeIf { it.isNotBlank() }
+            if (playlist.id.isBlank() || !liveIds.add(playlist.id)) continue
+            if (remoteId != null && !liveRemoteIds.add(remoteId)) continue
+            result.add(playlist)
+        }
         for (p in loaded) {
             val duplicate = result.any { existing ->
                 existing.id == p.id ||
@@ -342,6 +418,38 @@ class PlaylistManager private constructor(context: Context) {
     private fun currentAccountFingerprint(): String? = runCatching {
         com.ayashii.kuro.data.auth.AuthManager.getInstance().currentAccountFingerprint()
     }.getOrNull()
+
+    private fun currentAccountGeneration(): Long? = runCatching {
+        com.ayashii.kuro.data.auth.AuthManager.getInstance().currentAccountGeneration()
+    }.getOrNull()
+
+    /* Write-time account guard for sync results. Returns the current
+       account fingerprint when the write may proceed, or null when it
+       must be dropped: no signed-in account (synced rows must always
+       carry an owner, finding 44), or the fetch started under a
+       different account/session than the one signed in now. The
+       expected values are the identity captured when the fetch
+       started (UserPlaylistsSync.accountFingerprint /
+       accountGeneration); a caller that cannot supply them passes
+       null and only the signed-in check applies. An expected
+       generation that cannot be verified (AuthManager unavailable)
+       fails closed. Generation also catches a re-login as the same
+       account, where the fingerprint alone would still match. */
+    private fun verifiedSyncOwner(
+        expectedFingerprint: String?,
+        expectedGeneration: Long?
+    ): String? {
+        val current = currentAccountFingerprint() ?: return null
+        if (expectedFingerprint != null && expectedFingerprint != current) {
+            return null
+        }
+        if (expectedGeneration != null &&
+            currentAccountGeneration() != expectedGeneration
+        ) {
+            return null
+        }
+        return current
+    }
 
     private fun savePlaylists(list: List<Playlist>, flushCommit: Boolean = false) {
         _playlists.value = list
@@ -386,7 +494,10 @@ class PlaylistManager private constructor(context: Context) {
        being frozen or dropped. No new UI: refusals reuse the
        existing return values. */
     private fun cappedStoredTrack(track: Track): Track? {
-        if (track.id.isBlank() || track.id.length > MAX_STORED_TRACK_ID_LENGTH) {
+        /* "null" is JSON null coerced by optString, never a real id. */
+        if (track.id.isBlank() || track.id == "null" ||
+            track.id.length > MAX_STORED_TRACK_ID_LENGTH
+        ) {
             return null
         }
         val cappedUrl = if (track.url.length <= MAX_STORED_TRACK_URL_LENGTH) {
@@ -422,7 +533,7 @@ class PlaylistManager private constructor(context: Context) {
     }
 
     private fun cappedStoredTracks(tracks: List<Track>): List<Track> =
-        tracks.mapNotNull { cappedStoredTrack(it) }
+        tracks.mapNotNull { cappedStoredTrack(it) }.distinctBy { it.id }
 
     /* Upper-bound JSON node count of serializePlaylists output:
        root array + 13 per playlist (object, up to 6 keys, up to 6
@@ -500,7 +611,7 @@ class PlaylistManager private constructor(context: Context) {
                     put("ownerFingerprint", ownerFingerprint)
                 }
                 val tArr = JSONArray()
-                for (rawTrack in p.tracks) {
+                for (rawTrack in p.tracks.distinctBy { it.id }) {
                     /* Run-3 #12: field caps at the write boundary
                        too, whatever path produced the snapshot. */
                     val t = cappedStoredTrack(rawTrack) ?: continue
@@ -526,34 +637,97 @@ class PlaylistManager private constructor(context: Context) {
 
     @Synchronized
     private fun loadWatchLater() {
-        val raw = prefs.getString(KEY_WATCH_LATER, null) ?: return
+        var raw: String? = null
+        var cleanedOnLoad = false
+        var base: List<Track> = emptyList()
+        var persistMerged = false
         try {
-            /* Same guard + quarantine routing as loadPlaylists. */
-            val arr = parseLocalJsonArray(raw)
-                ?: throw JSONException("Stored Watch Later rejected by JSON guard")
-            val list = mutableListOf<Track>()
-            for (i in 0 until arr.length()) {
-                val tObj = arr.optJSONObject(i) ?: continue
-                /* Run-3 #12: same field caps as loadPlaylists. */
-                cappedStoredTrack(
-                    Track(
-                        id = tObj.optString("id"),
-                        /* Reviewer B3 L2: same legacy signed-URL
-                           sanitization as loadPlaylists. */
-                        url = sanitizedPersistedTrackUrl(
-                            tObj.optString("url"), tObj.optString("id")
-                        ),
-                        title = tObj.optString("title"),
-                        artist = tObj.optString("artist"),
-                        thumbnailUrl = tObj.optString("thumbnailUrl"),
-                        durationSeconds = tObj.optLong("durationSeconds", 0L)
-                    )
-                )?.let { list.add(it) }
+            /* Safe getter: a poisoned key type is removed and reads
+               as absent instead of throwing before watchLaterLoaded
+               is set and wedging every later mutation in pre-load
+               mode. */
+            val rawValue = prefs.safeGetString(KEY_WATCH_LATER, null)
+            raw = rawValue
+            if (rawValue == null) {
+                /* Absent key: the legacy seed (if loadPlaylists found
+                   one) is the base, and persisting the merged list
+                   completes the migration. */
+                base = legacyWatchLaterSeed ?: emptyList()
+                persistMerged = legacyWatchLaterSeed != null
+            } else {
+                /* Same guard + quarantine routing as loadPlaylists. */
+                val arr = parseLocalJsonArray(rawValue)
+                    ?: throw JSONException("Stored Watch Later rejected by JSON guard")
+                val list = mutableListOf<Track>()
+                val seenTrackIds = HashSet<String>()
+                for (i in 0 until arr.length()) {
+                    val tObj = arr.optJSONObject(i) ?: continue
+                    /* Run-3 #12: same field caps as loadPlaylists.
+                       Duplicate ids keep the first copy: a keyed
+                       LazyColumn crashes on every visit otherwise. */
+                    cappedStoredTrack(
+                        Track(
+                            id = tObj.optString("id"),
+                            /* Reviewer B3 L2: same legacy signed-URL
+                               sanitization as loadPlaylists. */
+                            url = sanitizedPersistedTrackUrl(
+                                tObj.optString("url"), tObj.optString("id")
+                            ),
+                            title = tObj.optString("title"),
+                            artist = tObj.optString("artist"),
+                            thumbnailUrl = tObj.optString("thumbnailUrl"),
+                            durationSeconds = tObj.optLong("durationSeconds", 0L)
+                        )
+                    )?.let { track ->
+                        if (seenTrackIds.add(track.id)) {
+                            list.add(track)
+                        } else {
+                            cleanedOnLoad = true
+                        }
+                    }
+                }
+                base = list
             }
-            _watchLaterTracks.value = list
         } catch (_: Exception) {
-            quarantineCorruptValue(KEY_WATCH_LATER_BACKUP, raw)
-            _watchLaterTracks.value = emptyList()
+            /* Quarantine first; the corrupt raw stays on disk until a
+               real mutation replaces it, never overwritten with an
+               empty list by the load itself. */
+            raw?.let { quarantineCorruptValue(KEY_WATCH_LATER_BACKUP, it) }
+            base = legacyWatchLaterSeed ?: emptyList()
+            persistMerged = legacyWatchLaterSeed != null
+        }
+        /* Replay pre-load toggle/remove intents onto the disk list,
+           in order, as desired end states. */
+        var merged = base
+        if (pendingWatchLaterIntents.isNotEmpty()) {
+            persistMerged = true
+            for (intent in pendingWatchLaterIntents) {
+                merged = if (intent.present) {
+                    val track = intent.track
+                    if (track == null || merged.any { it.id == intent.trackId }) {
+                        merged
+                    } else {
+                        val candidate = ArrayList<Track>(merged.size + 1).apply {
+                            add(track)
+                            addAll(merged)
+                        }
+                        if (watchLaterWithinBudget(candidate, merged)) {
+                            candidate
+                        } else {
+                            merged
+                        }
+                    }
+                } else {
+                    merged.filter { it.id != intent.trackId }
+                }
+            }
+            pendingWatchLaterIntents.clear()
+        }
+        legacyWatchLaterSeed = null
+        watchLaterLoaded = true
+        _watchLaterTracks.value = merged
+        if (persistMerged || cleanedOnLoad) {
+            watchLaterWriter.schedule(ArrayList(merged))
         }
         /* Same stale-snapshot guard as loadPlaylists. */
         watchLaterWriter.replacePendingIfPresent(ArrayList(_watchLaterTracks.value))
@@ -561,6 +735,11 @@ class PlaylistManager private constructor(context: Context) {
 
     private fun saveWatchLater(list: List<Track>) {
         _watchLaterTracks.value = list
+        /* Before the initial load this snapshot is not the whole
+           list; persisting it would overwrite the stored Watch
+           Later. The mutation's intent is recorded by the caller
+           and the load persists the merged list. */
+        if (!watchLaterLoaded) return
         watchLaterWriter.schedule(ArrayList(list))
     }
 
@@ -571,7 +750,7 @@ class PlaylistManager private constructor(context: Context) {
             "Watch Later exceeds the loadable size budget"
         }
         val arr = JSONArray()
-        for (rawTrack in snapshot) {
+        for (rawTrack in snapshot.distinctBy { it.id }) {
             val t = cappedStoredTrack(rawTrack) ?: continue
             arr.put(
                 JSONObject().apply {
@@ -599,6 +778,11 @@ class PlaylistManager private constructor(context: Context) {
         val exists = current.any { it.id == track.id }
         return if (exists) {
             current.removeAll { it.id == track.id }
+            if (!watchLaterLoaded) {
+                pendingWatchLaterIntents.add(
+                    WatchLaterIntent(null, track.id, present = false)
+                )
+            }
             saveWatchLater(current)
             false
         } else {
@@ -612,6 +796,11 @@ class PlaylistManager private constructor(context: Context) {
                 addAll(current)
             }
             if (!watchLaterWithinBudget(candidate, current)) return false
+            if (!watchLaterLoaded) {
+                pendingWatchLaterIntents.add(
+                    WatchLaterIntent(capped, capped.id, present = true)
+                )
+            }
             saveWatchLater(candidate)
             true
         }
@@ -619,6 +808,14 @@ class PlaylistManager private constructor(context: Context) {
 
     @Synchronized
     fun removeFromWatchLater(trackId: String) {
+        if (!watchLaterLoaded) {
+            /* The track may exist only on disk; record the removal
+               for the load to replay instead of no-opping on the
+               still-empty in-memory list. */
+            pendingWatchLaterIntents.add(
+                WatchLaterIntent(null, trackId, present = false)
+            )
+        }
         /* No-op guard: target absent, so skip the list rebuild, the
            StateFlow emission and the scheduled persist. Final state
            is identical. */
@@ -630,16 +827,28 @@ class PlaylistManager private constructor(context: Context) {
     /* Contract: only pass playlists whose remote fetch succeeded. An empty
        track list here means the remote playlist is verified empty and will
        replace the local copy; a playlist whose fetch failed must be omitted
-       from the list so its existing local copy is preserved untouched. */
+       from the list so its existing local copy is preserved untouched.
+       Pass the fetch-time account identity as [expectedFingerprint] /
+       [expectedGeneration] so a result fetched for a previous account
+       is dropped here instead of being written (and owner-tagged) as
+       the next account's playlists. */
     @Synchronized
-    fun upsertSyncedPlaylists(remotePlaylists: List<Triple<String, String, List<Track>>>) {
+    fun upsertSyncedPlaylists(
+        remotePlaylists: List<Triple<String, String, List<Track>>>,
+        expectedFingerprint: String? = null,
+        expectedGeneration: Long? = null
+    ) {
         if (remotePlaylists.isEmpty()) return
-        /* Synced rows must always carry an owner (finding 44): without a
-           signed-in account there is nobody to attribute them to, and an
-           untagged row would be dropped on the next load anyway. */
-        if (currentAccountFingerprint() == null) return
+        val owner = verifiedSyncOwner(expectedFingerprint, expectedGeneration)
+            ?: return
         val current = _playlists.value.toMutableList()
-        applySyncedUpserts(current, remotePlaylists)
+        applySyncedUpserts(current, remotePlaylists, owner)
+        /* The account may have switched while the upserts were being
+           prepared; nothing is published until savePlaylists, so
+           re-checking here still drops the whole write. */
+        if (verifiedSyncOwner(expectedFingerprint, expectedGeneration) == null) {
+            return
+        }
         retireTombstoneIfLoaded()
         savePlaylists(current)
     }
@@ -647,17 +856,34 @@ class PlaylistManager private constructor(context: Context) {
     /* Full reconciliation for a sync that enumerated the account's playlists
        completely: synced playlists absent from the remote list were deleted
        (or un-saved) on the account and are removed locally too. Local
-       playlists (no remoteId) are never touched. Only call this with a
-       verified-complete enumeration; a partial/failed sync must use
-       upsertSyncedPlaylists so missing rows are not mistaken for deletions. */
+       playlists (no remoteId) are never touched, and neither are synced
+       rows owned by another account (or untagged legacy rows): one
+       account's reconcile must never delete another account's rows;
+       those are dropped by the logout clear / load fingerprint filter.
+       Only call this with a verified-complete enumeration; a
+       partial/failed sync must use upsertSyncedPlaylists so missing
+       rows are not mistaken for deletions. Pass the fetch-time account
+       identity as in upsertSyncedPlaylists. */
     @Synchronized
-    fun reconcileSyncedPlaylists(remotePlaylists: List<Triple<String, String, List<Track>>>) {
-        if (currentAccountFingerprint() == null) return
+    fun reconcileSyncedPlaylists(
+        remotePlaylists: List<Triple<String, String, List<Track>>>,
+        expectedFingerprint: String? = null,
+        expectedGeneration: Long? = null
+    ) {
+        val owner = verifiedSyncOwner(expectedFingerprint, expectedGeneration)
+            ?: return
         val remoteIds = remotePlaylists.mapTo(HashSet()) { it.first }
         val current = _playlists.value
-            .filter { it.remoteId.isNullOrBlank() || it.remoteId in remoteIds }
+            .filter {
+                it.remoteId.isNullOrBlank() ||
+                    it.remoteId in remoteIds ||
+                    it.ownerFingerprint != owner
+            }
             .toMutableList()
-        applySyncedUpserts(current, remotePlaylists)
+        applySyncedUpserts(current, remotePlaylists, owner)
+        if (verifiedSyncOwner(expectedFingerprint, expectedGeneration) == null) {
+            return
+        }
         retireTombstoneIfLoaded()
         savePlaylists(current)
     }
@@ -724,10 +950,14 @@ class PlaylistManager private constructor(context: Context) {
 
     private fun applySyncedUpserts(
         current: MutableList<Playlist>,
-        remotePlaylists: List<Triple<String, String, List<Track>>>
+        remotePlaylists: List<Triple<String, String, List<Track>>>,
+        verifiedOwner: String
     ) {
-        val owner = currentAccountFingerprint()
-            ?.take(MAX_STORED_TRACK_ID_LENGTH)
+        /* Tag rows with the owner verified by the caller, never a
+           fresh read: a switch between the guard check and this
+           apply must not re-attribute the previous account's rows
+           to the next account. */
+        val owner = verifiedOwner.take(MAX_STORED_TRACK_ID_LENGTH)
         for ((remoteId, title, tracks) in remotePlaylists) {
             /* Run-3 #12: an over-long remoteId cannot be stored
                faithfully, so that playlist is skipped entirely
@@ -746,7 +976,7 @@ class PlaylistManager private constructor(context: Context) {
                 candidate[existingIdx] = existing.copy(
                     name = cappedPlaylistName(title, existing.name),
                     tracks = cappedTracks,
-                    ownerFingerprint = owner ?: existing.ownerFingerprint
+                    ownerFingerprint = owner
                 )
             } else {
                 candidate.add(

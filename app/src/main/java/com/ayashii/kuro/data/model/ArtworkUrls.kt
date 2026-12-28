@@ -34,7 +34,7 @@ object ArtworkUrls {
 
     /** True only for https artwork hosts this app actually loads from. */
     fun isAllowedRemoteArtworkHost(host: String?): Boolean {
-        val normalized = host?.trim()?.lowercase()?.removeSuffix(".") ?: return false
+        val normalized = host?.trim()?.lowercase(java.util.Locale.ROOT)?.removeSuffix(".") ?: return false
         if (normalized.isEmpty()) return false
         return ALLOWED_REMOTE_HOST_SUFFIXES.any { suffix ->
             normalized == suffix || normalized.endsWith(".$suffix")

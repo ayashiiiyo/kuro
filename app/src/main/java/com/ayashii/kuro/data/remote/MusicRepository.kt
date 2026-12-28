@@ -44,10 +44,17 @@ data class ResolvedStream(
 /* Result of a user-playlist sync fetch. [complete] is true only when the
    account's playlist enumeration finished and every candidate playlist was
    fetched successfully within the sync caps, so the caller may reconcile
-   deletions. A partial result must only be upserted. */
+   deletions. A partial result must only be upserted.
+   [accountFingerprint]/[accountGeneration] identify the account session
+   the fetch started under; the writer (PlaylistManager) re-checks them
+   at write time so a result fetched for a previous account is never
+   written into the next account's library. Null on a failed/empty
+   result that carries no account data. */
 data class UserPlaylistsSync(
     val playlists: List<Triple<String, String, List<Track>>>,
-    val complete: Boolean
+    val complete: Boolean,
+    val accountFingerprint: String? = null,
+    val accountGeneration: Long? = null
 )
 
 class MusicRepository {
@@ -410,6 +417,7 @@ class MusicRepository {
         if (!isValidRemoteId(track.id)) return null
         val browseId = track.browseId?.takeIf { isValidRemoteId(it) }
         val playlistId = track.playlistId?.takeIf { isValidRemoteId(it) }
+        val artistBrowseId = track.artistBrowseId?.takeIf { isValidRemoteId(it) }
         val thumb = track.thumbnailUrl.takeIf { it.length <= MAX_THUMBNAIL_URL_CHARS }.orEmpty()
         /* Rebuild the URL canonically from the validated ids instead
            of trusting the supplied one (run-3 #14): an extractor or
@@ -428,7 +436,8 @@ class MusicRepository {
             artist = track.artist.take(MAX_TRACK_ARTIST_CHARS),
             thumbnailUrl = thumb,
             browseId = browseId,
-            playlistId = playlistId
+            playlistId = playlistId,
+            artistBrowseId = artistBrowseId
         )
     }
 
@@ -1255,7 +1264,15 @@ class MusicRepository {
                         }
                     }
 
-                    val shelf = secObj.optJSONObject("musicShelfRenderer") ?: continue
+                    /* Filtered tabs do not all use musicShelfRenderer:
+                       artist/playlist results can arrive wrapped in
+                       itemSectionRenderer or a carousel shelf, and
+                       skipping those sections silently emptied the
+                       Artists tab. Accept every known wrapper. */
+                    val shelf = secObj.optJSONObject("musicShelfRenderer")
+                        ?: secObj.optJSONObject("itemSectionRenderer")
+                        ?: secObj.optJSONObject("musicCarouselShelfRenderer")
+                        ?: continue
                     val items = shelf.optJSONArray("contents") ?: continue
                     for (i in 0 until items.length()) {
                         if (list.size >= MAX_SEARCH_TRACKS || examined >= MAX_SEARCH_ITEMS_EXAMINED) break
@@ -2644,6 +2661,25 @@ class MusicRepository {
 
                 val fixedCols = r.optJSONArray("fixedColumns")
                 val (artist, durationSec) = extractArtistAndDuration(cols, fixedCols)
+                /* Artist channel id from the byline run, for the
+                   Artists-tab fallback; never the item browseId. */
+                var artistBrowseId = ""
+                for (c in 1 until minOf(cols.length(), 8)) {
+                    val runs = cols.optJSONObject(c)
+                        ?.optJSONObject("musicResponsiveListItemFlexColumnRenderer")
+                        ?.optJSONObject("text")?.optJSONArray("runs") ?: continue
+                    for (k in 0 until minOf(runs.length(), MAX_RUNS_EXAMINED)) {
+                        val b = runs.optJSONObject(k)
+                            ?.optJSONObject("navigationEndpoint")
+                            ?.optJSONObject("browseEndpoint")
+                            ?.optString("browseId", "").orEmpty()
+                        if (b.startsWith("UC") || b.startsWith("MPLAUC")) {
+                            artistBrowseId = b
+                            break
+                        }
+                    }
+                    if (artistBrowseId.isNotBlank()) break
+                }
 
                 var thumbUrl = ""
                 val thumbs = r.optJSONObject("thumbnail")
@@ -2673,7 +2709,8 @@ class MusicRepository {
                         thumbnailUrl = upgradeThumbnailUrl(thumbUrl),
                         durationSeconds = durationSec,
                         browseId = browseId.takeIf { it.isNotBlank() },
-                        playlistId = playlistId.takeIf { it.isNotBlank() }
+                        playlistId = playlistId.takeIf { it.isNotBlank() },
+                        artistBrowseId = artistBrowseId.takeIf { it.isNotBlank() }
                     )
                 )
             } else if (it.has("musicTwoRowItemRenderer")) {
@@ -3409,11 +3446,42 @@ class MusicRepository {
         return null
     }
 
+    /* True when [node] advertises more pages, whether or not the token
+       shape is one extractContinuationToken can read. A caller that does
+       not follow the continuation (playlist enumeration) or cannot
+       extract a token from it must treat the result as incomplete,
+       never as complete or verified-empty. [items] is the node's item
+       array when the continuation may ride as a tail
+       continuationItemRenderer instead of a continuations array. */
+    private fun hasContinuationSignal(
+        node: org.json.JSONObject?,
+        items: org.json.JSONArray? = null
+    ): Boolean {
+        if (node == null && items == null) return false
+        val continuations = node?.optJSONArray("continuations")
+        if (continuations != null && continuations.length() > 0) return true
+        if (node?.has("continuationContents") == true) return true
+        val tail = items ?: node?.optJSONArray("contents")
+            ?: node?.optJSONArray("items")
+        if (tail != null) {
+            for (i in tail.length() - 1 downTo maxOf(0, tail.length() - 8)) {
+                if (tail.optJSONObject(i)?.has("continuationItemRenderer") == true) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     /* Returns null when the fetch or parse fails, so callers never mistake a
-       failed request for a verified-empty list. An empty list means the server
-       returned a recognizable shelf that simply contains no tracks. Callers
-       that persist the result must skip null instead of overwriting local
-       data with it. */
+       failed request for a verified-empty list. An empty list means the
+       server returned a recognizable shelf whose contents array is
+       explicitly empty and which offers no continuation. A shelf with
+       no contents array, a shelf whose items all fail to parse, or a
+       continuation that cannot be read is ambiguous (layout change,
+       error payload, unreadable token) and returns null instead.
+       Callers that persist the result must skip null instead of
+       overwriting local data with it. */
     private fun fetchBrowseTrackListPaginated(
         browseId: String,
         markFavorite: Boolean = false,
@@ -3458,23 +3526,43 @@ class MusicRepository {
            not proof that the list is empty. */
         if (shelf == null) return null
 
-        val initialItems = shelf?.optJSONArray("contents")
-        if (initialItems != null) {
-            /* Over-cap page: report incomplete (null) instead of
-               parsing unbounded items or returning a partial list
-               that sync would mistake for server truth. */
-            if (initialItems.length() > MAX_SYNC_ITEMS_PER_PAGE) return null
-            for (i in 0 until initialItems.length()) {
-                val itemObj = initialItems.optJSONObject(i) ?: continue
-                val parsed = parseSingleTrackItem(itemObj)
-                if (parsed != null && parsed.id.isNotBlank() && seenIds.add(parsed.id)) {
+        /* A shelf without a contents array is ambiguous: it may be an
+           empty list, an error/placeholder payload, or a layout change.
+           Only an explicitly empty contents array (checked below)
+           verifies emptiness, so a missing array is incomplete. */
+        val initialItems = shelf?.optJSONArray("contents") ?: return null
+        /* Over-cap page: report incomplete (null) instead of
+           parsing unbounded items or returning a partial list
+           that sync would mistake for server truth. */
+        if (initialItems.length() > MAX_SYNC_ITEMS_PER_PAGE) return null
+        var initialTrackLike = 0
+        var initialParsed = 0
+        for (i in 0 until initialItems.length()) {
+            val itemObj = initialItems.optJSONObject(i)
+            if (itemObj?.has("continuationItemRenderer") == true) continue
+            initialTrackLike++
+            if (itemObj == null) continue
+            val parsed = parseSingleTrackItem(itemObj)
+            if (parsed != null && parsed.id.isNotBlank()) {
+                initialParsed++
+                if (seenIds.add(parsed.id)) {
                     trackList.add(if (markFavorite) parsed.copy(isFavorite = true) else parsed)
                     if (trackList.size > maxTracks) return null
                 }
             }
         }
+        /* Items were present but none parsed: a layout change or an
+           all-unavailable page, not a verified-empty list. Returning
+           the empty/partial result would erase the local copy. */
+        if (initialTrackLike > 0 && initialParsed == 0) return null
 
         var continuation = extractContinuationToken(shelf)
+        /* A continuation is advertised but its token cannot be read:
+           more tracks exist that this fetch cannot reach, so the
+           result is incomplete rather than a complete first page. */
+        if (continuation == null && hasContinuationSignal(shelf, initialItems)) {
+            return null
+        }
         /* Run-3 #17: a sync page that yields no new tracks but
            still offers a continuation is the rotating-token /
            duplicate-page pattern that burned the page cap without
@@ -3505,20 +3593,31 @@ class MusicRepository {
                     ?.optJSONArray("continuationItems")
                 ?: return null
 
-            if (contItems != null) {
-                if (contItems.length() > MAX_SYNC_ITEMS_PER_PAGE) return null
-                for (i in 0 until contItems.length()) {
-                    val itemObj = contItems.optJSONObject(i) ?: continue
-                    val parsed = parseSingleTrackItem(itemObj)
-                    if (parsed != null && parsed.id.isNotBlank() && seenIds.add(parsed.id)) {
+            if (contItems.length() > MAX_SYNC_ITEMS_PER_PAGE) return null
+            var pageTrackLike = 0
+            var pageParsed = 0
+            for (i in 0 until contItems.length()) {
+                val itemObj = contItems.optJSONObject(i)
+                if (itemObj?.has("continuationItemRenderer") == true) continue
+                pageTrackLike++
+                if (itemObj == null) continue
+                val parsed = parseSingleTrackItem(itemObj)
+                if (parsed != null && parsed.id.isNotBlank()) {
+                    pageParsed++
+                    if (seenIds.add(parsed.id)) {
                         trackList.add(if (markFavorite) parsed.copy(isFavorite = true) else parsed)
                         if (trackList.size > maxTracks) return null
                     }
                 }
             }
+            /* Same rule as the first page, including a final page:
+               items present but none parsed is incomplete, not a
+               complete (possibly empty) tail of the list. A page of
+               pure duplicates still parses, so it is unaffected. */
+            if (pageTrackLike > 0 && pageParsed == 0) return null
 
             var nextToken = extractContinuationToken(contShelf)
-            if (nextToken == null && contItems != null) {
+            if (nextToken == null) {
                 for (i in contItems.length() - 1 downTo maxOf(0, contItems.length() - 8)) {
                     nextToken = contItems.optJSONObject(i)
                         ?.optJSONObject("continuationItemRenderer")
@@ -3528,6 +3627,11 @@ class MusicRepository {
                         ?.takeIf { it.isNotBlank() && it.length <= MAX_CONTINUATION_TOKEN_CHARS }
                     if (nextToken != null) break
                 }
+            }
+            /* More pages are advertised but no token could be read:
+               incomplete, not a complete final page. */
+            if (nextToken == null && hasContinuationSignal(contShelf, contItems)) {
+                return null
             }
             if (trackList.size > maxTracks) return null
             /* Run-3 #17: see the initial-page check above -- a
@@ -3551,6 +3655,15 @@ class MusicRepository {
            caller keep its existing copy. */
         if (continuation != null) return null
         if (trackList.size > maxTracks) return null
+        /* Verified-empty only from an explicitly empty first shelf
+           that offered no continuation. An empty result after paging
+           (a continuation promised more, then delivered nothing) is
+           ambiguous and must not erase the local copy. */
+        if (trackList.isEmpty() &&
+            !(initialItems.length() == 0 && pageCount == 1)
+        ) {
+            return null
+        }
         return trackList
     }
 
@@ -3644,6 +3757,8 @@ class MusicRepository {
             return@withContext UserPlaylistsSync(emptyList(), complete = false)
         }
         val generation = accountGenerationOrNull()
+        val accountFingerprint = runCatching { auth.currentAccountFingerprint() }
+            .getOrNull()
         /* Run-3 #17: one shared request budget for the whole run,
            enumeration included. */
         val requestBudget = SyncRequestBudget(MAX_SYNC_REQUESTS_TOTAL)
@@ -3654,14 +3769,14 @@ class MusicRepository {
             }
             val json = postYtmBrowse("FEmusic_liked_playlists", generation = generation)
                 ?: return@withContext UserPlaylistsSync(emptyList(), complete = false)
-            val sections = json.optJSONObject("contents")
+            val sectionList = json.optJSONObject("contents")
                 ?.optJSONObject("singleColumnBrowseResultsRenderer")
                 ?.optJSONArray("tabs")
                 ?.optJSONObject(0)
                 ?.optJSONObject("tabRenderer")
                 ?.optJSONObject("content")
                 ?.optJSONObject("sectionListRenderer")
-                ?.optJSONArray("contents")
+            val sections = sectionList?.optJSONArray("contents")
                 ?: return@withContext UserPlaylistsSync(emptyList(), complete = false)
 
             val candidates = mutableListOf<Pair<String, String>>()
@@ -3670,23 +3785,56 @@ class MusicRepository {
                the run partial below, without retaining or scanning
                an unbounded candidate list first. */
             var examinedCandidates = 0
+            /* Fail-closed enumeration: this fetch never follows a
+               playlist-enumeration continuation, so any continuation
+               signal (readable or not) means more playlists may exist
+               beyond this response. The same holds for a playlist
+               section whose item array is missing and for a playlist
+               item whose browseId cannot be read. Any of those makes
+               the run incomplete: candidates found still upsert, but
+               deletions are never reconciled from a doubtful list. */
+            var enumerationAmbiguous =
+                hasContinuationSignal(json) ||
+                    hasContinuationSignal(sectionList, sections)
 
             candidateLoop@ for (s in 0 until minOf(sections.length(), 64)) {
                 val sec = sections.optJSONObject(s) ?: continue
-                val gridItems = sec.optJSONObject("gridRenderer")?.optJSONArray("items")
+                if (hasContinuationSignal(sec)) enumerationAmbiguous = true
+                val grid = sec.optJSONObject("gridRenderer")
+                val gridItems = grid?.optJSONArray("items")
+                if (grid != null && gridItems == null) enumerationAmbiguous = true
+                if (hasContinuationSignal(grid, gridItems)) {
+                    enumerationAmbiguous = true
+                }
                 if (gridItems != null) {
                     for (i in 0 until gridItems.length()) {
                         if (candidates.size > MAX_SYNCED_PLAYLISTS ||
                             ++examinedCandidates > MAX_SYNC_ITEMS_PER_PAGE
                         ) break@candidateLoop
                         val twoRow = gridItems.optJSONObject(i)?.optJSONObject("musicTwoRowItemRenderer") ?: continue
-                        val browseId = twoRow.optJSONObject("navigationEndpoint")
+                        val rawBrowseId = twoRow.optJSONObject("navigationEndpoint")
                             ?.optJSONObject("browseEndpoint")
                             ?.optString("browseId")
-                            ?.takeIf {
-                                (it.startsWith("VL") || it.startsWith("PL")) &&
-                                    isValidRemoteId(it)
-                            } ?: continue
+                        if (rawBrowseId.isNullOrBlank()) {
+                            enumerationAmbiguous = true
+                            continue
+                        }
+                        val browseId = rawBrowseId.takeIf {
+                            (it.startsWith("VL") || it.startsWith("PL")) &&
+                                isValidRemoteId(it)
+                        }
+                        if (browseId == null) {
+                            /* A playlist-shaped id that fails validation
+                               is unreadable, not proof of absence. A
+                               recognizably non-playlist id (album,
+                               artist, ...) is simply not a candidate. */
+                            if (rawBrowseId.startsWith("VL") ||
+                                rawBrowseId.startsWith("PL")
+                            ) {
+                                enumerationAmbiguous = true
+                            }
+                            continue
+                        }
                         if (browseId == "VLLM" || browseId == "LM") continue
                         val title = extractRunsText(twoRow.optJSONObject("title"))
                             .take(MAX_TRACK_TITLE_CHARS).ifBlank { "Playlist" }
@@ -3695,20 +3843,39 @@ class MusicRepository {
                         }
                     }
                 }
-                val shelfItems = sec.optJSONObject("musicShelfRenderer")?.optJSONArray("contents")
+                val shelf = sec.optJSONObject("musicShelfRenderer")
+                val shelfItems = shelf?.optJSONArray("contents")
+                if (shelf != null && shelfItems == null) {
+                    enumerationAmbiguous = true
+                }
+                if (hasContinuationSignal(shelf, shelfItems)) {
+                    enumerationAmbiguous = true
+                }
                 if (shelfItems != null) {
                     for (i in 0 until shelfItems.length()) {
                         if (candidates.size > MAX_SYNCED_PLAYLISTS ||
                             ++examinedCandidates > MAX_SYNC_ITEMS_PER_PAGE
                         ) break@candidateLoop
                         val row = shelfItems.optJSONObject(i)?.optJSONObject("musicResponsiveListItemRenderer") ?: continue
-                        val browseId = row.optJSONObject("navigationEndpoint")
+                        val rawBrowseId = row.optJSONObject("navigationEndpoint")
                             ?.optJSONObject("browseEndpoint")
                             ?.optString("browseId")
-                            ?.takeIf {
-                                (it.startsWith("VL") || it.startsWith("PL")) &&
-                                    isValidRemoteId(it)
-                            } ?: continue
+                        if (rawBrowseId.isNullOrBlank()) {
+                            enumerationAmbiguous = true
+                            continue
+                        }
+                        val browseId = rawBrowseId.takeIf {
+                            (it.startsWith("VL") || it.startsWith("PL")) &&
+                                isValidRemoteId(it)
+                        }
+                        if (browseId == null) {
+                            if (rawBrowseId.startsWith("VL") ||
+                                rawBrowseId.startsWith("PL")
+                            ) {
+                                enumerationAmbiguous = true
+                            }
+                            continue
+                        }
                         if (browseId == "VLLM" || browseId == "LM") continue
                         val title = extractRunsText(
                             row.optJSONArray("flexColumns")
@@ -3729,13 +3896,21 @@ class MusicRepository {
                partial, so deletions are not reconciled from it. */
             val cappedCandidates = candidates.take(MAX_SYNCED_PLAYLISTS)
             /* An empty candidate list only counts as verified-empty when the
-               response still has a recognizable playlist section; otherwise
-               a layout change would be mistaken for "all playlists deleted". */
+               response still has a recognizable playlist section with an
+               explicit (possibly empty) item array; a section shell with
+               no items/contents array is ambiguous (see above) and a
+               layout change must not be mistaken for "all playlists
+               deleted". */
             val hasRecognizableSection = (0 until minOf(sections.length(), 64)).any { idx ->
                 val sec = sections.optJSONObject(idx)
-                sec != null && (sec.has("gridRenderer") || sec.has("musicShelfRenderer"))
+                sec != null && (
+                    sec.optJSONObject("gridRenderer")?.optJSONArray("items") != null ||
+                        sec.optJSONObject("musicShelfRenderer")
+                            ?.optJSONArray("contents") != null
+                    )
             }
-            var complete = candidates.size <= MAX_SYNCED_PLAYLISTS &&
+            var complete = !enumerationAmbiguous &&
+                candidates.size <= MAX_SYNCED_PLAYLISTS &&
                 sections.length() <= 64 &&
                 examinedCandidates <= MAX_SYNC_ITEMS_PER_PAGE &&
                 (candidates.isNotEmpty() || hasRecognizableSection)
@@ -3796,7 +3971,12 @@ class MusicRepository {
             if (!isGenerationCurrent(generation)) {
                 return@withContext UserPlaylistsSync(emptyList(), complete = false)
             }
-            UserPlaylistsSync(playlistResults, complete)
+            UserPlaylistsSync(
+                playlistResults,
+                complete,
+                accountFingerprint = accountFingerprint,
+                accountGeneration = generation
+            )
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -3811,7 +3991,46 @@ class MusicRepository {
             "Songs" -> searchYouTubeMusicByParams(query, YTM_PARAMS_SONGS)
             "Videos" -> searchYouTubeMusicByParams(query, YTM_PARAMS_VIDEOS)
             "Albums" -> searchYouTubeMusicByParams(query, YTM_PARAMS_ALBUMS)
-            "Artists" -> searchYouTubeMusicByParams(query, YTM_PARAMS_ARTISTS)
+            "Artists" -> {
+                val artists = searchYouTubeMusicByParams(query, YTM_PARAMS_ARTISTS)
+                if (artists.isNotEmpty()) {
+                    artists
+                } else {
+                    /* Small artists often have no YTM artist profile,
+                       so the filtered search is legitimately empty
+                       while their songs plainly exist (user feedback:
+                       the playing artist searched under Artists showed
+                       "not found"). Fall back honestly: artist entries
+                       from the general search, then entries synthesized
+                       from matching songs that carry an artist channel
+                       id. No match anywhere stays empty. */
+                    val general = searchYouTubeMusicByParams(query, null)
+                        .filter { it.isArtistProfile }
+                    if (general.isNotEmpty()) {
+                        general
+                    } else {
+                        val q = query.trim().lowercase(java.util.Locale.ROOT)
+                        searchYouTubeMusicByParams(query, YTM_PARAMS_SONGS)
+                            .filter { track ->
+                                !track.artistBrowseId.isNullOrBlank() &&
+                                    track.artist.lowercase(java.util.Locale.ROOT)
+                                        .contains(q)
+                            }
+                            .distinctBy { it.artistBrowseId }
+                            .map { track ->
+                                track.copy(
+                                    id = track.artistBrowseId!!,
+                                    url = "https://music.youtube.com/channel/" +
+                                        track.artistBrowseId,
+                                    title = track.artist,
+                                    durationSeconds = 0L,
+                                    browseId = track.artistBrowseId,
+                                    playlistId = null
+                                )
+                            }
+                    }
+                }
+            }
             "Playlists" -> searchYouTubeMusicByParams(query, YTM_PARAMS_PLAYLISTS)
             else -> searchTracks(query)
         }

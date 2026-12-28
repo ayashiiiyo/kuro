@@ -22,12 +22,12 @@ object TrustedHosts {
         host == domain || host.endsWith(".$domain")
 
     fun isAuthHost(host: String?): Boolean {
-        val h = host?.lowercase()?.trimEnd('.') ?: return false
+        val h = host?.lowercase(java.util.Locale.ROOT)?.trimEnd('.') ?: return false
         return hostMatches(h, "youtube.com") || hostMatches(h, "google.com")
     }
 
     fun isYouTubeHost(host: String?): Boolean {
-        val h = host?.lowercase()?.trimEnd('.') ?: return false
+        val h = host?.lowercase(java.util.Locale.ROOT)?.trimEnd('.') ?: return false
         return hostMatches(h, "youtube.com")
     }
 
@@ -52,7 +52,7 @@ object TrustedHosts {
        a ytimg.com host only, initial URL and every redirect hop. */
     fun isThumbnailProbeUrl(url: HttpUrl): Boolean =
         url.hasStrictHttpsShape() &&
-            hostMatches(url.host.lowercase().trimEnd('.'), "ytimg.com")
+            hostMatches(url.host.lowercase(java.util.Locale.ROOT).trimEnd('.'), "ytimg.com")
 
     /* Playback-tracking pings come from the player response body, so they
        get the narrowest list: https on a youtube.com host only. */
@@ -67,7 +67,7 @@ object TrustedHosts {
     fun isStreamUrl(url: String?): Boolean {
         val parsed = url?.trim()?.toHttpUrlOrNull() ?: return false
         if (parsed.scheme != "https") return false
-        val host = parsed.host.lowercase().trimEnd('.')
+        val host = parsed.host.lowercase(java.util.Locale.ROOT).trimEnd('.')
         return hostMatches(host, "googlevideo.com") || hostMatches(host, "youtube.com")
     }
 
@@ -77,7 +77,7 @@ object TrustedHosts {
     fun isAvatarUrl(url: String?): Boolean {
         val parsed = url?.trim()?.toHttpUrlOrNull() ?: return false
         if (parsed.scheme != "https") return false
-        val host = parsed.host.lowercase().trimEnd('.')
+        val host = parsed.host.lowercase(java.util.Locale.ROOT).trimEnd('.')
         return hostMatches(host, "googleusercontent.com") || hostMatches(host, "ggpht.com")
     }
 
@@ -87,7 +87,7 @@ object TrustedHosts {
     fun isMusixmatchUrl(url: HttpUrl): Boolean =
         url.scheme == "https" &&
             url.port == 443 &&
-            url.host.lowercase().trimEnd('.') == "apic-appmobile.musixmatch.com"
+            url.host.lowercase(java.util.Locale.ROOT).trimEnd('.') == "apic-appmobile.musixmatch.com"
 
     fun isMusixmatchUrl(url: String?): Boolean {
         val parsed = url?.trim()?.toHttpUrlOrNull() ?: return false

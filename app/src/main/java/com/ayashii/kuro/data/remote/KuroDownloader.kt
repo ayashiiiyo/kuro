@@ -47,7 +47,7 @@ class KuroDownloader private constructor(context: Context? = null) : Downloader(
        - youtu.be: short links, which redirect to youtube.com. */
     private fun isAllowedExtractorUrl(url: HttpUrl): Boolean {
         if (!url.hasStrictHttpsShape()) return false
-        val host = url.host.lowercase().trimEnd('.')
+        val host = url.host.lowercase(java.util.Locale.ROOT).trimEnd('.')
         if (host == "youtubei.googleapis.com") return true
         return ALLOWED_EXTRACTOR_HOST_SUFFIXES.any { suffix ->
             host == suffix || host.endsWith(".$suffix")
@@ -62,7 +62,7 @@ class KuroDownloader private constructor(context: Context? = null) : Downloader(
        carrying Cookie/Authorization/X-Goog-* off the auth allowlist. */
     private fun isAllowedExtractorBodyUrl(url: HttpUrl): Boolean {
         if (!url.hasStrictHttpsShape()) return false
-        val host = url.host.lowercase().trimEnd('.')
+        val host = url.host.lowercase(java.util.Locale.ROOT).trimEnd('.')
         return host == "youtubei.googleapis.com" || TrustedHosts.isAuthHost(host)
     }
 

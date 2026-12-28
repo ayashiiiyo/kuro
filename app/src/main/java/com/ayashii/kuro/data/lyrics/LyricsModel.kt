@@ -17,7 +17,7 @@ private val INTRO_STATIC_SET = setOf("♪", "♫", "🎶", "(instrumental)", "[i
 internal fun isIntroToken(text: String): Boolean {
     val trimmed = text.trim()
     if (trimmed.isEmpty()) return true
-    val lower = trimmed.lowercase()
+    val lower = trimmed.lowercase(java.util.Locale.ROOT)
     if (lower in INTRO_STATIC_SET) {
         return true
     }

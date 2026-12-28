@@ -25,6 +25,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 import java.net.URLEncoder
 
@@ -94,9 +95,11 @@ class LyricsRepository(private val context: Context) {
        string bytes (2 bytes/char + per-line overhead); a single entry
        over MAX_MEM_CACHE_ENTRY_BYTES is not retained at all (see
        putMemCache), so one crafted track cannot flush the cache. */
-    private val memCache = object : LruCache<String, LyricsData>(MAX_MEM_CACHE_BYTES) {
-        override fun sizeOf(key: String, value: LyricsData): Int =
-            estimateLyricsBytes(value)
+    private data class MemEntry(val data: LyricsData, val cachedAtMs: Long)
+
+    private val memCache = object : LruCache<String, MemEntry>(MAX_MEM_CACHE_BYTES) {
+        override fun sizeOf(key: String, value: MemEntry): Int =
+            estimateLyricsBytes(value.data)
     }
     private val negativeCache = LruCache<String, Long>(200)
     /* Verified-empty Musixmatch crowd translations cool down per
@@ -114,11 +117,15 @@ class LyricsRepository(private val context: Context) {
     private val translationFailureAt = LruCache<String, Long>(200)
     private val TRANSLATION_FAILURE_COOLDOWN_MS = 30 * 60 * 1000L
     private val NEGATIVE_CACHE_TTL = 7 * 24 * 60 * 60 * 1000L
-    /* Legacy verified-empty while Musixmatch errored: negative-cache
-       for 24 h only (encoded as a backdated timestamp against the
-       7-day TTL), so a recovered Musixmatch is retried tomorrow
-       instead of being masked for a week. */
-    private val NEGATIVE_CACHE_TTL_MUSIXMATCH_ERROR_MS = 24 * 60 * 60 * 1000L
+    /* Positive cache is not permanent (Batch 3): a synced entry is
+       revalidated after 30 days, a plain entry after 24 h so a
+       synced version that appears later (or a duration resync) can
+       upgrade it instead of plain lyrics being final forever. A
+       partial translation shares the short TTL: it is served, but
+       never treated as the final translation. */
+    private val POSITIVE_CACHE_TTL_SYNCED_MS = 30L * 24L * 60L * 60L * 1000L
+    private val POSITIVE_CACHE_TTL_PLAIN_MS = 24L * 60L * 60L * 1000L
+    private val TRANSLATION_COMPLETE_RATIO = 0.8
     /* Musixmatch budgets, tighter than the legacy provider budget:
        it is tried first, so a slow answer must not stall the chain. */
     private val MUSIXMATCH_LYRICS_TIMEOUT_MS = 4_000L
@@ -203,8 +210,8 @@ class LyricsRepository(private val context: Context) {
             """\[(?:official|audio|video|lyric|lyrics|remastered|remaster|hd|4k|hq|visualizer|mv).*?\]""",
             RegexOption.IGNORE_CASE
         )
-        private val CLEAN_FEAT_REGEX = Regex("""feat\..*""", RegexOption.IGNORE_CASE)
-        private val CLEAN_FT_REGEX = Regex("""ft\..*""", RegexOption.IGNORE_CASE)
+        private val CLEAN_FEAT_REGEX = Regex("""\bfeat\..*""", RegexOption.IGNORE_CASE)
+        private val CLEAN_FT_REGEX = Regex("""\bft\..*""", RegexOption.IGNORE_CASE)
         private val CLEAN_WHITESPACE_REGEX = Regex("""\s+""")
         private val GOOGLE_TAG_REGEX = Regex(
             """\[\s*\[\s*\[\s*(\d+)\s*\]\s*\]\s*\]\s*([\s\S]*?)(?=(?:\[\s*\[\s*\[\s*\d+\s*\]\s*\]\s*\]|\Z))"""
@@ -273,6 +280,7 @@ class LyricsRepository(private val context: Context) {
         if (durationSeconds > 0L) {
             val lastTimestampMs = data.lines.maxOfOrNull { it.timeMs } ?: return false
             if (lastTimestampMs < durationSeconds * 1000L * 2L / 5L) return false
+            if (lastTimestampMs > durationSeconds * 1000L + 15_000L) return false
         }
         return true
     }
@@ -289,12 +297,116 @@ class LyricsRepository(private val context: Context) {
 
     /* All memCache writes go through here so oversized crafted entries
        (finding 35) are served/disk-cached but never retained. */
-    private fun putMemCache(key: String, data: LyricsData) {
+    private fun putMemCache(
+        key: String,
+        data: LyricsData,
+        cachedAtMs: Long = System.currentTimeMillis()
+    ) {
         if (data.lines.size > LrcParser.MAX_LYRIC_LINES) return
         if (estimateLyricsBytes(data) > MAX_MEM_CACHE_ENTRY_BYTES) return
         synchronized(memCache) {
-            memCache.put(key, data)
+            memCache.put(key, MemEntry(data, cachedAtMs))
         }
+    }
+
+    private fun getMemCache(key: String): MemEntry? =
+        synchronized(memCache) { memCache.get(key) }
+
+    /* Age check that also rejects future timestamps: a clock that
+       jumped forward and was corrected must not make an entry
+       "fresh" for the whole skew (age would stay negative). */
+    private fun isFresh(cachedAtMs: Long, ttlMs: Long): Boolean {
+        val ageMs = System.currentTimeMillis() - cachedAtMs
+        return ageMs in 0 until ttlMs
+    }
+
+    private fun positiveTtlMs(data: LyricsData, translationComplete: Boolean?): Long =
+        if (translationComplete == false || !data.isSynced) {
+            POSITIVE_CACHE_TTL_PLAIN_MS
+        } else {
+            POSITIVE_CACHE_TTL_SYNCED_MS
+        }
+
+    /* Quality bar for treating a result as final/cacheable: at
+       least 4 real lines, and synced timestamps that actually
+       cover the song (last line at >=40% of the duration and not
+       far past its end). A 1-line syllable candidate or a
+       truncated subtitle may be shown as a last resort, but it is
+       never written to the positive cache as the answer. */
+    private fun isFinalQuality(data: LyricsData, durationSeconds: Long): Boolean {
+        if (data.lines.count { it.text.isNotBlank() && !isIntroToken(it.text) } < 4) {
+            return false
+        }
+        if (!data.isSynced) return true
+        val lastTimestampMs = data.lines.maxOfOrNull { it.timeMs } ?: return false
+        if (lastTimestampMs <= 0L) return false
+        if (durationSeconds > 0L) {
+            if (lastTimestampMs < durationSeconds * 400L) return false
+            if (lastTimestampMs > durationSeconds * 1000L + 15_000L) return false
+        }
+        return true
+    }
+
+    /* A cached entry needs a provider revalidation when it expired,
+       when it is plain and the caller now reports a materially
+       different duration (the duration-resync path: plain lyrics
+       fetched against a wrong duration must get a chance to become
+       synced), or when a synced entry no longer covers the known
+       duration. The old entry stays as a fallback either way. */
+    private fun needsRevalidation(
+        data: LyricsData,
+        cachedAtMs: Long,
+        translationComplete: Boolean?,
+        durationSeconds: Long
+    ): Boolean {
+        if (!isFresh(cachedAtMs, positiveTtlMs(data, translationComplete))) return true
+        if (durationSeconds > 0L && data.durationSeconds > 0L &&
+            kotlin.math.abs(durationSeconds - data.durationSeconds) >= 3L
+        ) {
+            return true
+        }
+        if (data.isSynced && durationSeconds > 0L && !isFinalQuality(data, durationSeconds)) {
+            return true
+        }
+        return false
+    }
+
+    /* Identity check for a positive-cache entry: the stored trackId
+       must be exactly the requested one (a sanitized-filename
+       collision or a planted file must not serve another song),
+       and title/artist must not both be unrelated to the request. */
+    private fun identityMatches(
+        cached: LyricsData,
+        trackId: String,
+        title: String,
+        artist: String
+    ): Boolean {
+        if (cached.trackId != trackId) return false
+        val cachedTitle = MusixmatchSource.normalizeForMatch(cached.title)
+        val queryTitle = MusixmatchSource.normalizeForMatch(title)
+        if (cachedTitle.isEmpty() || queryTitle.isEmpty()) return true
+        val titleSim = MusixmatchSource.similarity(cachedTitle, queryTitle)
+        if (titleSim >= 0.5) return true
+        val cachedArtist = MusixmatchSource.normalizeForMatch(cached.artist)
+        val queryArtist = MusixmatchSource.normalizeForMatch(artist)
+        if (cachedArtist.isEmpty() || queryArtist.isEmpty()) return titleSim >= 0.35
+        return MusixmatchSource.similarity(cachedArtist, queryArtist) >= 0.5
+    }
+
+    private fun translationCompleteness(lines: List<LyricLine>): Double {
+        val translatable = lines.filter {
+            it.text.isNotBlank() && !isIntroToken(it.text)
+        }
+        if (translatable.isEmpty()) return 1.0
+        val translated = translatable.count { !it.translation.isNullOrBlank() }
+        return translated.toDouble() / translatable.size.toDouble()
+    }
+
+    private fun clearNegativeCache(trackId: String, emptyMarker: File) {
+        synchronized(negativeCache) { negativeCache.remove(trackId) }
+        try {
+            if (emptyMarker.exists()) emptyMarker.delete()
+        } catch (_: Exception) {}
     }
 
     /* Reads a response body with a hard byte cap instead of body.string(),
@@ -348,11 +460,62 @@ class LyricsRepository(private val context: Context) {
        language file from getLyrics, and translateLyrics alike — is
        bounded by the same file-count/byte budget, not only the
        lyrics-found path that used to call pruneDiskCacheIfNeeded. */
-    private fun writeLyricsCache(file: File, data: LyricsData) {
+    /* Atomic cache write (Batch 3): serialize to a temp file in the
+       same directory, fsync, then rename over the target. A reader
+       therefore only ever sees the old complete file or the new
+       complete file, never a truncated one, and a failed write
+       leaves the previous good entry untouched. */
+    private fun writeLyricsCache(file: File, data: LyricsData): Boolean {
         val serialized = serializeLyricsJson(data)
-        if (serialized.toByteArray(Charsets.UTF_8).size <= MAX_DISK_CACHE_FILE_BYTES) {
-            pruneDiskCacheIfNeeded()
-            file.writeText(serialized)
+        if (serialized.toByteArray(Charsets.UTF_8).size > MAX_DISK_CACHE_FILE_BYTES) {
+            return false
+        }
+        pruneDiskCacheIfNeeded()
+        val tempFile = File(
+            diskCacheDir,
+            file.name + ".tmp." + System.nanoTime().toString()
+        )
+        return try {
+            FileOutputStream(tempFile).use { out ->
+                out.write(serialized.toByteArray(Charsets.UTF_8))
+                out.flush()
+                out.fd.sync()
+            }
+            if (tempFile.renameTo(file)) {
+                true
+            } else {
+                tempFile.delete()
+                false
+            }
+        } catch (_: Exception) {
+            try {
+                tempFile.delete()
+            } catch (_: Exception) {}
+            false
+        }
+    }
+
+    private data class CachedLyrics(
+        val data: LyricsData,
+        val cachedAtMs: Long,
+        val translationComplete: Boolean?,
+        val sourceLinesHash: String?
+    )
+
+    /* Cache reader: a parse failure, an oversized file, or a
+       transient read error only makes the entry unusable for this
+       call. The reader never deletes the file — deleting on a
+       momentary parse failure used to unlink a file a concurrent
+       writer had just replaced, and an identity/TTL-stale entry
+       must survive as a fallback until a better result replaces
+       it atomically. */
+    private fun readCachedLyrics(file: File): CachedLyrics? {
+        return try {
+            if (!file.exists()) return null
+            if (file.length() > MAX_DISK_CACHE_FILE_BYTES) return null
+            parseLyricsJson(file.readText(), file.lastModified())
+        } catch (_: Exception) {
+            null
         }
     }
 
@@ -394,95 +557,178 @@ class LyricsRepository(private val context: Context) {
         }
     }
 
+    /* Privacy gates, re-read from settings at every provider stage
+       (not trusted from callers): turning lyrics fetch or auto-
+       translate off mid-flight must stop the next provider from
+       receiving track metadata or lyric text. Fail-closed: if
+       settings are unavailable, nothing is sent. */
+    private fun lyricsFetchAllowed(): Boolean {
+        return try {
+            SettingsManager.getInstance().lyricsFetchEnabled.value
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun translationAllowed(): Boolean {
+        return try {
+            val settings = SettingsManager.getInstance()
+            settings.lyricsFetchEnabled.value && settings.autoTranslate.value
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     suspend fun getLyrics(
         trackId: String,
         title: String,
         artist: String,
         durationSeconds: Long = 0L,
-        autoTranslate: Boolean = true
+        autoTranslate: Boolean = false
     ): LyricsData? = withContext(Dispatchers.IO) {
+        /* Opt-out wins over every caller and over the cache: with
+           lyrics fetch off nothing is fetched, translated, or
+           served from mem/disk cache (the ViewModel likewise clears
+           displayed lyrics), so opted-out playback never resurfaces
+           lyrics. Cached files are left on disk untouched for when
+           the user turns fetching back on. */
+        if (!lyricsFetchAllowed()) return@withContext null
+        /* The caller's flag can only narrow, never widen, what the
+           user's settings allow. */
+        val translate = autoTranslate && translationAllowed()
         val targetLang = resolveTargetLang()
         val cacheKey = "${trackId}_${targetLang.deeplCode}"
+        /* An absurd duration is unknown duration: it must not poison
+           matching, coverage checks, or overflow duration*1000. */
+        val duration = if (durationSeconds in 1L..86_400L) durationSeconds else 0L
 
-        synchronized(negativeCache) {
-            val emptyAt = negativeCache.get(trackId)
-            if (emptyAt != null && System.currentTimeMillis() - emptyAt < NEGATIVE_CACHE_TTL) {
+        val langDiskFile = lyricsCacheFile("${trackId}_${targetLang.deeplCode}", "json")
+        val baseDiskFile = lyricsCacheFile(trackId, "json")
+        val emptyMarker = lyricsCacheFile(trackId, "empty")
+
+        /* Positive cache first, negative cache second: a stale
+           negative marker must never mask lyrics that exist, and
+           serving a positive entry clears the marker. Entries are
+           identity-checked and TTL-checked; a plain/expired entry
+           is not served blindly but kept as a fallback while the
+           providers get one revalidation chance to upgrade it
+           (plain -> synced, wrong duration -> corrected). */
+        val baseCached = readCachedLyrics(baseDiskFile)
+            ?.takeIf { identityMatches(it.data, trackId, title, artist) }
+        val langCached = if (translate) {
+            readCachedLyrics(langDiskFile)
+                ?.takeIf { identityMatches(it.data, trackId, title, artist) }
+                ?.takeIf { translationCompleteness(it.data.lines) > 0.0 }
+                ?.takeIf { cached ->
+                    /* A translation of a different base lyric set
+                       (e.g. the old plain lines after a synced
+                       upgrade) is not this track's translation. */
+                    val hash = cached.sourceLinesHash
+                    val base = baseCached
+                    hash == null || base == null ||
+                        hash == sourceLinesHash(base.data.lines)
+                }
+        } else {
+            null
+        }
+
+        val memLang = if (translate) getMemCache(cacheKey) else null
+        val memBase = getMemCache(trackId)
+        if (translate && memLang != null &&
+            translationCompleteness(memLang.data.lines) > 0.0 &&
+            !needsRevalidation(
+                memLang.data, memLang.cachedAtMs,
+                translationCompleteness(memLang.data.lines) >= TRANSLATION_COMPLETE_RATIO,
+                duration
+            )
+        ) {
+            clearNegativeCache(trackId, emptyMarker)
+            return@withContext memLang.data
+        }
+        if (!translate && memBase != null &&
+            !needsRevalidation(memBase.data, memBase.cachedAtMs, null, duration)
+        ) {
+            clearNegativeCache(trackId, emptyMarker)
+            return@withContext memBase.data
+        }
+
+        if (!lyricsFetchAllowed()) return@withContext null
+        if (translate && langCached != null &&
+            !needsRevalidation(
+                langCached.data, langCached.cachedAtMs,
+                langCached.translationComplete, duration
+            )
+        ) {
+            clearNegativeCache(trackId, emptyMarker)
+            putMemCache(cacheKey, langCached.data, langCached.cachedAtMs)
+            return@withContext langCached.data
+        }
+
+        if (baseCached != null &&
+            !needsRevalidation(baseCached.data, baseCached.cachedAtMs, null, duration)
+        ) {
+            clearNegativeCache(trackId, emptyMarker)
+            putMemCache(trackId, baseCached.data, baseCached.cachedAtMs)
+            if (!translate) return@withContext baseCached.data
+            val translatedLines = hybridTranslateLines(
+                baseCached.data.lines, targetLang, baseCached.data.title,
+                baseCached.data.artist, baseCached.data.durationSeconds,
+                baseCached.data.musixmatchId, baseCached.data.trackId,
+                baseCached.data.musixmatchHasTranslations
+            )
+            val localized = baseCached.data.copy(lines = translatedLines)
+            val newCompleteness = translationCompleteness(translatedLines)
+            val oldCompleteness = langCached?.let {
+                translationCompleteness(it.data.lines)
+            } ?: 0.0
+            if (langCached != null && newCompleteness < oldCompleteness) {
+                /* Retranslation did worse than what is already
+                   cached: serve the old translation, keep its file. */
+                putMemCache(cacheKey, langCached.data, langCached.cachedAtMs)
+                return@withContext langCached.data
+            }
+            if (newCompleteness > 0.0) {
+                /* Partial translations are written flagged as such
+                   and expire on the short TTL instead of becoming
+                   the permanent final translation. */
+                writeLyricsCache(langDiskFile, localized)
+                putMemCache(cacheKey, localized)
+            }
+            return@withContext localized
+        }
+
+        /* Stale/plain/expired positive entries become the fallback:
+           they are served if revalidation finds nothing better,
+           and are only replaced by a final-quality result. */
+        var fallbackLyrics: LyricsData? = baseCached?.data
+            ?: memBase?.data?.takeIf { identityMatches(it, trackId, title, artist) }
+        var fallbackTranslated: LyricsData? = langCached?.data
+            ?: memLang?.data?.takeIf {
+                identityMatches(it, trackId, title, artist) &&
+                    translationCompleteness(it.lines) > 0.0
+            }
+        if (fallbackLyrics == null && fallbackTranslated != null) {
+            fallbackLyrics = fallbackTranslated.copy(
+                lines = fallbackTranslated.lines.map { it.copy(translation = null) }
+            )
+        }
+
+        if (fallbackLyrics == null) {
+            /* Negative cache, checked only when no positive entry
+               exists. Future timestamps never count as fresh. */
+            val negativeAtMs = synchronized(negativeCache) { negativeCache.get(trackId) }
+                ?: if (emptyMarker.exists()) emptyMarker.lastModified() else null
+            if (negativeAtMs != null && isFresh(negativeAtMs, NEGATIVE_CACHE_TTL)) {
+                synchronized(negativeCache) { negativeCache.put(trackId, negativeAtMs) }
                 return@withContext null
             }
         }
 
-        synchronized(memCache) {
-            if (autoTranslate) {
-                memCache.get(cacheKey)?.let { return@withContext it }
-            } else {
-                memCache.get(trackId)?.let { return@withContext it }
-            }
-        }
-
-        val langDiskFile = lyricsCacheFile("${trackId}_${targetLang.deeplCode}", "json")
-        val baseDiskFile = lyricsCacheFile(trackId, "json")
-
-        if (autoTranslate && langDiskFile.exists()) {
-            try {
-                if (langDiskFile.length() > MAX_DISK_CACHE_FILE_BYTES) {
-                    /* Corrupted/oversized cache entry: drop it instead of OOMing on read.*/
-                    langDiskFile.delete()
-                } else {
-                    val cached = parseLyricsJson(langDiskFile.readText())
-                    if (cached != null && cached.lines.any { !it.translation.isNullOrBlank() }) {
-                        synchronized(memCache) {
-                            putMemCache(cacheKey, cached)
-                        }
-                        return@withContext cached
-                    } else {
-                        langDiskFile.delete()
-                    }
-                }
-            } catch (e: Exception) {
-                Log.d("LyricsRepository", "Disk cache read error: ${e.message}")
-            }
-        }
-
-        if (baseDiskFile.exists()) {
-            try {
-                if (baseDiskFile.length() > MAX_DISK_CACHE_FILE_BYTES) {
-                    baseDiskFile.delete()
-                } else {
-                    val cached = parseLyricsJson(baseDiskFile.readText())
-                    if (cached != null) {
-                        if (!autoTranslate) {
-                            synchronized(memCache) { putMemCache(trackId, cached) }
-                            return@withContext cached
-                        }
-                        val translatedLines = hybridTranslateLines(cached.lines, targetLang, cached.title, cached.artist, cached.durationSeconds, cached.musixmatchId, cached.trackId, cached.musixmatchHasTranslations)
-                        val localized = cached.copy(lines = translatedLines)
-                        val hasTranslation = translatedLines.any { !it.translation.isNullOrBlank() }
-                        synchronized(memCache) {
-                            putMemCache(trackId, cached)
-                            if (hasTranslation) {
-                                putMemCache(cacheKey, localized)
-                            }
-                        }
-                        if (hasTranslation) {
-                            try {
-                                writeLyricsCache(langDiskFile, localized)
-                            } catch (_: Exception) {}
-                        }
-                        return@withContext localized
-                    } else {
-                        baseDiskFile.delete()
-                    }
-                }
-            } catch (e: Exception) {
-                Log.d("LyricsRepository", "Base disk cache read error: ${e.message}")
-            }
-        }
-
-        val emptyMarker = lyricsCacheFile(trackId, "empty")
-        if (emptyMarker.exists() && System.currentTimeMillis() - emptyMarker.lastModified() < NEGATIVE_CACHE_TTL) {
-            synchronized(negativeCache) { negativeCache.put(trackId, emptyMarker.lastModified()) }
-            return@withContext null
-        }
+        /* Re-check after the local cache reads: opt-out may have
+           landed while they ran, and no provider may be contacted
+           after it. The same re-check repeats before each later
+           provider stage below. */
+        if (!lyricsFetchAllowed()) return@withContext null
 
         val cleanTitle = cleanSearchTerm(title)
         val cleanArtist = cleanSearchTerm(artist)
@@ -516,7 +762,7 @@ class LyricsRepository(private val context: Context) {
             MusixmatchResult.Error
         } else {
             withTimeoutOrNull(MUSIXMATCH_LYRICS_TIMEOUT_MS) {
-                MusixmatchSource.fetchLyrics(appContext, trackId, cleanTitle, cleanArtist, durationSeconds)
+                MusixmatchSource.fetchLyrics(appContext, trackId, cleanTitle, cleanArtist, duration)
             } ?: run {
                 musixmatchTimedOut = true
                 MusixmatchResult.Error
@@ -535,12 +781,12 @@ class LyricsRepository(private val context: Context) {
                 val candidate = musixmatchResult.value.data.copy(
                     lines = sanitizedLines,
                     musixmatchId = musixmatchResult.value.commontrackId,
-                    durationSeconds = durationSeconds,
+                    durationSeconds = duration,
                     musixmatchHasTranslations = musixmatchResult.value.hasTranslations
                 )
                 /* Plain Musixmatch must never beat a synced legacy
                    result, and neither may a truncated subtitle. */
-                if (isMusixmatchFinal(candidate, durationSeconds)) {
+                if (isMusixmatchFinal(candidate, duration)) {
                     lyrics = candidate
                 } else {
                     musixmatchFallback = candidate
@@ -568,44 +814,61 @@ class LyricsRepository(private val context: Context) {
            longer cancels LRCLIB (which might still be synced), and
            plain legacy results are discarded in favor of the
            candidate. Without a candidate the old behavior is kept
-           exactly — first valid legacy hit wins. */
+           exactly — first valid legacy hit wins.
+
+           Search-matched legacy candidates must also pass the
+           final-quality bar (enough lines, synced coverage of the
+           known duration): a far-off-duration or truncated
+           candidate is rejected as Error, so it is neither shown
+           nor cached nor counted as verified-empty. */
+        if (!lyricsFetchAllowed()) return@withContext null
+
+        fun legacyCandidate(result: LyricsFetchResult): LyricsData? {
+            val success = result as? LyricsFetchResult.Success ?: return null
+            val sanitizedLines = LrcParser.sanitizeLines(success.data.lines)
+            if (!isValidLyricsLines(sanitizedLines)) return null
+            val candidate = success.data.copy(
+                lines = sanitizedLines,
+                durationSeconds = duration
+            )
+            return candidate.takeIf { isFinalQuality(it, duration) }
+        }
+
         val liriqoResult: LyricsFetchResult? = if (lyrics != null) null else coroutineScope {
             val liriqoDeferred = async(Dispatchers.IO) {
                 withTimeoutOrNull(PROVIDER_TIMEOUT_MS) {
-                    fetchFromLiriqo(trackId, title, artist, cleanTitle, cleanArtist, durationSeconds)
+                    fetchFromLiriqo(trackId, title, artist, cleanTitle, cleanArtist, duration)
                 } ?: LyricsFetchResult.Error
             }
             val lrclibDeferred = async(Dispatchers.IO) {
                 withTimeoutOrNull(PROVIDER_TIMEOUT_MS) {
-                    fetchFromLrclib(trackId, cleanTitle, cleanArtist, title, artist, durationSeconds)
+                    fetchFromLrclib(trackId, cleanTitle, cleanArtist, title, artist, duration)
                 } ?: LyricsFetchResult.Error
             }
-            val liriqo = liriqoDeferred.await()
-            val liriqoLyrics = (liriqo as? LyricsFetchResult.Success)?.let { success ->
-                val sanitizedLines = LrcParser.sanitizeLines(success.data.lines)
-                if (isValidLyricsLines(sanitizedLines)) {
-                    success.data.copy(lines = sanitizedLines, durationSeconds = durationSeconds)
-                } else {
-                    null
-                }
+            val liriqoRaw = liriqoDeferred.await()
+            val liriqoLyrics = legacyCandidate(liriqoRaw)
+            val liriqo = if (liriqoRaw is LyricsFetchResult.Success && liriqoLyrics == null) {
+                LyricsFetchResult.Error
+            } else {
+                liriqoRaw
             }
             if (liriqoLyrics != null && (musixmatchFallback == null || liriqoLyrics.isSynced)) {
                 lyrics = liriqoLyrics
                 lrclibDeferred.cancel()
             } else {
-                val lrclibResult = lrclibDeferred.await()
-                lastLrclibResult = lrclibResult
-                if (lrclibResult is LyricsFetchResult.Success) {
-                    val sanitizedLines = LrcParser.sanitizeLines(lrclibResult.data.lines)
-                    if (isValidLyricsLines(sanitizedLines)) {
-                        val lrclibLyrics = lrclibResult.data.copy(
-                            lines = sanitizedLines,
-                            durationSeconds = durationSeconds
-                        )
-                        if (musixmatchFallback == null || lrclibLyrics.isSynced) {
-                            lyrics = lrclibLyrics
-                        }
-                    }
+                val lrclibRaw = lrclibDeferred.await()
+                val lrclibLyrics = legacyCandidate(lrclibRaw)
+                lastLrclibResult = if (
+                    lrclibRaw is LyricsFetchResult.Success && lrclibLyrics == null
+                ) {
+                    LyricsFetchResult.Error
+                } else {
+                    lrclibRaw
+                }
+                if (lrclibLyrics != null &&
+                    (musixmatchFallback == null || lrclibLyrics.isSynced)
+                ) {
+                    lyrics = lrclibLyrics
                 }
             }
             liriqo
@@ -618,97 +881,197 @@ class LyricsRepository(private val context: Context) {
             lyrics = musixmatchFallback
         }
 
+        if (!lyricsFetchAllowed()) return@withContext null
+
         if (lyrics == null) {
             val ytResult = withTimeoutOrNull(PROVIDER_TIMEOUT_MS) {
                 fetchFromYoutubeInternal(trackId, title, artist)
             } ?: YtmLyricsOutcome.Unavailable
             lastYoutubeResult = ytResult
             if (ytResult is YtmLyricsOutcome.Found) {
-                lyrics = ytResult.data.copy(durationSeconds = durationSeconds)
+                lyrics = ytResult.data.copy(durationSeconds = duration)
             }
         }
 
+        /* Opt-out during the last provider call: discard the result
+           instead of caching or displaying it. */
+        if (!lyricsFetchAllowed()) return@withContext null
+
         val foundLyrics = lyrics
         if (foundLyrics != null) {
-            /* Finding 7: bound the aggregate text before the base
-               disk-cache write. Musixmatch/Liriqo/LRCLIB lines are
-               already sanitized above (idempotent here); the YTM
-               plain-text path is not, and the UI sanitizes for
-               display anyway, so this only stops crafted YTM text
-               from being retained/cached whole. */
+            /* Finding 7: bound the aggregate text before any cache
+               write. Musixmatch/Liriqo/LRCLIB lines are already
+               sanitized above (idempotent here); the YTM plain-text
+               path is not, and the UI sanitizes for display anyway,
+               so this only stops crafted YTM text from being
+               retained/cached whole. */
             var currentLyrics = foundLyrics.copy(
                 lines = LrcParser.sanitizeLines(foundLyrics.lines)
             )
-            try {
-                /* No prune here: writeLyricsCache prunes first. */
-                writeLyricsCache(baseDiskFile, currentLyrics)
-                if (emptyMarker.exists()) emptyMarker.delete()
-            } catch (_: Exception) {}
+            /* A revalidation that only found plain/low-quality
+               lyrics again does not replace a cached entry: the
+               cached one (possibly synced) stays the answer. */
+            val keepFallback = fallbackLyrics != null &&
+                (!isFinalQuality(currentLyrics, duration) ||
+                    (fallbackLyrics.isSynced && !currentLyrics.isSynced))
+            if (keepFallback) {
+                currentLyrics = fallbackLyrics!!
+            }
+            /* Any success clears the negative cache in memory and
+               on disk, even if the positive write below fails. */
+            clearNegativeCache(trackId, emptyMarker)
+            val cacheable = isFinalQuality(currentLyrics, duration)
+            if (cacheable && !keepFallback) {
+                writeLyricsCache(
+                    baseDiskFile,
+                    currentLyrics.copy(
+                        lines = currentLyrics.lines.map {
+                            it.copy(translation = null)
+                        }
+                    )
+                )
+                /* A synced upgrade invalidates a translation of the
+                   old line set; it is replaced only by a translation
+                   of the new lines below, never served over them. */
+                if (fallbackTranslated != null &&
+                    sourceLinesHash(fallbackTranslated.lines) !=
+                    sourceLinesHash(currentLyrics.lines)
+                ) {
+                    fallbackTranslated = null
+                }
+            } else if (keepFallback && !currentLyrics.isSynced && duration > 0L &&
+                currentLyrics.durationSeconds != duration
+            ) {
+                /* Plain entry revalidated against the corrected
+                   duration and still plain: record the duration it
+                   was checked against so the resync path does not
+                   refetch on every play. */
+                currentLyrics = currentLyrics.copy(durationSeconds = duration)
+                writeLyricsCache(
+                    baseDiskFile,
+                    currentLyrics.copy(
+                        lines = currentLyrics.lines.map {
+                            it.copy(translation = null)
+                        }
+                    )
+                )
+            }
 
             val rawLyrics = currentLyrics
             var translatedReady = false
-            if (autoTranslate && currentLyrics.lines.isNotEmpty()) {
-                val translatedLines = hybridTranslateLines(currentLyrics.lines, targetLang, currentLyrics.title, currentLyrics.artist, currentLyrics.durationSeconds, currentLyrics.musixmatchId, currentLyrics.trackId, currentLyrics.musixmatchHasTranslations)
-                currentLyrics = currentLyrics.copy(lines = translatedLines)
-                translatedReady = translatedLines.any { !it.translation.isNullOrBlank() }
-                if (translatedReady) {
-                    try {
+            if (translate && currentLyrics.lines.isNotEmpty()) {
+                val translatedLines = hybridTranslateLines(
+                    currentLyrics.lines, targetLang, currentLyrics.title,
+                    currentLyrics.artist, currentLyrics.durationSeconds,
+                    currentLyrics.musixmatchId, currentLyrics.trackId,
+                    currentLyrics.musixmatchHasTranslations
+                )
+                val newCompleteness = translationCompleteness(translatedLines)
+                val oldCompleteness = fallbackTranslated?.let {
+                    translationCompleteness(it.lines)
+                } ?: 0.0
+                if (fallbackTranslated != null && newCompleteness < oldCompleteness) {
+                    currentLyrics = fallbackTranslated!!
+                    translatedReady = true
+                } else {
+                    currentLyrics = currentLyrics.copy(lines = translatedLines)
+                    translatedReady = newCompleteness > 0.0
+                    if (translatedReady && (cacheable || keepFallback)) {
                         writeLyricsCache(langDiskFile, currentLyrics)
-                    } catch (_: Exception) {}
+                    }
                 }
+            } else if (translate && fallbackTranslated != null) {
+                currentLyrics = fallbackTranslated!!
+                translatedReady = true
             }
             lyrics = currentLyrics
 
-            synchronized(memCache) {
+            if (cacheable || keepFallback) {
                 putMemCache(trackId, rawLyrics)
-                if (autoTranslate && translatedReady) {
+                if (translate && translatedReady) {
                     putMemCache(cacheKey, currentLyrics)
                 }
             }
-        } else {
-            /* Negative-cache rules:
-               - Musixmatch Empty + legacy verified-empty: 7 days.
-               - Musixmatch Error (or skipped by the circuit breaker) +
-                 legacy verified-empty: effectively 24 hours, encoded
-                 by backdating the timestamp/marker against the 7-day
-                 TTL. Musixmatch never verified this track, so a week
-                 would mask its recovery; zero would re-run the whole
-                 legacy chain on every playback of a lyric-less track.
-               - Anything else: no negative cache. A Success whose
-                 lines were rejected by isValidLyricsLines() may still
-                 contain real lyrics (over-aggressive filtering), and
-                 a legacy network error means emptiness was never
-                 verified. A used Musixmatch fallback candidate never
-                 reaches here — it is a success above. */
-            val legacyVerifiedEmpty = liriqoResult is LyricsFetchResult.Empty &&
-                (lastLrclibResult == null || lastLrclibResult is LyricsFetchResult.Empty) &&
-                (lastYoutubeResult == null || lastYoutubeResult is YtmLyricsOutcome.NotFound)
-            val negativeCacheTimestampMs: Long? = when {
-                !legacyVerifiedEmpty -> null
-                lastMusixmatchResult is MusixmatchResult.Empty ->
-                    System.currentTimeMillis()
-                lastMusixmatchResult is MusixmatchResult.Error ->
-                    System.currentTimeMillis() -
-                        (NEGATIVE_CACHE_TTL - NEGATIVE_CACHE_TTL_MUSIXMATCH_ERROR_MS)
-                else -> null /* rejected Musixmatch Success blocks it */
+        } else if (fallbackLyrics != null) {
+            /* Revalidation found nothing (providers empty or
+               erroring): the stale/plain entry is still the best
+               answer. It is served, the negative cache is cleared,
+               and the in-memory entry is refreshed so this process
+               does not refetch on every play; the disk entry keeps
+               its old timestamp, so the next process revalidates. */
+            clearNegativeCache(trackId, emptyMarker)
+            val served = fallbackLyrics!!.copy(
+                durationSeconds = if (duration > 0L) {
+                    duration
+                } else {
+                    fallbackLyrics.durationSeconds
+                }
+            )
+            putMemCache(trackId, served)
+            lyrics = if (translate) {
+                val oldTranslated = fallbackTranslated
+                if (oldTranslated != null) {
+                    putMemCache(cacheKey, oldTranslated)
+                    oldTranslated
+                } else {
+                    val translatedLines = hybridTranslateLines(
+                        served.lines, targetLang, served.title, served.artist,
+                        served.durationSeconds, served.musixmatchId,
+                        served.trackId, served.musixmatchHasTranslations
+                    )
+                    val localized = served.copy(lines = translatedLines)
+                    if (translationCompleteness(translatedLines) > 0.0) {
+                        writeLyricsCache(langDiskFile, localized)
+                        putMemCache(cacheKey, localized)
+                    }
+                    localized
+                }
+            } else {
+                served
             }
-
-            if (negativeCacheTimestampMs != null) {
+        } else {
+            /* Negative-cache rules (Batch 3): the 7-day marker is
+               written only when every provider that ran verified
+               emptiness — Musixmatch Empty, Liriqo Empty, LRCLIB
+               Empty, and YTM NotFound. Any Error/Unavailable
+               (network failure, 429, 5xx, timeout, circuit-breaker
+               skip, rejected wrong/truncated candidate) or a
+               rejected Musixmatch Success means emptiness was never
+               verified, so nothing is negative-cached and the next
+               playback retries. */
+            val verifiedEmpty = lastMusixmatchResult is MusixmatchResult.Empty &&
+                liriqoResult is LyricsFetchResult.Empty &&
+                lastLrclibResult is LyricsFetchResult.Empty &&
+                lastYoutubeResult is YtmLyricsOutcome.NotFound
+            if (verifiedEmpty) {
+                val nowMs = System.currentTimeMillis()
                 synchronized(negativeCache) {
-                    negativeCache.put(trackId, negativeCacheTimestampMs)
+                    negativeCache.put(trackId, nowMs)
                 }
                 try {
                     /* Finding 5: markers count against the same
                        cache budget; prune before creating one so a
                        run of lyric-less tracks cannot accumulate
-                       them without bound. */
+                       them without bound. Written via temp+rename
+                       with the timestamp set before the rename, so
+                       a reader never sees a marker with a wrong
+                       (just-created) mtime. */
                     pruneDiskCacheIfNeeded()
-                    if (!emptyMarker.exists()) emptyMarker.createNewFile()
-                    emptyMarker.setLastModified(negativeCacheTimestampMs)
+                    val tempMarker = File(
+                        diskCacheDir,
+                        emptyMarker.name + ".tmp." + System.nanoTime().toString()
+                    )
+                    if (tempMarker.createNewFile()) {
+                        tempMarker.setLastModified(nowMs)
+                        if (!tempMarker.renameTo(emptyMarker)) {
+                            tempMarker.delete()
+                        }
+                    }
                 } catch (_: Exception) {}
             }
         }
 
+        if (lyrics != null && !lyricsFetchAllowed()) return@withContext null
         lyrics
     }
 
@@ -721,7 +1084,12 @@ class LyricsRepository(private val context: Context) {
                new file/marker, so pruning only past 500 would still
                let every write land at 501. */
             if (remaining >= 500 || totalBytes > MAX_DISK_CACHE_TOTAL_BYTES) {
+                /* Files touched in the last minute are exempt: they
+                   may be a concurrent writer's temp file or an entry
+                   another coroutine just renamed into place. */
+                val pruneCutoffMs = System.currentTimeMillis() - 60_000L
                 for (file in files.sortedBy { it.lastModified() }) {
+                    if (file.lastModified() > pruneCutoffMs) continue
                     if (remaining <= 400 && totalBytes <= MAX_DISK_CACHE_TOTAL_BYTES) break
                     val length = file.length()
                     if (file.delete()) {
@@ -756,19 +1124,19 @@ class LyricsRepository(private val context: Context) {
         var sawError = false
         if (trackId.isNotBlank() && trackId.length in 10..12) {
             val url = "https://api.liriqo-alfarrizi.my.id/v1/lyrics?v=${URLEncoder.encode(trackId, "UTF-8")}"
-            val res = queryLiriqoApi(url, trackId, title, artist, durationMs)
+            val res = queryLiriqoApi(url, trackId, title, artist, durationMs, trackId)
             if (res is LyricsFetchResult.Success) return@withContext res
             if (res is LyricsFetchResult.Error) sawError = true
         }
 
         val directUrl = buildLiriqoSearchUrl(title, artist, durationSeconds)
-        val directRes = queryLiriqoApi(directUrl, trackId, title, artist, durationMs)
+        val directRes = queryLiriqoApi(directUrl, trackId, title, artist, durationMs, null)
         if (directRes is LyricsFetchResult.Success) return@withContext directRes
         if (directRes is LyricsFetchResult.Error) sawError = true
 
         if (cleanTitle != title || cleanArtist != artist) {
             val cleanUrl = buildLiriqoSearchUrl(cleanTitle, cleanArtist, durationSeconds)
-            val cleanRes = queryLiriqoApi(cleanUrl, trackId, title, artist, durationMs)
+            val cleanRes = queryLiriqoApi(cleanUrl, trackId, title, artist, durationMs, null)
             if (cleanRes is LyricsFetchResult.Success) return@withContext cleanRes
             if (cleanRes is LyricsFetchResult.Error) sawError = true
         }
@@ -796,7 +1164,8 @@ class LyricsRepository(private val context: Context) {
         trackId: String,
         title: String,
         artist: String,
-        durationMs: Long
+        durationMs: Long,
+        expectedVideoId: String?
     ): LyricsFetchResult {
         return try {
             val request = Request.Builder()
@@ -810,27 +1179,55 @@ class LyricsRepository(private val context: Context) {
                 resp.code to readBodyCapped(resp.body)
             }
 
-            if (code == 200 && !body.isNullOrBlank() && JsonGuard.depthExceeds(body)) {
-                /* Finding 12: over-nested provider JSON is a malformed
-                   response (Error, never verified-empty), rejected
-                   before either parser recurses on it. */
+            if (code == 200 && !body.isNullOrBlank() &&
+                JsonGuard.exceeds(body, JsonGuard.MAX_JSON_DEPTH, 200_000)
+            ) {
+                /* Finding 12: over-nested/over-large provider JSON is
+                   a malformed response (Error, never verified-empty),
+                   rejected before either parser recurses on it. */
                 LyricsFetchResult.Error
             } else if (code == 200 && !body.isNullOrBlank()) {
-                val lyricsData = com.ayashii.kuro.data.native.KuroNativeCore.parseLiriqo(
-                    rawJson = body,
-                    durationMs = durationMs,
-                    trackId = trackId,
-                    title = title,
-                    artist = artist
-                )
-                if (lyricsData != null && isValidLyricsLines(lyricsData.lines)) {
-                    LyricsFetchResult.Success(lyricsData)
-                } else {
-                    LyricsFetchResult.Empty
+                /* Classify before parsing lyrics: a body that is not
+                   the documented shape (no tracks array) or that
+                   answers a videoId query with a different video is
+                   Error, not verified-empty. Only an actually-empty
+                   tracks array, or tracks with no usable lines, is
+                   Empty. */
+                val root = try {
+                    JSONObject(body)
+                } catch (_: Exception) {
+                    null
                 }
-            } else if (code == 404 || code == 400) {
+                val tracks = root?.optJSONArray("tracks")
+                val responseVideoId = root?.optString("videoId", "")?.take(64)
+                when {
+                    root == null || tracks == null -> LyricsFetchResult.Error
+                    expectedVideoId != null && !responseVideoId.isNullOrBlank() &&
+                        responseVideoId != expectedVideoId ->
+                        LyricsFetchResult.Error
+                    tracks.length() == 0 -> LyricsFetchResult.Empty
+                    else -> {
+                        val lyricsData =
+                            com.ayashii.kuro.data.native.KuroNativeCore.parseLiriqo(
+                                rawJson = body,
+                                durationMs = durationMs,
+                                trackId = trackId,
+                                title = title,
+                                artist = artist
+                            )
+                        if (lyricsData != null && isValidLyricsLines(lyricsData.lines)) {
+                            LyricsFetchResult.Success(lyricsData)
+                        } else {
+                            LyricsFetchResult.Empty
+                        }
+                    }
+                }
+            } else if (code == 404) {
                 LyricsFetchResult.Empty
             } else {
+                /* 400/401/403/429/5xx and transport failures prove
+                   nothing about whether lyrics exist: Error, never
+                   negative-cached. */
                 LyricsFetchResult.Error
             }
         } catch (e: CancellationException) {
@@ -867,10 +1264,23 @@ class LyricsRepository(private val context: Context) {
            empty, so no 7-day negative cache is written. Only 404 /
            an actually-empty search with no prior error is Empty. */
         var sawError = false
+        /* A candidate that exists but fails identity matching is
+           not verified absence: it blocks the negative cache
+           (Error) even if the search below comes back empty. */
+        var sawRejectedCandidate = false
         when (val exact = queryLrclibGet(cleanTitle, cleanArtist, durationSeconds)) {
-            is LrclibResult.Value -> return@withContext buildLrclibResult(
-                exact.value, trackId = trackId, title = title, artist = artist
-            )
+            is LrclibResult.Value -> {
+                if (lrclibCandidateMatches(
+                        exact.value, cleanTitle, cleanArtist, title, artist,
+                        durationSeconds
+                    )
+                ) {
+                    return@withContext buildLrclibResult(
+                        exact.value, trackId = trackId, title = title, artist = artist
+                    )
+                }
+                sawRejectedCandidate = true
+            }
             LrclibResult.Error -> sawError = true
             LrclibResult.NotFound -> Unit
         }
@@ -878,28 +1288,25 @@ class LyricsRepository(private val context: Context) {
         val candidates = when (val search = queryLrclibSearch(cleanTitle, cleanArtist)) {
             is LrclibResult.Value -> search.value
             LrclibResult.Error -> return@withContext LyricsFetchResult.Error
-            LrclibResult.NotFound -> return@withContext if (sawError) {
+            LrclibResult.NotFound -> return@withContext if (sawError || sawRejectedCandidate) {
                 LyricsFetchResult.Error
             } else {
                 LyricsFetchResult.Empty
             }
         }
         if (candidates.isEmpty()) {
-            return@withContext if (sawError) {
+            return@withContext if (sawError || sawRejectedCandidate) {
                 LyricsFetchResult.Error
             } else {
                 LyricsFetchResult.Empty
             }
         }
 
-        val best = pickBestLrclibCandidate(candidates, durationSeconds)
-            ?: return@withContext if (sawError) {
-                LyricsFetchResult.Error
-            } else {
-                LyricsFetchResult.Empty
-            }
+        val best = pickBestLrclibCandidate(
+            candidates, cleanTitle, cleanArtist, title, artist, durationSeconds
+        ) ?: return@withContext LyricsFetchResult.Error
         val result = buildLrclibResult(best, trackId = trackId, title = title, artist = artist)
-        if (sawError && result is LyricsFetchResult.Empty) {
+        if ((sawError || sawRejectedCandidate) && result is LyricsFetchResult.Empty) {
             LyricsFetchResult.Error
         } else {
             result
@@ -1012,14 +1419,93 @@ class LyricsRepository(private val context: Context) {
         }
     }
 
-    private fun pickBestLrclibCandidate(candidates: List<JSONObject>, durationSeconds: Long): JSONObject? {
-        val withSynced = candidates.filter { it.optString("syncedLyrics", "").isNotBlank() }
-        val pool = if (withSynced.isNotEmpty()) withSynced else candidates
-        if (durationSeconds <= 0) return pool.firstOrNull()
+    /* Identity gate for an LRCLIB candidate, mirroring the
+       Musixmatch gates: title/artist similarity, version markers
+       (live/remix/...) must agree, an instrumental entry never
+       matches, and a known duration differing by more than 12 s
+       is a different edit and is rejected outright — the old code
+       fell back to the first candidate however far its duration
+       was, and that wrong-song lyric was then cached permanently.
+       A candidate with no duration only matches on a near-exact
+       title+artist. */
+    private fun lrclibCandidateMatches(
+        candidate: JSONObject,
+        cleanTitle: String,
+        cleanArtist: String,
+        rawTitle: String,
+        rawArtist: String,
+        durationSeconds: Long
+    ): Boolean {
+        if (candidate.optBoolean("instrumental", false)) return false
+        val candidateTitle = candidate.optString("trackName", "").take(500)
+        val candidateArtist = candidate.optString("artistName", "").take(500)
+        if (candidateTitle.isBlank()) return false
+        if (MusixmatchSource.versionMarkers("$rawTitle $rawArtist") !=
+            MusixmatchSource.versionMarkers("$candidateTitle $candidateArtist")
+        ) {
+            return false
+        }
+        val titleSim = MusixmatchSource.similarity(
+            MusixmatchSource.normalizeForMatch(cleanTitle),
+            MusixmatchSource.normalizeForMatch(candidateTitle)
+        )
+        if (titleSim < 0.70) return false
+        val artistSim = if (cleanArtist.isBlank() || candidateArtist.isBlank()) {
+            null
+        } else {
+            MusixmatchSource.similarity(
+                MusixmatchSource.normalizeForMatch(cleanArtist),
+                MusixmatchSource.normalizeForMatch(candidateArtist)
+            )
+        }
+        if (artistSim != null && artistSim < 0.60) return false
+        if (artistSim == null && cleanArtist.isNotBlank() && titleSim < 0.95) {
+            return false
+        }
+        val candidateDuration = candidate.optDouble("duration", 0.0)
+        if (durationSeconds > 0L) {
+            if (candidateDuration > 0.0) {
+                if (kotlin.math.abs(candidateDuration - durationSeconds) > 12.0) {
+                    return false
+                }
+            } else if (titleSim < 0.95 || (artistSim != null && artistSim < 0.85)) {
+                return false
+            }
+        }
+        return true
+    }
 
-        val scored = pool.map { it to kotlin.math.abs(it.optDouble("duration", 0.0) - durationSeconds) }
-        val best = scored.minByOrNull { it.second } ?: return pool.firstOrNull()
-        return if (best.second <= 3.0) best.first else pool.firstOrNull()
+    private fun pickBestLrclibCandidate(
+        candidates: List<JSONObject>,
+        cleanTitle: String,
+        cleanArtist: String,
+        rawTitle: String,
+        rawArtist: String,
+        durationSeconds: Long
+    ): JSONObject? {
+        val pool = candidates.filter {
+            lrclibCandidateMatches(
+                it, cleanTitle, cleanArtist, rawTitle, rawArtist, durationSeconds
+            )
+        }
+        if (pool.isEmpty()) return null
+        return pool.maxByOrNull { candidate ->
+            val syncedBonus =
+                if (candidate.optString("syncedLyrics", "").isNotBlank()) 2.0 else 0.0
+            val titleSim = MusixmatchSource.similarity(
+                MusixmatchSource.normalizeForMatch(cleanTitle),
+                MusixmatchSource.normalizeForMatch(
+                    candidate.optString("trackName", "").take(500)
+                )
+            )
+            val candidateDuration = candidate.optDouble("duration", 0.0)
+            val durationPenalty = if (durationSeconds > 0L && candidateDuration > 0.0) {
+                kotlin.math.abs(candidateDuration - durationSeconds).coerceAtMost(12.0) / 24.0
+            } else {
+                0.25
+            }
+            syncedBonus + titleSim - durationPenalty
+        }
     }
 
     private fun buildLrclibResult(candidate: JSONObject, trackId: String, title: String, artist: String): LyricsFetchResult {
@@ -1106,34 +1592,69 @@ class LyricsRepository(private val context: Context) {
         targetLang: LyricsLanguage = resolveTargetLang()
     ): LyricsData = withContext(Dispatchers.IO) {
         if (lyrics.lines.isEmpty()) return@withContext lyrics
+        /* Retranslate entry point (language change, Translate
+           toggle): with lyrics fetch or auto-translate off, return
+           the input untouched — no provider upload and no cached
+           translation served. Callers that mean "translate now"
+           (the lyrics sheet toggle/language picker) turn
+           auto-translate on before calling, so they still work. */
+        if (!translationAllowed()) return@withContext lyrics
         val cacheKey = "${lyrics.trackId}_${targetLang.deeplCode}"
         val langDiskFile = lyricsCacheFile("${lyrics.trackId}_${targetLang.deeplCode}", "json")
-        if (langDiskFile.exists()) {
-            try {
-                if (langDiskFile.length() > MAX_DISK_CACHE_FILE_BYTES) {
-                    langDiskFile.delete()
-                    return@withContext lyrics
+        /* The previously cached translation for this exact line set
+           is the floor: a failed or worse retranslation serves it
+           and never deletes or overwrites it. The reader does not
+           delete on parse failure/oversize either. */
+        val oldCached = readCachedLyrics(langDiskFile)
+            ?.takeIf { it.data.trackId == lyrics.trackId }
+            ?.takeIf { translationCompleteness(it.data.lines) > 0.0 }
+            ?.takeIf { cached ->
+                val hash = cached.sourceLinesHash
+                if (hash != null) {
+                    hash == sourceLinesHash(lyrics.lines)
+                } else {
+                    cached.data.lines.size == lyrics.lines.size &&
+                        cached.data.lines.indices.all { idx ->
+                            cached.data.lines[idx].text == lyrics.lines[idx].text
+                        }
                 }
-                val cached = parseLyricsJson(langDiskFile.readText())
-                if (cached != null && cached.lines.any { !it.translation.isNullOrBlank() }) {
-                    synchronized(memCache) {
-                        putMemCache(cacheKey, cached)
-                    }
-                    return@withContext cached
-                }
-            } catch (_: Exception) {}
+            }
+        if (oldCached != null &&
+            translationCompleteness(oldCached.data.lines) >= TRANSLATION_COMPLETE_RATIO &&
+            isFresh(
+                oldCached.cachedAtMs,
+                positiveTtlMs(oldCached.data, oldCached.translationComplete)
+            )
+        ) {
+            putMemCache(cacheKey, oldCached.data, oldCached.cachedAtMs)
+            return@withContext oldCached.data
         }
 
-        val translatedLines = hybridTranslateLines(lyrics.lines, targetLang, lyrics.title, lyrics.artist, lyrics.durationSeconds, lyrics.musixmatchId, lyrics.trackId, lyrics.musixmatchHasTranslations)
-        val result = lyrics.copy(lines = translatedLines)
-        if (translatedLines.any { !it.translation.isNullOrBlank() }) {
-            synchronized(memCache) {
-                putMemCache(cacheKey, result)
-            }
-            try {
-                writeLyricsCache(langDiskFile, result)
-            } catch (_: Exception) {}
+        val translatedLines = hybridTranslateLines(
+            lyrics.lines, targetLang, lyrics.title, lyrics.artist,
+            lyrics.durationSeconds, lyrics.musixmatchId, lyrics.trackId,
+            lyrics.musixmatchHasTranslations
+        )
+        if (!translationAllowed()) return@withContext lyrics
+        val newCompleteness = translationCompleteness(translatedLines)
+        val oldCompleteness = oldCached?.let {
+            translationCompleteness(it.data.lines)
+        } ?: 0.0
+        if (oldCached != null && newCompleteness < oldCompleteness) {
+            putMemCache(cacheKey, oldCached.data, oldCached.cachedAtMs)
+            return@withContext oldCached.data
         }
+        if (newCompleteness <= 0.0) {
+            /* Nothing translated: hand back the input exactly as it
+               arrived instead of a copy with translations stripped. */
+            return@withContext lyrics
+        }
+        val result = lyrics.copy(lines = translatedLines)
+        putMemCache(cacheKey, result)
+        /* Partial results are cached flagged incomplete on the
+           short TTL, so they are retried later instead of being
+           final; complete results get the normal positive TTL. */
+        writeLyricsCache(langDiskFile, result)
         result
     }
 
@@ -1163,6 +1684,12 @@ class LyricsRepository(private val context: Context) {
     ): List<LyricLine> {
         val cleanInput = LrcParser.sanitizeLines(lines)
         if (cleanInput.isEmpty()) return emptyList()
+        /* Final choke point for every translation provider
+           (Musixmatch crowd, DeepL, Google): re-read settings here
+           so an opt-out that landed after getLyrics/translateLyrics
+           started still stops the upload. No failure cooldown is
+           recorded — this was a refusal, not a provider failure. */
+        if (!translationAllowed()) return cleanInput
         val failureKey = if (trackId.isBlank()) {
             null
         } else {
@@ -1173,9 +1700,7 @@ class LyricsRepository(private val context: Context) {
                 translationFailureAt.get(key)
             }
         }
-        if (failedAt != null &&
-            System.currentTimeMillis() - failedAt < TRANSLATION_FAILURE_COOLDOWN_MS
-        ) {
+        if (failedAt != null && isFresh(failedAt, TRANSLATION_FAILURE_COOLDOWN_MS)) {
             return cleanInput
         }
         val result = LrcParser.sanitizeLines(
@@ -1240,7 +1765,7 @@ class LyricsRepository(private val context: Context) {
         val missAt = synchronized(musixmatchTranslationMissAt) {
             musixmatchTranslationMissAt.get(missKey)
         }
-        if (missAt != null && System.currentTimeMillis() - missAt < MUSIXMATCH_TRANSLATION_COOLDOWN_MS) {
+        if (missAt != null && isFresh(missAt, MUSIXMATCH_TRANSLATION_COOLDOWN_MS)) {
             return translateLines(cleanInput, targetLang)
         }
         var musixmatchTimedOut = false
@@ -1287,6 +1812,9 @@ class LyricsRepository(private val context: Context) {
     private suspend fun translateLines(lines: List<LyricLine>, targetLang: LyricsLanguage): List<LyricLine> {
         val cleanInput = LrcParser.sanitizeLines(lines)
         if (cleanInput.isEmpty()) return emptyList()
+        /* DeepL/Google stage gate: opt-out during the Musixmatch
+           crowd-translation stage must not fall through to here. */
+        if (!translationAllowed()) return cleanInput
 
         val rawTexts = cleanInput.map { it.text }
         val payload = com.ayashii.kuro.data.native.KuroNativeCore.buildDeepLRequestPayload(rawTexts, targetLang.deeplCode)
@@ -1295,7 +1823,15 @@ class LyricsRepository(private val context: Context) {
            English instead of erroring, so go straight to the Google
            fallback for it rather than caching English as Thai. */
         val deeplEndpoints = if (targetLang == LyricsLanguage.THAI) emptyList() else DEEPL_ENDPOINTS
+        /* A partial answer (fewer translations than lines, or most
+           lines blank/identical) is not success: keep the best
+           partial as a fallback but still try the next endpoint
+           and Google, instead of caching the first partial as the
+           final translation. */
+        var bestPartial: List<LyricLine>? = null
+        var bestPartialCompleteness = 0.0
         for (endpoint in deeplEndpoints) {
+            if (!translationAllowed()) return cleanInput
             /* 8 s per endpoint, call included; a timeout falls through
                to the next endpoint instead of stalling on the shared
                client's 15 s read timeout twice. */
@@ -1334,9 +1870,17 @@ class LyricsRepository(private val context: Context) {
                 null
             }
             }
-            if (deeplResult != null) return deeplResult
+            if (deeplResult != null) {
+                val completeness = translationCompleteness(deeplResult)
+                if (completeness >= 0.9) return deeplResult
+                if (completeness > bestPartialCompleteness) {
+                    bestPartial = deeplResult
+                    bestPartialCompleteness = completeness
+                }
+            }
         }
 
+        if (!translationAllowed()) return cleanInput
         val googleResult = withTimeoutOrNull(TRANSLATION_TIMEOUT_MS) {
         try {
             val textToTranslate = cleanInput.mapIndexed { idx, line ->
@@ -1453,7 +1997,15 @@ class LyricsRepository(private val context: Context) {
             null
         }
         }
-        return googleResult ?: cleanInput
+        if (googleResult != null) {
+            val completeness = translationCompleteness(googleResult)
+            if (completeness >= 0.9) return googleResult
+            if (completeness > bestPartialCompleteness) {
+                bestPartial = googleResult
+                bestPartialCompleteness = completeness
+            }
+        }
+        return bestPartial ?: cleanInput
     }
 
     /* Linear-time equivalent of the old Google delimiter regex
@@ -1569,8 +2121,31 @@ class LyricsRepository(private val context: Context) {
 
     private fun encode(str: String): String = URLEncoder.encode(str, "UTF-8")
 
+    /* Hash of the source line set (timestamps + text, not
+       translations): a language cache file records which base
+       lyrics it translates, so a synced upgrade cannot be served
+       with the old plain lines' translation. */
+    private fun sourceLinesHash(lines: List<LyricLine>): String {
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        for (line in lines.take(LrcParser.MAX_LYRIC_LINES)) {
+            digest.update(line.timeMs.toString().toByteArray(Charsets.UTF_8))
+            digest.update(0)
+            digest.update(line.text.toByteArray(Charsets.UTF_8))
+            digest.update(0)
+        }
+        return digest.digest().take(8).joinToString("") { "%02x".format(it) }
+    }
+
     private fun serializeLyricsJson(data: LyricsData): String {
         val root = JSONObject().apply {
+            put("cachedAtMs", System.currentTimeMillis())
+            put("sourceLinesHash", sourceLinesHash(data.lines))
+            if (data.lines.any { !it.translation.isNullOrBlank() }) {
+                put(
+                    "translationComplete",
+                    translationCompleteness(data.lines) >= TRANSLATION_COMPLETE_RATIO
+                )
+            }
             put("trackId", data.trackId.take(128))
             put("title", data.title.take(1_000))
             put("artist", data.artist.take(1_000))
@@ -1601,7 +2176,7 @@ class LyricsRepository(private val context: Context) {
         return root.toString()
     }
 
-    private fun parseLyricsJson(jsonStr: String): LyricsData? {
+    private fun parseLyricsJson(jsonStr: String, fileModifiedMs: Long): CachedLyrics? {
         /* Finding 12: cached JSON gets the same depth + node budget
            as provider JSON, so a corrupt/planted cache file cannot
            crash or OOM the app on every playback. */
@@ -1644,10 +2219,42 @@ class LyricsRepository(private val context: Context) {
                 } else {
                     null
                 }
-            LyricsData(
-                trackId, title, artist, sanitizedLines, isSynced, musixmatchId,
-                durationSeconds = durationSeconds,
-                musixmatchHasTranslations = musixmatchHasTranslations
+            val cachedAtMs = if (root.has("cachedAtMs") && !root.isNull("cachedAtMs")) {
+                root.optLong("cachedAtMs", 0L).takeIf { it > 0L } ?: fileModifiedMs
+            } else {
+                /* Legacy entry written before cachedAtMs existed:
+                   its file mtime is the best age signal, so the
+                   positive TTL still applies to it. */
+                fileModifiedMs
+            }
+            val translationComplete =
+                if (root.has("translationComplete") && !root.isNull("translationComplete")) {
+                    root.optBoolean("translationComplete", false)
+                } else if (sanitizedLines.any { !it.translation.isNullOrBlank() }) {
+                    /* Legacy language file: judge completeness from
+                       the lines themselves instead of assuming the
+                       partial translations of old builds are final. */
+                    translationCompleteness(sanitizedLines) >= TRANSLATION_COMPLETE_RATIO
+                } else {
+                    null
+                }
+            val sourceHash = if (root.has("sourceLinesHash") &&
+                !root.isNull("sourceLinesHash")
+            ) {
+                root.optString("sourceLinesHash", "").take(64)
+                    .takeIf { it.isNotBlank() }
+            } else {
+                null
+            }
+            CachedLyrics(
+                data = LyricsData(
+                    trackId, title, artist, sanitizedLines, isSynced, musixmatchId,
+                    durationSeconds = durationSeconds,
+                    musixmatchHasTranslations = musixmatchHasTranslations
+                ),
+                cachedAtMs = cachedAtMs,
+                translationComplete = translationComplete,
+                sourceLinesHash = sourceHash
             )
         } catch (_: StackOverflowError) {
             null

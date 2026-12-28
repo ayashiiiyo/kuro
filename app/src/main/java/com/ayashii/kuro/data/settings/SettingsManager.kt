@@ -179,7 +179,11 @@ class SettingsManager private constructor(private val context: Context) {
     private val _audioSubQuality = MutableStateFlow(loadAudioSubQuality())
     val audioSubQuality: StateFlow<AudioSubQuality> = _audioSubQuality.asStateFlow()
 
-    private val _autoTranslate = MutableStateFlow(prefs.getBoolean(KEY_AUTO_TRANSLATE, true))
+    /* Default off: translation uploads lyric lines to third parties,
+       so it starts only when the user turns the Translate toggle on
+       (README describes it that way). An explicitly stored choice
+       is still honoured. */
+    private val _autoTranslate = MutableStateFlow(prefs.getBoolean(KEY_AUTO_TRANSLATE, false))
     val autoTranslate: StateFlow<Boolean> = _autoTranslate.asStateFlow()
 
     /* Automatic lyrics fetching sends track metadata to third parties;
@@ -202,9 +206,56 @@ class SettingsManager private constructor(private val context: Context) {
         }
     }
 
-    fun setDownloadTreeUri(uri: String?) {
-        _downloadTreeUri.value = uri
-        prefs.edit().putString(KEY_DOWNLOAD_TREE_URI, uri).apply()
+    /* Batch 4: tree URIs the user has since replaced/reset, whose
+       persistable grants are deliberately NOT released yet. The
+       offline index may still reference documents under them;
+       releasing the grant (the old SettingsDialog behaviour)
+       made those downloads unreadable and undeletable, orphaning
+       the files in the user's folder. OfflineMusicManager
+       releases a retained grant only once the loaded index
+       provably references nothing under it. */
+    fun retainedDownloadTreeUris(): List<String> =
+        runCatching {
+            prefs.getStringSet(KEY_RETAINED_DOWNLOAD_TREE_URIS, emptySet())
+                ?.filter { it.isNotBlank() }
+                ?: emptyList()
+        }.getOrDefault(emptyList())
+
+    fun forgetRetainedDownloadTreeUri(uri: String) {
+        val retained = retainedDownloadTreeUris().toMutableSet()
+        if (retained.remove(uri)) {
+            prefs.edit()
+                .putStringSet(KEY_RETAINED_DOWNLOAD_TREE_URIS, retained)
+                .apply()
+        }
+    }
+
+    /* Returns false when the choice could not be committed, so
+       the caller can refuse the change instead of pointing the
+       next download at a folder prefs do not agree on. Commit,
+       not apply: process death right after picking a folder
+       must not resurrect the previous tree (whose grant the old
+       code had already released before this write even landed).
+       The replaced tree moves to the retained set in the same
+       commit; its grant stays alive for the downloads already
+       recorded under it. */
+    fun setDownloadTreeUri(uri: String?): Boolean {
+        val previous = _downloadTreeUri.value
+        val retained = retainedDownloadTreeUris().toMutableSet()
+        if (!previous.isNullOrBlank() && previous != uri) {
+            retained.add(previous)
+        }
+        if (!uri.isNullOrBlank()) {
+            retained.remove(uri)
+        }
+        val committed = prefs.edit()
+            .putString(KEY_DOWNLOAD_TREE_URI, uri)
+            .putStringSet(KEY_RETAINED_DOWNLOAD_TREE_URIS, retained)
+            .commit()
+        if (committed) {
+            _downloadTreeUri.value = uri
+        }
+        return committed
     }
 
     fun setDownloadSubQuality(subQuality: AudioSubQuality) {
@@ -504,6 +555,8 @@ class SettingsManager private constructor(private val context: Context) {
         private const val KEY_AUTO_TRANSLATE = "lyrics_auto_translate"
         private const val KEY_LYRICS_FETCH_ENABLED = "lyrics_fetch_enabled"
         private const val KEY_DOWNLOAD_TREE_URI = "download_tree_uri"
+        private const val KEY_RETAINED_DOWNLOAD_TREE_URIS =
+            "retained_download_tree_uris"
         private const val KEY_DOWNLOAD_SUB_QUALITY = "download_sub_quality"
 
         @Volatile

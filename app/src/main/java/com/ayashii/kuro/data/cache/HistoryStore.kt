@@ -4,7 +4,10 @@ import android.content.Context
 import android.content.SharedPreferences
 import com.ayashii.kuro.data.JsonGuard
 import com.ayashii.kuro.data.model.Track
+import com.ayashii.kuro.data.quarantineCorruptValue
+import com.ayashii.kuro.data.safeGetString
 import com.ayashii.kuro.widget.sanitizedPersistedTrackUrl
+import com.ayashii.kuro.widget.scrubGoogleVideoUrlsForBackup
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -148,6 +151,10 @@ class HistoryStore private constructor(context: Context) {
                 prefs.edit()
                     .putString(KEY_SEARCH_RECENTS, "[]")
                     .putString(KEY_ACCOUNT_FP, ownerFingerprint.orEmpty())
+                    /* Quarantined corrupt copies are still the user's
+                       queries; a privacy clear removes them too. */
+                    .remove(KEY_SEARCH_BACKUP)
+                    .remove(KEY_SEARCH_BACKUP + "_2")
                     .commit()
             }
         }
@@ -181,6 +188,10 @@ class HistoryStore private constructor(context: Context) {
                         .putString(KEY_RECENTS, "[]")
                         .putString(KEY_SEARCH_RECENTS, "[]")
                         .putString(KEY_ACCOUNT_FP, ownerFingerprint.orEmpty())
+                        .remove(KEY_RECENTS_BACKUP)
+                        .remove(KEY_RECENTS_BACKUP + "_2")
+                        .remove(KEY_SEARCH_BACKUP)
+                        .remove(KEY_SEARCH_BACKUP + "_2")
                         .commit()
                 }
             }
@@ -205,7 +216,8 @@ class HistoryStore private constructor(context: Context) {
         val fingerprint = currentAccountFingerprint() ?: return
         val owner = ownerFingerprint
         if (owner == fingerprint) return
-        if (!owner.isNullOrEmpty()) {
+        val dropOtherAccountRows = !owner.isNullOrEmpty()
+        if (dropOtherAccountRows) {
             _recentlyPlayed.value = emptyList()
             _searchRecents.value = emptyList()
             lastRecordedId = null
@@ -217,11 +229,19 @@ class HistoryStore private constructor(context: Context) {
         recentsWriter.cancelPendingAndRun {
             searchRecentsWriter.cancelPendingAndRun {
                 runCatching {
-                    prefs.edit()
+                    val editor = prefs.edit()
                         .putString(KEY_RECENTS, serializeTracks(_recentlyPlayed.value))
                         .putString(KEY_SEARCH_RECENTS, serializeQueries(_searchRecents.value))
                         .putString(KEY_ACCOUNT_FP, fingerprint)
-                        .commit()
+                    if (dropOtherAccountRows) {
+                        /* Quarantined copies of the other account's
+                           history go with its rows. */
+                        editor.remove(KEY_RECENTS_BACKUP)
+                            .remove(KEY_RECENTS_BACKUP + "_2")
+                            .remove(KEY_SEARCH_BACKUP)
+                            .remove(KEY_SEARCH_BACKUP + "_2")
+                    }
+                    editor.commit()
                 }
             }
         }
@@ -246,7 +266,8 @@ class HistoryStore private constructor(context: Context) {
 
     private fun serializeTracks(snapshot: List<Track>): String {
         val arr = JSONArray()
-        for (t in snapshot) {
+        for (t in snapshot.filter { it.id.isNotBlank() && it.id != "null" }
+            .distinctBy { it.id }) {
             arr.put(JSONObject().apply {
                 put("id", t.id.take(MAX_ID_LENGTH))
                 /* Reviewer B3 L2: never write a signed googlevideo
@@ -276,13 +297,24 @@ class HistoryStore private constructor(context: Context) {
     private fun load() {
         runCatching {
             val currentFingerprint = currentAccountFingerprint()
+            /* Safe getters, one per key: a single poisoned key type
+               used to abort the whole load (both collections empty,
+               owner unset), and the next mutation then overwrote
+               one collection while the poisoned other kept aborting
+               every restart. A poisoned account tag is not an absent
+               legacy tag: the rows cannot be attributed, so they
+               fail closed below instead of surfacing as anonymous. */
+            var fingerprintPoisoned = false
             /* Absent tag = pre-binding legacy store; "" = anonymous. */
-            val storedFingerprint = prefs.getString(KEY_ACCOUNT_FP, null)
-            val recentsRaw = prefs.getString(KEY_RECENTS, null)
-            val searchRaw = prefs.getString(KEY_SEARCH_RECENTS, null)
+            val storedFingerprint = prefs.safeGetString(KEY_ACCOUNT_FP, null) {
+                fingerprintPoisoned = true
+            }
+            val recentsRaw = prefs.safeGetString(KEY_RECENTS, null)
+            val searchRaw = prefs.safeGetString(KEY_SEARCH_RECENTS, null)
             val hasRows = (recentsRaw != null && recentsRaw != "[]") ||
                 (searchRaw != null && searchRaw != "[]")
             val attributable = when {
+                fingerprintPoisoned -> false
                 /* Anonymous history carries into the first login. */
                 storedFingerprint == "" -> true
                 storedFingerprint != null -> storedFingerprint == currentFingerprint
@@ -297,6 +329,10 @@ class HistoryStore private constructor(context: Context) {
                     .putString(KEY_RECENTS, "[]")
                     .putString(KEY_SEARCH_RECENTS, "[]")
                     .putString(KEY_ACCOUNT_FP, currentFingerprint.orEmpty())
+                    .remove(KEY_RECENTS_BACKUP)
+                    .remove(KEY_RECENTS_BACKUP + "_2")
+                    .remove(KEY_SEARCH_BACKUP)
+                    .remove(KEY_SEARCH_BACKUP + "_2")
                     .commit()
                 return@runCatching
             }
@@ -355,7 +391,17 @@ class HistoryStore private constructor(context: Context) {
        object entries are read as their title so old installs keep a usable query
        instead of crashing or showing nothing. */
     private fun parseSearchQueries(raw: String): List<String> {
-        val arr = parseHistoryArray(raw) ?: return emptyList()
+        val arr = parseHistoryArray(raw) ?: run {
+            /* Quarantine before the re-tag rewrite / next mutation
+               overwrites the corrupt raw with an empty list. */
+            if (raw.isNotBlank()) {
+                prefs.quarantineCorruptValue(
+                    KEY_SEARCH_BACKUP, raw,
+                    scrub = ::scrubGoogleVideoUrlsForBackup
+                )
+            }
+            return emptyList()
+        }
         val out = ArrayList<String>(minOf(arr.length(), MAX_ITEMS))
         for (i in 0 until minOf(arr.length(), MAX_ITEMS * 4)) {
             val value = when (val item = arr.opt(i)) {
@@ -372,11 +418,29 @@ class HistoryStore private constructor(context: Context) {
     }
 
     private fun parseTracks(raw: String): List<Track> {
-        val arr = parseHistoryArray(raw) ?: return emptyList()
+        val arr = parseHistoryArray(raw) ?: run {
+            if (raw.isNotBlank()) {
+                prefs.quarantineCorruptValue(
+                    KEY_RECENTS_BACKUP, raw,
+                    scrub = ::scrubGoogleVideoUrlsForBackup
+                )
+            }
+            return emptyList()
+        }
         val out = ArrayList<Track>(minOf(arr.length(), MAX_ITEMS))
-        for (i in 0 until minOf(arr.length(), MAX_ITEMS)) {
+        val seenIds = HashSet<String>()
+        /* Scan past MAX_ITEMS so dropped duplicate/blank rows do not
+           shrink the history; first copy wins, since duplicate ids
+           crash the keyed recents LazyColumn on every visit. */
+        for (i in 0 until minOf(arr.length(), MAX_ITEMS * 4)) {
+            if (out.size >= MAX_ITEMS) break
             val obj = arr.optJSONObject(i) ?: continue
             val trackId = obj.optString("id").take(MAX_ID_LENGTH)
+            if (trackId.isBlank() || trackId == "null" ||
+                !seenIds.add(trackId)
+            ) {
+                continue
+            }
             out.add(
                 Track(
                     id = trackId,
@@ -401,6 +465,8 @@ class HistoryStore private constructor(context: Context) {
         private const val KEY_RECENTS = "recents"
         private const val KEY_SEARCH_RECENTS = "search_recents"
         private const val KEY_ACCOUNT_FP = "account_fp"
+        private const val KEY_RECENTS_BACKUP = "recents_corrupt_backup"
+        private const val KEY_SEARCH_BACKUP = "search_recents_corrupt_backup"
         private const val MAX_ITEMS = 30
         private const val MAX_ID_LENGTH = 512
         private const val MAX_TEXT_LENGTH = 512

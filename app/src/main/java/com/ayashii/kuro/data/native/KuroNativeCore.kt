@@ -41,7 +41,6 @@ object KuroNativeCore {
     private const val MAX_RANK_CANDIDATES = 500
     private val CLEAN_NOISE_REGEX = Regex("""(?i)\s*[\(\[](?:official\s*(?:music\s*)?video|official\s*audio|official\s*lyric\s*video|official\s*mv|music\s*video|lyric\s*video|lyrics|audio|visualizer|remastered|remaster|4k|hd|hq|mv|clip\s*officiel|video\s*oficial)[\)\]]""")
     private val CLEAN_PIPE_REGEX = Regex("""(?i)\s*\|\s*(?:official\s*(?:music\s*)?video|official\s*audio|official\s*lyric|visualizer).*""")
-    private val LRC_TAG_REGEX = Regex("""\[(\d{1,2}):(\d{2}(?:\.\d{1,3})?)\]""")
 
     val isLoaded: Boolean = try {
         System.loadLibrary("kuro_core")
@@ -75,7 +74,7 @@ object KuroNativeCore {
     fun normalizeSongTitleKey(rawTitle: String): String {
         /* Dedup keys never need more than this; cap before the native
            cleaner / lowercase copies chew on a crafted title. */
-        val cleaned = sanitizeTitle(rawTitle.take(1_000)).lowercase()
+        val cleaned = sanitizeTitle(rawTitle.take(1_000)).lowercase(java.util.Locale.ROOT)
         val sb = StringBuilder(cleaned.length)
         for (ch in cleaned) {
             if (ch.isLetterOrDigit()) {
@@ -111,7 +110,14 @@ object KuroNativeCore {
     ): Boolean {
         if (idA == idB) return true
         if (titleKeyA.isEmpty() || titleKeyB.isEmpty()) return false
-        if (titleKeyA == titleKeyB) return true
+        /* Same title alone is not the same song: radio/home shelves
+           legitimately carry same-titled tracks by different
+           artists. Only an unknown (empty) artist still dedups on
+           title alone, since there is nothing to tell them apart. */
+        if (titleKeyA == titleKeyB) {
+            return artistKeyA.isEmpty() || artistKeyB.isEmpty() ||
+                artistKeyA == artistKeyB
+        }
         if (artistKeyA.isEmpty() || artistKeyA != artistKeyB) return false
         val shorter = if (titleKeyA.length <= titleKeyB.length) titleKeyA else titleKeyB
         val longer = if (titleKeyA.length <= titleKeyB.length) titleKeyB else titleKeyA
@@ -119,9 +125,13 @@ object KuroNativeCore {
     }
 
     /**
-     * Preserves 100% of YouTube Music's native Automix Radio sequence while
-     * deduplicating identical song titles (different uploaders/covers/MVs)
-     * and moving tracks with repeated user skips to the tail.
+     * Preserves YouTube Music's native Automix Radio sequence while
+     * deduplicating the same song (same title and artist; different
+     * uploaders/covers/MVs) and moving tracks the user scored
+     * negatively (repeated skips) to the tail, order otherwise
+     * untouched. [topArtists] deliberately does not reorder: the
+     * native sequence already encodes artist affinity, and
+     * re-ranking by it would break that sequence for no gain.
      */
     fun rankRadioTracks(
         candidates: List<Track>,
@@ -165,7 +175,15 @@ object KuroNativeCore {
                 deduplicated.add(track)
             }
         }
-        return deduplicated
+        /* Scores were accepted and ignored: a negatively scored
+           track (repeated skips) now moves to the tail. Stable
+           partition, so every other track keeps its native
+           relative order. */
+        if (scores.isEmpty()) return deduplicated
+        val (kept, demoted) = deduplicated.partition {
+            (scores[it.id] ?: 0) >= 0
+        }
+        return if (demoted.isEmpty()) deduplicated else kept + demoted
     }
 
     private fun unpackTracks(packed: String): List<Track>? {
@@ -232,11 +250,11 @@ object KuroNativeCore {
        answers in English for uppercase codes ("ID"). Normalize here so
        the payload always carries the code the endpoint expects. */
     private fun normalizeDeepLTargetLang(targetLang: String): String {
-        return when (targetLang.trim().lowercase()) {
+        return when (targetLang.trim().lowercase(java.util.Locale.ROOT)) {
             "in", "id" -> "id"
             "zh", "zh-hans" -> "zh-Hans"
             "pt", "pt-br" -> "pt-BR"
-            else -> targetLang.trim().lowercase()
+            else -> targetLang.trim().lowercase(java.util.Locale.ROOT)
         }
     }
 
@@ -440,6 +458,35 @@ object KuroNativeCore {
             var bestScore = -1
             var bestItems: List<JSONObject> = emptyList()
 
+            /* Coverage-aware scoring, mirroring the Rust parser
+               (Batch 3): a 1-line syllable candidate or a synced
+               lyric that does not cover the song must not beat a
+               complete candidate. */
+            fun candidateScore(
+                tierBase: Int,
+                providerRank: Int,
+                synced: Boolean,
+                items: List<JSONObject>
+            ): Int {
+                val nonBlank = items.count {
+                    it.optString("text", "").isNotBlank()
+                }
+                if (synced) {
+                    val lastMs = items.maxOfOrNull { it.optLong("time_ms", 0L) } ?: 0L
+                    val covers = nonBlank >= 4 && lastMs > 0L &&
+                        (durationMs <= 0L ||
+                            (lastMs >= durationMs * 2L / 5L &&
+                                lastMs <= durationMs + 15_000L))
+                    if (!covers) return 40 - providerRank
+                    val lineBonus = minOf(nonBlank, 50) * 2
+                    val coverageBonus =
+                        if (durationMs > 0L && lastMs >= durationMs * 4L / 5L) 50 else 0
+                    return tierBase + lineBonus + coverageBonus - providerRank
+                }
+                if (nonBlank < 4) return 30 - providerRank
+                return tierBase + minOf(nonBlank, 50) - providerRank
+            }
+
             /* Finding 40: examine at most the Rust parser's 32 tracks. */
             for (i in 0 until minOf(tracks.length(), MAX_LIRIQO_TRACKS_EXAMINED)) {
                 val t = tracks.optJSONObject(i) ?: continue
@@ -471,7 +518,7 @@ object KuroNativeCore {
                     }
                     if (items.isNotEmpty()) {
                         items.sortBy { it.optLong("time_ms", 0L) }
-                        val score = if (isWordOrSyllable) 1000 - pRank else 500 - pRank
+                        val score = candidateScore(if (isWordOrSyllable) 400 else 300, pRank, true, items)
                         if (score > bestScore) {
                             bestScore = score
                             bestProvider = provider
@@ -484,39 +531,33 @@ object KuroNativeCore {
 
                 val lrc = t.optString("lrc", "")
                 if (lrc.isNotBlank()) {
+                    /* One LRC parser for every path: the old inline
+                       regex here rejected >=100 minutes, accepted
+                       [03:99], read only the first timestamp tag,
+                       and ignored [offset:] entirely, so the Kotlin
+                       fallback disagreed with both LrcParser and
+                       Rust on the same payload. Examined-line bound
+                       preserved by feeding at most that many lines. */
+                    val boundedLrc = lrc.lineSequence()
+                        .take(MAX_LIRIQO_ENTRIES_EXAMINED)
+                        .joinToString("\n")
+                    val limitMs = if (durationMs <= 0L) Long.MAX_VALUE
+                        else durationMs.coerceAtMost(Long.MAX_VALUE - 10_000L) + 10_000L
                     val items = mutableListOf<JSONObject>()
-                    var examinedLrcLines = 0
-                    for (rawLine in lrc.lineSequence()) {
+                    for (line in LrcParser.parse(boundedLrc)) {
                         if (items.size >= LrcParser.MAX_LYRIC_LINES) break
-                        if (++examinedLrcLines > MAX_LIRIQO_ENTRIES_EXAMINED) break
-                        val trimmed = rawLine.trim()
-                        if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
-                            val unwrapped = LrcParser.unwrapNetEaseJsonText(trimmed)
-                            val jsonTime = unwrapped?.first
-                            val cleanText = unwrapped?.second?.let { LrcParser.sanitizeLyricText(it) }
-                            if (jsonTime != null && !cleanText.isNullOrBlank() && (durationMs <= 0 || jsonTime <= durationMs + 10000)) {
-                                val item = JSONObject()
-                                item.put("time_ms", jsonTime)
-                                item.put("text", cleanText)
-                                items.add(item)
-                            }
-                            continue
-                        }
-                        val match = LRC_TAG_REGEX.find(trimmed) ?: continue
-                        val min = match.groupValues[1].toLongOrNull() ?: continue
-                        val secFloat = match.groupValues[2].toDoubleOrNull() ?: continue
-                        val timeMs = (min * 60_000L + (secFloat * 1000L).toLong())
-                        val rawText = trimmed.substring(match.range.last + 1).trim()
-                        val cleanText = LrcParser.sanitizeLyricText(rawText) ?: continue
-                        if (durationMs > 0 && timeMs > durationMs + 10000) continue
+                        if (line.timeMs > limitMs) continue
                         val item = JSONObject()
-                        item.put("time_ms", timeMs)
-                        item.put("text", cleanText)
+                        item.put("time_ms", line.timeMs)
+                        item.put("text", line.text)
+                        val endMs = line.endTimeMs
+                        if (endMs != null && endMs > line.timeMs) {
+                            item.put("end_time_ms", endMs)
+                        }
                         items.add(item)
                     }
                     if (items.isNotEmpty()) {
-                        items.sortBy { it.optLong("time_ms", 0L) }
-                        val score = 300 - pRank
+                        val score = candidateScore(200, pRank, true, items)
                         if (score > bestScore) {
                             bestScore = score
                             bestProvider = provider
@@ -541,7 +582,7 @@ object KuroNativeCore {
                         items.add(item)
                     }
                     if (items.isNotEmpty()) {
-                        val score = 100 - pRank
+                        val score = candidateScore(100, pRank, false, items)
                         if (score > bestScore) {
                             bestScore = score
                             bestProvider = provider

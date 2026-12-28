@@ -87,12 +87,24 @@ object YtmLyricsSource {
         title: String,
         artist: String
     ): YtmLyricsOutcome = withContext(Dispatchers.IO) {
-        if (videoId.isBlank()) return@withContext YtmLyricsOutcome.NotFound
+        /* A blank id proves nothing about lyrics existing, so it
+           must not feed the negative cache. */
+        if (videoId.isBlank()) return@withContext YtmLyricsOutcome.Unavailable
         try {
-            val browseId = resolveLyricsBrowseId(videoId)
-                ?: return@withContext YtmLyricsOutcome.NotFound
-            val plainText = fetchPlainLyricsText(browseId)
-                ?: return@withContext YtmLyricsOutcome.NotFound
+            val browseId = when (val resolved = resolveLyricsBrowseId(videoId)) {
+                is BrowseIdResult.Found -> resolved.browseId
+                BrowseIdResult.NotFound ->
+                    return@withContext YtmLyricsOutcome.NotFound
+                BrowseIdResult.Unavailable ->
+                    return@withContext YtmLyricsOutcome.Unavailable
+            }
+            val plainText = when (val fetched = fetchPlainLyricsText(browseId)) {
+                is LyricsTextResult.Found -> fetched.text
+                LyricsTextResult.NotFound ->
+                    return@withContext YtmLyricsOutcome.NotFound
+                LyricsTextResult.Unavailable ->
+                    return@withContext YtmLyricsOutcome.Unavailable
+            }
             val rawLines = plainText.lineSequence()
                 .map { it.trim().take(LrcParser.MAX_LYRIC_TEXT_LENGTH) }
                 .filter { it.isNotEmpty() && !isNonLyricFooter(it) }
@@ -119,54 +131,125 @@ object YtmLyricsSource {
         }
     }
 
-    /* POST /next for the playing videoId, then locate the lyrics menu entry of
-       that exact video. The MPLYt browseId is looked up with two targeted rules
-       (queue renderer carrying the videoId, or responsive list item whose
-       watchEndpoint matches) before falling back to a defensive whole-tree walk,
-       so lyrics menus of OTHER queue tracks are never preferred over the
-       requested one.*/
-    private suspend fun resolveLyricsBrowseId(videoId: String): String? {
-        val root = postYtmJson("next", buildPayload(videoId = videoId)) ?: return null
+    private sealed interface BrowseIdResult {
+        data class Found(val browseId: String) : BrowseIdResult
+        object NotFound : BrowseIdResult
+        object Unavailable : BrowseIdResult
+    }
+
+    private sealed interface LyricsTextResult {
+        data class Found(val text: String) : LyricsTextResult
+        object NotFound : LyricsTextResult
+        object Unavailable : LyricsTextResult
+    }
+
+    /* POST /next for the playing videoId, then locate the lyrics
+       menu entry of that exact video. Only targeted rules count
+       (responsive list item whose watchEndpoint matches, or an
+       object carrying the videoId whose subtree contains no other
+       videoId): there is deliberately no whole-tree fallback, so
+       the lyrics browseId of another queue track can never be
+       taken for this one. A valid /next answer without a targeted
+       entry is NotFound; a transport/HTTP/malformed failure is
+       Unavailable and must never be negative-cached as "no
+       lyrics" (Batch 3: a 429 used to hide existing lyrics for
+       7 days). */
+    private suspend fun resolveLyricsBrowseId(videoId: String): BrowseIdResult {
+        val root = when (val posted = postYtmJson("next", buildPayload(videoId = videoId))) {
+            is PostResult.Value -> posted.root
+            PostResult.NotFound -> return BrowseIdResult.NotFound
+            PostResult.Unavailable -> return BrowseIdResult.Unavailable
+        }
 
         var targeted: String? = null
-        val fallbackIds = mutableListOf<String>()
-
         walkJsonObjects(root) { obj ->
+            if (targeted != null) return@walkJsonObjects
             val responsiveRenderer = obj.optJSONObject("musicResponsiveListItemRenderer")
             if (responsiveRenderer != null) {
                 val navVideoId = responsiveRenderer.optJSONObject("navigationEndpoint")
                     ?.optJSONObject("watchEndpoint")
                     ?.optString("videoId", "")
                     .orEmpty()
-                val ids = mutableListOf<String>()
-                collectMplytBrowseIds(responsiveRenderer, ids)
-                for (id in ids) {
-                    if (fallbackIds.size < 64 && !fallbackIds.contains(id)) fallbackIds.add(id)
-                }
-                if (navVideoId == videoId && targeted == null && ids.isNotEmpty()) {
-                    targeted = ids.first()
+                if (navVideoId == videoId &&
+                    !subtreeHasOtherVideoId(responsiveRenderer, videoId)
+                ) {
+                    val ids = mutableListOf<String>()
+                    collectMplytBrowseIds(responsiveRenderer, ids)
+                    if (ids.isNotEmpty()) targeted = ids.first()
                 }
             }
-            if (obj.optString("videoId", "") == videoId) {
+            if (targeted == null && obj.optString("videoId", "") == videoId &&
+                !subtreeHasOtherVideoId(obj, videoId)
+            ) {
                 val ids = mutableListOf<String>()
                 collectMplytBrowseIds(obj, ids)
-                for (id in ids) {
-                    if (fallbackIds.size < 64 && !fallbackIds.contains(id)) fallbackIds.add(id)
-                }
-                if (targeted == null && ids.isNotEmpty()) {
-                    targeted = ids.first()
-                }
+                if (ids.isNotEmpty()) targeted = ids.first()
             }
         }
 
-        targeted?.let { return it }
-        return fallbackIds.firstOrNull()
+        val found = targeted
+        return if (found != null) {
+            BrowseIdResult.Found(found)
+        } else {
+            BrowseIdResult.NotFound
+        }
     }
 
-    /* POST /browse with the MPLYt browseId and pull the plain text out of the
-       musicDescriptionShelfRenderer (text.runs[*].text, defensively stringified).*/
-    private suspend fun fetchPlainLyricsText(browseId: String): String? {
-        val root = postYtmJson("browse", buildPayload(browseId = browseId)) ?: return null
+    /* True when [node]'s subtree mentions a videoId other than
+       [videoId]: such a container (e.g. a queue holding many
+       tracks, one of which is the requested one) must not donate
+       its first MPLYt browseId, because it may belong to another
+       track in the same subtree. Bounded like the other walks. */
+    private fun subtreeHasOtherVideoId(
+        node: Any?,
+        videoId: String,
+        depth: Int = 0,
+        visited: IntArray = intArrayOf(0)
+    ): Boolean {
+        if (depth > MAX_JSON_DEPTH) return false
+        if (++visited[0] > MAX_COLLECT_VISITED_NODES) return true
+        return when (node) {
+            is JSONObject -> {
+                val ownVideoId = node.optString("videoId", "")
+                if (ownVideoId.isNotEmpty() && ownVideoId != videoId) {
+                    true
+                } else {
+                    val keys = node.keys()
+                    var found = false
+                    while (!found && keys.hasNext()) {
+                        found = subtreeHasOtherVideoId(
+                            node.opt(keys.next()), videoId, depth + 1, visited
+                        )
+                    }
+                    found
+                }
+            }
+            is JSONArray -> {
+                var found = false
+                var i = 0
+                while (!found && i < node.length()) {
+                    found = subtreeHasOtherVideoId(
+                        node.opt(i), videoId, depth + 1, visited
+                    )
+                    i++
+                }
+                found
+            }
+            else -> false
+        }
+    }
+
+    /* POST /browse with the MPLYt browseId and pull the plain text
+       out of the musicDescriptionShelfRenderer (text.runs[*].text,
+       defensively stringified). A valid answer without a usable
+       shelf is NotFound; transport/HTTP/malformed failure is
+       Unavailable. */
+    private suspend fun fetchPlainLyricsText(browseId: String): LyricsTextResult {
+        val root = when (val posted = postYtmJson("browse", buildPayload(browseId = browseId))) {
+            is PostResult.Value -> posted.root
+            PostResult.NotFound -> return LyricsTextResult.NotFound
+            PostResult.Unavailable -> return LyricsTextResult.Unavailable
+        }
         var text: String? = null
         walkJsonObjects(root) { obj ->
             if (text != null) return@walkJsonObjects
@@ -176,7 +259,12 @@ object YtmLyricsSource {
                 text = extracted
             }
         }
-        return text?.trim()?.takeIf { it.isNotEmpty() }
+        val found = text?.trim()?.takeIf { it.isNotEmpty() }
+        return if (found != null) {
+            LyricsTextResult.Found(found)
+        } else {
+            LyricsTextResult.NotFound
+        }
     }
 
     private fun extractShelfText(shelf: JSONObject): String? {
@@ -312,7 +400,17 @@ object YtmLyricsSource {
         }
     }
 
-    private suspend fun postYtmJson(path: String, payload: JSONObject): JSONObject? {
+    private sealed interface PostResult {
+        data class Value(val root: JSONObject) : PostResult
+        object NotFound : PostResult
+        object Unavailable : PostResult
+    }
+
+    /* Only HTTP 404 is NotFound. Every other failure — 429, 5xx,
+       401/403, a redirect off-host, a blank/malformed/oversized
+       body, a transport exception — is Unavailable, because none
+       of them proves the track has no lyrics. */
+    private suspend fun postYtmJson(path: String, payload: JSONObject): PostResult {
         return try {
             val visitorData = payload.optJSONObject("context")
                 ?.optJSONObject("client")
@@ -332,36 +430,49 @@ object YtmLyricsSource {
                 reqBuilder.header("X-Goog-Visitor-Id", visitorData)
             }
             executeSameHostHttpsRedirects(httpClient, reqBuilder.build()).use { resp ->
-                if (!resp.isSuccessful) {
-                    /* A rejected visitor id must not poison the rest
-                       of the process (finding 38): drop it so the next
-                       attempt refetches sw.js_data. */
-                    if (resp.code == 400 || resp.code == 401 || resp.code == 403) {
-                        invalidateVisitorDataIfMatches(visitorData)
+                when {
+                    resp.code == 404 -> PostResult.NotFound
+                    !resp.isSuccessful -> {
+                        /* A rejected visitor id must not poison the
+                           rest of the process (finding 38): drop it
+                           so the next attempt refetches sw.js_data. */
+                        if (resp.code == 400 || resp.code == 401 || resp.code == 403) {
+                            invalidateVisitorDataIfMatches(visitorData)
+                        }
+                        PostResult.Unavailable
                     }
-                    null
-                } else {
-                    val raw = readBodyCapped(resp.body)
-                    if (JsonGuard.exceeds(raw, MAX_JSON_DEPTH, MAX_JSON_NODES)) {
-                        null
-                    } else {
-                        JSONObject(raw)
+                    else -> {
+                        val raw = readBodyCapped(resp.body)
+                        if (raw.isBlank() ||
+                            JsonGuard.exceeds(raw, MAX_JSON_DEPTH, MAX_JSON_NODES)
+                        ) {
+                            PostResult.Unavailable
+                        } else {
+                            try {
+                                PostResult.Value(JSONObject(raw))
+                            } catch (_: Exception) {
+                                PostResult.Unavailable
+                            }
+                        }
                     }
                 }
             }
         } catch (e: CancellationException) {
             throw e
         } catch (_: StackOverflowError) {
-            null
+            PostResult.Unavailable
         } catch (_: Exception) {
-            null
+            PostResult.Unavailable
         }
     }
 
+    /* Failure cooldown uses an age range, not a bare <: a failure
+       stamped while the clock was ahead must not suppress retries
+       until wall-clock catches up after a rollback. */
     private suspend fun ensureVisitorData(): String? {
         cachedVisitorData?.takeIf { isValidVisitorData(it) }?.let { return it }
-        if (System.currentTimeMillis() - visitorDataFailureAtMs <
-            VISITOR_DATA_FAILURE_COOLDOWN_MS
+        if ((System.currentTimeMillis() - visitorDataFailureAtMs) in
+            0 until VISITOR_DATA_FAILURE_COOLDOWN_MS
         ) {
             return null
         }
@@ -370,8 +481,8 @@ object YtmLyricsSource {
                fetched (or failed) while this one waited. */
             cachedVisitorData?.takeIf { isValidVisitorData(it) }
                 ?.let { return@withLock it }
-            if (System.currentTimeMillis() - visitorDataFailureAtMs <
-                VISITOR_DATA_FAILURE_COOLDOWN_MS
+            if ((System.currentTimeMillis() - visitorDataFailureAtMs) in
+                0 until VISITOR_DATA_FAILURE_COOLDOWN_MS
             ) {
                 return@withLock null
             }
@@ -424,7 +535,7 @@ object YtmLyricsSource {
     }
 
     private fun isNonLyricFooter(line: String): Boolean {
-        val lower = line.lowercase()
+        val lower = line.lowercase(java.util.Locale.ROOT)
         return lower.startsWith("writer") ||
             lower.startsWith("written by") ||
             lower.startsWith("lyrics provided") ||

@@ -2,8 +2,14 @@ package com.ayashii.kuro.data.player
 
 import androidx.media3.common.Player
 import com.ayashii.kuro.data.model.Track
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.asStateFlow
 import java.util.ArrayDeque
 import java.util.ArrayList
@@ -60,6 +66,95 @@ object PlayerQueueManager : IPlayerQueueManager {
     @Volatile
     var sleepTimerEndOfTrack: Boolean = false
 
+    /* Batch 2: the minute sleep timer lives here, not in the
+       ViewModel. Swiping the app from recents clears the ViewModel
+       while the foreground service keeps playing, which used to kill
+       the timer and let music run all night. This object and the
+       service share the process lifetime that actually matters.
+       The service registers how to pause and how to tell whether
+       playback is really playing; the UI only observes the flows. */
+    private val sleepTimerScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var sleepTimerJob: Job? = null
+    private var sleepTimerGeneration = 0L
+    private val _sleepTimerMinutes = MutableStateFlow<Int?>(null)
+    val sleepTimerMinutes: StateFlow<Int?> = _sleepTimerMinutes.asStateFlow()
+    private val _sleepTimerEndOfTrackState = MutableStateFlow(false)
+    val sleepTimerEndOfTrackState: StateFlow<Boolean> =
+        _sleepTimerEndOfTrackState.asStateFlow()
+    @Volatile
+    private var sleepTimerExpiredListener: (() -> Unit)? = null
+    @Volatile
+    private var sleepTimerIsPlayingProvider: (() -> Boolean)? = null
+
+    fun setSleepTimerHooks(
+        isPlaying: (() -> Boolean)?,
+        onExpired: (() -> Unit)?
+    ) {
+        sleepTimerIsPlayingProvider = isPlaying
+        sleepTimerExpiredListener = onExpired
+    }
+
+    fun setSleepTimer(minutes: Int?, pauseAtEndOfTrack: Boolean = false) {
+        synchronized(lock) {
+            sleepTimerJob?.cancel()
+            sleepTimerJob = null
+            val timerGeneration = ++sleepTimerGeneration
+            sleepTimerEndOfTrack = pauseAtEndOfTrack
+            _sleepTimerEndOfTrackState.value = pauseAtEndOfTrack
+            if (pauseAtEndOfTrack || minutes == null || minutes <= 0) {
+                _sleepTimerMinutes.value = null
+                return
+            }
+            _sleepTimerMinutes.value = minutes
+            sleepTimerJob = sleepTimerScope.launch {
+                var remaining = minutes
+                var consecutivePausedTicks = 0
+                while (remaining > 0) {
+                    delay(60_000L)
+                    /* Cancel/re-set at the minute boundary must not
+                       let this stale tick write minutes or expire. */
+                    if (timerGeneration != sleepTimerGeneration) return@launch
+                    /* A brief manual pause must not silently kill the
+                       timer. Only two consecutive paused ticks
+                       (2 minutes) release it, and a resume within
+                       that grace period resets the counter. With no
+                       provider registered (service not created yet)
+                       assume playing rather than releasing early. */
+                    val playing = sleepTimerIsPlayingProvider?.invoke() ?: true
+                    if (!playing) {
+                        consecutivePausedTicks += 1
+                        if (consecutivePausedTicks >= 2) {
+                            _sleepTimerMinutes.value = null
+                            return@launch
+                        }
+                        continue
+                    }
+                    consecutivePausedTicks = 0
+                    remaining -= 1
+                    if (remaining > 0) {
+                        _sleepTimerMinutes.value = remaining
+                    } else {
+                        _sleepTimerMinutes.value = null
+                        _sleepTimerEndOfTrackState.value = false
+                        sleepTimerEndOfTrack = false
+                        sleepTimerExpiredListener?.invoke()
+                    }
+                }
+            }
+        }
+    }
+
+    fun cancelSleepTimer() {
+        synchronized(lock) {
+            sleepTimerGeneration += 1
+            sleepTimerJob?.cancel()
+            sleepTimerJob = null
+            _sleepTimerMinutes.value = null
+            _sleepTimerEndOfTrackState.value = false
+            sleepTimerEndOfTrack = false
+        }
+    }
+
     private val _queueState = MutableStateFlow<List<Track>>(emptyList())
     override val queueState: StateFlow<List<Track>> = _queueState.asStateFlow()
 
@@ -107,6 +202,7 @@ object PlayerQueueManager : IPlayerQueueManager {
         synchronized(lock) {
             if (sleepTimerEndOfTrack) {
                 sleepTimerEndOfTrack = false
+                _sleepTimerEndOfTrackState.value = false
                 return true
             }
             return false
@@ -196,7 +292,18 @@ object PlayerQueueManager : IPlayerQueueManager {
                    playlist installs as a window around the played track.
                    If the track is not in the list it is appended after
                    the window, so the window leaves one slot for it. */
-                val anchor = newQueue.indexOfFirst { it.id == track.id }
+                /* Duplicate ids: prefer the exact instance the caller
+                   picked, then the occurrence already current, and
+                   only then the first match. indexOfFirst alone
+                   always jumped to the first copy. */
+                val exactAnchor = newQueue.indexOfFirst { it === track }
+                val anchor = if (exactAnchor != -1) exactAnchor else {
+                    val currentIdx = _currentIndex.value
+                    if (currentIdx in newQueue.indices &&
+                        newQueue[currentIdx].id == track.id &&
+                        queue.getOrNull(currentIdx)?.id == track.id
+                    ) currentIdx else newQueue.indexOfFirst { it.id == track.id }
+                }
                 val (window, windowAnchor) = if (anchor != -1) {
                     windowedQueue(newQueue, anchor)
                 } else {
@@ -218,15 +325,15 @@ object PlayerQueueManager : IPlayerQueueManager {
                     shuffleDeck.addAll(generateFisherYatesDeck(queue.size, _currentIndex.value))
                 }
             } else {
-                val idx = queue.indexOfFirst { it.id == track.id }
+                val exactIdx = queue.indexOfFirst { it === track }
+                val idx = if (exactIdx != -1) exactIdx else {
+                    val currentIdx = _currentIndex.value
+                    if (currentIdx in queue.indices &&
+                        queue[currentIdx].id == track.id
+                    ) currentIdx else queue.indexOfFirst { it.id == track.id }
+                }
                 if (idx != -1) {
-                    if (_currentIndex.value in queue.indices && _currentIndex.value != idx) {
-                        playbackHistory.addLast(_currentIndex.value)
-                        if (playbackHistory.size > 200) playbackHistory.removeFirst()
-                    }
-                    _currentIndex.value = idx
-                    _currentTrack.value = queue[idx]
-                    shuffleDeck.remove(idx)
+                    jumpToIndexLocked(idx)
                 } else if (queue.isEmpty()) {
                     queue.add(track)
                     _currentIndex.value = 0
@@ -246,11 +353,32 @@ object PlayerQueueManager : IPlayerQueueManager {
                         playbackHistory.addLast(_currentIndex.value)
                         if (playbackHistory.size > 200) playbackHistory.removeFirst()
                     }
+                    val interrupted = _currentIndex.value
                     _currentIndex.value = insertIdx
                     _currentTrack.value = track
                     if (_isShuffle.value) {
+                        /* Remap, never regenerate: regenerating reset
+                           the cycle and resurrected played tracks. */
+                        val remappedDeck = shuffleDeck.map {
+                            if (it >= insertIdx) it + 1 else it
+                        }
                         shuffleDeck.clear()
-                        shuffleDeck.addAll(generateFisherYatesDeck(queue.size, insertIdx))
+                        shuffleDeck.addAll(remappedDeck)
+                        if (interrupted in queue.indices &&
+                            interrupted != insertIdx
+                        ) {
+                            val shiftedInterrupted =
+                                if (interrupted >= insertIdx) {
+                                    interrupted + 1
+                                } else {
+                                    interrupted
+                                }
+                            shuffleDeck.remove(shiftedInterrupted)
+                            shuffleDeck.add(
+                                rng.nextInt(shuffleDeck.size + 1),
+                                shiftedInterrupted
+                            )
+                        }
                     }
                 }
             }
@@ -258,17 +386,71 @@ object PlayerQueueManager : IPlayerQueueManager {
         }
     }
 
+    /* Manual jump: target leaves the deck and the interrupted
+       track re-enters it at a random position, so neither leaves
+       the shuffle cycle. Caller holds lock, index valid. */
+    private fun jumpToIndexLocked(index: Int) {
+        val old = _currentIndex.value
+        if (old in queue.indices && old != index) {
+            playbackHistory.addLast(old)
+            if (playbackHistory.size > 200) playbackHistory.removeFirst()
+            if (_isShuffle.value) {
+                shuffleDeck.remove(old)
+                shuffleDeck.add(rng.nextInt(shuffleDeck.size + 1), old)
+            }
+        }
+        _currentIndex.value = index
+        _currentTrack.value = queue[index]
+        shuffleDeck.remove(index)
+    }
+
     override fun playTrackAtIndex(index: Int) {
         synchronized(lock) {
             if (index !in queue.indices) return
-            if (_currentIndex.value in queue.indices && _currentIndex.value != index) {
-                playbackHistory.addLast(_currentIndex.value)
-                if (playbackHistory.size > 200) playbackHistory.removeFirst()
-            }
-            _currentIndex.value = index
-            _currentTrack.value = queue[index]
-            shuffleDeck.remove(index)
+            jumpToIndexLocked(index)
             _consecutiveErrors.value = 0
+        }
+    }
+
+    /* Atomic play-next: insert right after current and, under
+       shuffle, at the deck head so it really is next. No
+       indexOfFirst, so duplicates stay honest copies. */
+    fun addPlayNext(track: Track) {
+        synchronized(lock) {
+            makeRoomForOneLocked()
+            val insertIdx = (_currentIndex.value + 1).coerceIn(0, queue.size)
+            queue.add(insertIdx, track)
+            val remappedHistory = playbackHistory.map {
+                if (it >= insertIdx) it + 1 else it
+            }
+            playbackHistory.clear()
+            playbackHistory.addAll(remappedHistory)
+            val remappedDeck = shuffleDeck.map {
+                if (it >= insertIdx) it + 1 else it
+            }
+            shuffleDeck.clear()
+            shuffleDeck.addAll(remappedDeck)
+            if (_currentIndex.value == -1) {
+                _currentIndex.value = insertIdx
+                _currentTrack.value = track
+            } else if (_isShuffle.value) {
+                shuffleDeck.add(0, insertIdx)
+            }
+            _queueState.value = queue.toList()
+        }
+    }
+
+    fun upcomingIndicesSnapshot(): List<Int> {
+        synchronized(lock) {
+            if (queue.isEmpty()) return emptyList()
+            return if (_isShuffle.value) {
+                shuffleDeck.filter {
+                    it in queue.indices && it != _currentIndex.value
+                }
+            } else {
+                ((_currentIndex.value + 1).coerceAtLeast(0) until queue.size)
+                    .toList()
+            }
         }
     }
 
@@ -378,7 +560,11 @@ object PlayerQueueManager : IPlayerQueueManager {
                     (effectiveMaxQueueSize - historyKeep - 1).coerceAtLeast(1)
                 )
             }
-            val additions = tracks.take(room)
+            val boundedRoom = minOf(
+                room,
+                (MAX_QUEUE_SIZE - (queue.size - dropCount)).coerceAtLeast(0)
+            )
+            val additions = tracks.take(boundedRoom)
             if (additions.isEmpty()) return 0
 
             if (dropCount > 0) {
@@ -448,6 +634,12 @@ object PlayerQueueManager : IPlayerQueueManager {
             val remappedDeck = shuffleDeck.filter { it != index }.map { if (it > index) it - 1 else it }
             shuffleDeck.clear()
             shuffleDeck.addAll(remappedDeck.compactValidIndices())
+            /* Batch 2: when the current track was removed, its
+               replacement starts playing immediately, so it must
+               leave the shuffle deck or it plays again as "next". */
+            if (removedCurrentTrack && _currentIndex.value in queue.indices) {
+                shuffleDeck.remove(_currentIndex.value)
+            }
 
             _queueState.value = queue.toList()
         }
@@ -493,12 +685,34 @@ object PlayerQueueManager : IPlayerQueueManager {
     override fun clearUpcomingQueue() {
         synchronized(lock) {
             val current = _currentIndex.value
+            if (_isShuffle.value && current in queue.indices) {
+                /* Shuffle upcoming is the deck, wherever those tracks
+                   sit in queue order. Remove exactly that set. */
+                val remove = shuffleDeck
+                    .filter { it in queue.indices && it != current }
+                    .toSet()
+                if (remove.isEmpty()) return
+                val kept = queue.filterIndexed { i, _ -> i !in remove }
+                fun shift(i: Int) = i - remove.count { it < i }
+                val remappedHistory = playbackHistory
+                    .filter { it !in remove }
+                    .map { shift(it) }
+                queue.clear()
+                queue.addAll(kept)
+                _currentIndex.value = shift(current)
+                _currentTrack.value = queue.getOrNull(_currentIndex.value)
+                playbackHistory.clear()
+                playbackHistory.addAll(remappedHistory.compactValidIndices())
+                shuffleDeck.clear()
+                _queueState.value = queue.toList()
+                return
+            }
             if (current in queue.indices) {
                 val retainCount = current + 1
                 while (queue.size > retainCount) {
                     queue.removeAt(queue.size - 1)
                 }
-                shuffleDeck.removeAll { it >= retainCount }
+                shuffleDeck.removeAll { it >= retainCount || it == current }
                 playbackHistory.removeAll { it >= retainCount }
                 _queueState.value = queue.toList()
             }
@@ -515,8 +729,21 @@ object PlayerQueueManager : IPlayerQueueManager {
 
             val nextIndex: Int
             if (_isShuffle.value) {
-                if (shuffleDeck.isNotEmpty()) {
-                    nextIndex = shuffleDeck.removeAt(0)
+                /* Batch 2: never let a stale deck entry (current
+                   track, out of range, duplicate of current) become
+                   "next"; drop such entries and keep looking. */
+                var deckNext = -1
+                while (shuffleDeck.isNotEmpty()) {
+                    val candidate = shuffleDeck.removeAt(0)
+                    if (candidate in queue.indices &&
+                        candidate != _currentIndex.value
+                    ) {
+                        deckNext = candidate
+                        break
+                    }
+                }
+                if (deckNext != -1) {
+                    nextIndex = deckNext
                 } else if (_repeatMode.value == Player.REPEAT_MODE_ALL && queue.size > 1) {
                     val newDeck = generateFisherYatesDeck(queue.size, _currentIndex.value)
                     shuffleDeck.clear()
@@ -558,11 +785,14 @@ object PlayerQueueManager : IPlayerQueueManager {
 
             while (playbackHistory.isNotEmpty()) {
                 val prevIndex = playbackHistory.removeLast()
-                if (prevIndex in queue.indices) {
+                if (prevIndex in queue.indices &&
+                    prevIndex != _currentIndex.value
+                ) {
                     if (_isShuffle.value && _currentIndex.value in queue.indices) {
                         shuffleDeck.remove(_currentIndex.value)
                         shuffleDeck.add(0, _currentIndex.value)
                     }
+                    shuffleDeck.remove(prevIndex)
                     _currentIndex.value = prevIndex
                     val track = queue[prevIndex]
                     _currentTrack.value = track
@@ -584,7 +814,17 @@ object PlayerQueueManager : IPlayerQueueManager {
                 -1
             }
 
-            return if (prevIndex in queue.indices) {
+            return if (prevIndex in queue.indices &&
+                prevIndex != _currentIndex.value
+            ) {
+                /* Batch 2: same deck hygiene as the history path —
+                   the track we leave becomes the next shuffle pick,
+                   and the track we land on leaves the deck. */
+                if (_isShuffle.value && _currentIndex.value in queue.indices) {
+                    shuffleDeck.remove(_currentIndex.value)
+                    shuffleDeck.add(0, _currentIndex.value)
+                }
+                shuffleDeck.remove(prevIndex)
                 _currentIndex.value = prevIndex
                 val track = queue[prevIndex]
                 _currentTrack.value = track
@@ -600,7 +840,9 @@ object PlayerQueueManager : IPlayerQueueManager {
             if (queue.isEmpty()) return false
             return when {
                 _repeatMode.value == Player.REPEAT_MODE_ALL -> true
-                _isShuffle.value -> shuffleDeck.isNotEmpty()
+                _isShuffle.value -> shuffleDeck.any {
+                    it in queue.indices && it != _currentIndex.value
+                }
                 else -> _currentIndex.value + 1 < queue.size
             }
         }
@@ -656,7 +898,10 @@ object PlayerQueueManager : IPlayerQueueManager {
     fun updateCurrentTrack(track: Track) {
         synchronized(lock) {
             val activeId = _currentTrack.value?.id
-            if (activeId != null && activeId != track.id) return
+            /* Batch 2: no current track means nothing to update; a
+               late async metadata write must not resurrect a ghost
+               current after stop/clear/logout. */
+            if (activeId == null || activeId != track.id) return
             _currentTrack.value = track
             val idx = _currentIndex.value
             if (idx in queue.indices && queue[idx].id == track.id) {
@@ -668,9 +913,34 @@ object PlayerQueueManager : IPlayerQueueManager {
 
     fun setRepeatMode(mode: Int) {
         synchronized(lock) {
-            _repeatMode.value = mode
+            _repeatMode.value = when (mode) {
+                Player.REPEAT_MODE_ALL,
+                Player.REPEAT_MODE_ONE -> mode
+                else -> Player.REPEAT_MODE_OFF
+            }
         }
     }
+
+    /* Atomic persist snapshot: queue+index+repeat+shuffle under one
+       lock, so a persist on IO cannot tear across a main-thread
+       mutation. */
+    fun snapshotPersistState(): Quadruple {
+        synchronized(lock) {
+            return Quadruple(
+                queue.toList(),
+                _currentIndex.value,
+                _repeatMode.value,
+                _isShuffle.value
+            )
+        }
+    }
+
+    data class Quadruple(
+        val tracks: List<Track>,
+        val index: Int,
+        val repeatMode: Int,
+        val shuffle: Boolean
+    )
 
     fun setShuffle(shuffle: Boolean) {
         synchronized(lock) {

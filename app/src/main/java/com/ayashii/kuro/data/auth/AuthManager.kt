@@ -14,6 +14,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import com.ayashii.kuro.data.JsonGuard
+import com.ayashii.kuro.data.safeGetLong
+import com.ayashii.kuro.data.safeGetString
 import com.ayashii.kuro.data.remote.TrustedHosts
 import com.ayashii.kuro.data.remote.executeWithValidatedRedirects
 import com.ayashii.kuro.data.remote.readStringCapped
@@ -136,16 +138,22 @@ class AuthManager private constructor(private val context: Context) {
     }
 
     private fun loadStoredAccount(): UserAccount? {
+        /* Safe getters throughout: this runs in the _authState
+           initializer, so one poisoned key type used to crash
+           construction on every cold start. A poisoned cookie key
+           is removed and reads as signed out; poisoned profile
+           fields fall back to their defaults. Credentials are never
+           quarantined/backed up. */
         val rawCookie = readStoredCookie(migratePlaintext = true) ?: return null
         val cookie = sanitizeCookieHeader(rawCookie)
         if (cookie.isBlank()) return null
-        var name = prefs.getString(KEY_NAME, "YouTube User") ?: "YouTube User"
-        var email = prefs.getString(KEY_EMAIL, "") ?: ""
-        var handle = prefs.getString(KEY_HANDLE, "") ?: ""
-        val rawAvatar = prefs.getString(KEY_AVATAR, "") ?: ""
+        var name = prefs.safeGetString(KEY_NAME, "YouTube User") ?: "YouTube User"
+        var email = prefs.safeGetString(KEY_EMAIL, "") ?: ""
+        var handle = prefs.safeGetString(KEY_HANDLE, "") ?: ""
+        val rawAvatar = prefs.safeGetString(KEY_AVATAR, "") ?: ""
         val avatar = normalizeAvatarUrl(rawAvatar)
-        val authUser = sanitizeAuthUser(prefs.getString(KEY_AUTH_USER, "0") ?: "0").ifBlank { "0" }
-        val pageId = sanitizePageId(prefs.getString(KEY_PAGE_ID, "") ?: "")
+        val authUser = sanitizeAuthUser(prefs.safeGetString(KEY_AUTH_USER, "0") ?: "0").ifBlank { "0" }
+        val pageId = sanitizePageId(prefs.safeGetString(KEY_PAGE_ID, "") ?: "")
 
         if (name.startsWith("{") || name.contains("\"runs\"")) {
             name = parseRawJsonRuns(name).ifBlank { "YouTube User" }
@@ -410,25 +418,25 @@ class AuthManager private constructor(private val context: Context) {
             fingerprintForCookie(storedCookie) == fingerprintForCookie(cleanCookie)
         val savedName = when {
             validInitialName.isNotBlank() -> validInitialName
-            sameAccount -> prefs.getString(KEY_NAME, "YouTube User") ?: "YouTube User"
+            sameAccount -> prefs.safeGetString(KEY_NAME, "YouTube User") ?: "YouTube User"
             else -> "YouTube User"
         }
         val savedAvatar = when {
             cleanAvatar.isNotBlank() -> cleanAvatar
-            sameAccount -> normalizeAvatarUrl(prefs.getString(KEY_AVATAR, "") ?: "")
+            sameAccount -> normalizeAvatarUrl(prefs.safeGetString(KEY_AVATAR, "") ?: "")
             else -> ""
         }
         val savedEmail = when {
             initialEmail.isNotBlank() -> sanitizeProfileText(initialEmail, 320)
-            sameAccount -> prefs.getString(KEY_EMAIL, "") ?: ""
+            sameAccount -> prefs.safeGetString(KEY_EMAIL, "") ?: ""
             else -> ""
         }
-        val savedHandle = if (sameAccount) prefs.getString(KEY_HANDLE, "") ?: "" else ""
+        val savedHandle = if (sameAccount) prefs.safeGetString(KEY_HANDLE, "") ?: "" else ""
         val resolvedAuthUser = sanitizeAuthUser(authUser).ifBlank {
-            if (sameAccount) sanitizeAuthUser(prefs.getString(KEY_AUTH_USER, "0") ?: "0").ifBlank { "0" } else "0"
+            if (sameAccount) sanitizeAuthUser(prefs.safeGetString(KEY_AUTH_USER, "0") ?: "0").ifBlank { "0" } else "0"
         }
         val resolvedPageId = sanitizePageId(pageId).ifBlank {
-            if (sameAccount) sanitizePageId(prefs.getString(KEY_PAGE_ID, "") ?: "") else ""
+            if (sameAccount) sanitizePageId(prefs.safeGetString(KEY_PAGE_ID, "") ?: "") else ""
         }
 
         val initialAccount = UserAccount(
@@ -651,8 +659,11 @@ class AuthManager private constructor(private val context: Context) {
     fun refreshAccountInfoIfNeeded(force: Boolean = false) {
         val current = _authState.value ?: return
         if (current.cookie.isBlank()) return
-        val lastCheck = prefs.getLong(KEY_LAST_CHECK, 0L)
-        val isStale = (System.currentTimeMillis() - lastCheck) >= 12L * 60L * 60L * 1000L
+        val lastCheck = prefs.safeGetLong(KEY_LAST_CHECK, 0L)
+        /* A future timestamp (clock rollback / corrupt value) is
+           stale, not fresh forever. */
+        val ageMs = System.currentTimeMillis() - lastCheck
+        val isStale = ageMs < 0L || ageMs >= 12L * 60L * 60L * 1000L
         val needsRefresh = force ||
             isStale ||
             current.avatarUrl.isBlank() ||
@@ -1112,8 +1123,8 @@ class AuthManager private constructor(private val context: Context) {
          without clearing prefs, so a transient Keystore error does not
          destroy the stored login. */
     private fun readStoredCookie(migratePlaintext: Boolean): String? {
-        val encrypted = prefs.getString(KEY_COOKIE_ENC, null)
-        val plaintext = prefs.getString(KEY_COOKIE, null)
+        val encrypted = prefs.safeGetString(KEY_COOKIE_ENC, null)
+        val plaintext = prefs.safeGetString(KEY_COOKIE, null)
         if (!encrypted.isNullOrBlank()) {
             val decrypted = decryptCookie(encrypted)
             if (!decrypted.isNullOrBlank()) {
@@ -1236,14 +1247,53 @@ class AuthManager private constructor(private val context: Context) {
         }
     }
 
+    /* Returns true only when the stored cookie/profile are durably gone.
+       On false the session is still the active one in memory and on disk:
+       callers must not report a successful logout, and the user can retry
+       (e.g. after freeing storage) instead of the old account silently
+       resurrecting on the next start. */
     @Synchronized
-    fun logout() {
+    fun logout(): Boolean {
         /* Invalidate the session generation first: every in-flight operation
            captured under it becomes stale before collectors react to the
-           signed-out state and clear account-scoped local data. */
+           signed-out state and clear account-scoped local data. The bump
+           stands even if the clear below fails; discarding work captured
+           under the old generation is the safe direction. */
         accountGeneration.incrementAndGet()
         fingerprintCache = null
-        prefs.edit().clear().commit()
+        /* Check the commit result instead of discarding it: a failed disk
+           write leaves the previous cookie/profile in the prefs file even
+           though the in-memory map is already cleared, so the account
+           would come back on restart. Retry with a fresh editor removing
+           every known key, then delete the prefs file itself as a last
+           resort (an unlink can succeed where a rewrite cannot, e.g. a
+           full disk; this manager is the file's only holder and its map
+           is already cleared, so a later write recreates an empty file,
+           never the old session). */
+        val cleared = (runCatching {
+            prefs.edit().clear().commit()
+        }.getOrDefault(false) || runCatching {
+            prefs.edit().clear()
+                .remove(KEY_COOKIE)
+                .remove(KEY_COOKIE_ENC)
+                .remove(KEY_NAME)
+                .remove(KEY_EMAIL)
+                .remove(KEY_HANDLE)
+                .remove(KEY_AVATAR)
+                .remove(KEY_AUTH_USER)
+                .remove(KEY_PAGE_ID)
+                .remove(KEY_LAST_CHECK)
+                .commit()
+        }.getOrDefault(false) || runCatching {
+            context.deleteSharedPreferences(PREF_NAME)
+        }.getOrDefault(false)) && prefs.all.isEmpty()
+        if (!cleared) {
+            Log.e(
+                "KuroAuth",
+                "Logout could not clear the stored session; still signed in"
+            )
+            return false
+        }
         _authState.value = null
         try {
             android.webkit.CookieManager.getInstance().removeAllCookies(null)
@@ -1251,6 +1301,7 @@ class AuthManager private constructor(private val context: Context) {
         } catch (e: Exception) {
             Log.e("KuroAuth", "Failed to clear WebView cookies: ${e.message}")
         }
+        return true
     }
 
     companion object {

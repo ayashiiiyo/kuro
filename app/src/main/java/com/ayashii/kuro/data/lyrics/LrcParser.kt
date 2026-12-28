@@ -35,7 +35,11 @@ object LrcParser {
        ~5.5K empty objects. */
     const val MAX_NETEASE_JSON_LINE_LENGTH = 16 * 1024
 
-    private val TIME_TAG_REGEX = Regex("""\[\s*(\d{1,2}):(\d{2})(?:[.:](\d{1,3}))?\s*\]""")
+    /* [h:mm:ss] with up to 3-digit hours, or [mmm:ss] with up to
+       4-digit minutes: long mixes/concerts past 99:59 (and past
+       999 minutes) must not silently lose their later lines.
+       Seconds, and minutes beside hours, stay < 60. */
+    private val TIME_TAG_REGEX = Regex("""\[\s*(?:(\d{1,3}):([0-5]\d)|(\d{1,4})):([0-5]\d)(?:[.:](\d{1,3}))?\s*\]""")
     private val OFFSET_TAG_REGEX = Regex("""\[offset:\s*([+-]?\d+)\s*\]""", RegexOption.IGNORE_CASE)
 
     fun unwrapNetEaseJsonText(raw: String): Pair<Long?, String>? {
@@ -83,7 +87,7 @@ object LrcParser {
         if ((t.startsWith("{") && t.endsWith("}")) || t.contains("\"tx\":") || t.contains("\"c\":[")) {
             return true
         }
-        val lower = t.lowercase()
+        val lower = t.lowercase(java.util.Locale.ROOT)
         if (lower.startsWith("——") || lower.startsWith("···")) return true
         if (lower.contains("纯音乐") ||
             lower.contains("请欣赏") ||
@@ -183,7 +187,16 @@ object LrcParser {
         val offsetMs = if (offsetMatch != null) {
             val rawOffset = offsetMatch.groupValues[1].trim()
             val sign = if (rawOffset.startsWith("-")) -1L else 1L
-            val num = rawOffset.removePrefix("+").removePrefix("-").toLongOrNull() ?: 0L
+            /* Clamp before multiplying: an offset near Long.MAX_VALUE
+               used to wrap negative and clamp every line to 0. A
+               real offset is well under a day. */
+            /* More digits than a Long holds is still a huge offset,
+               not zero: clamp it like any other out-of-range value
+               instead of dropping the shift entirely. */
+            val digits = rawOffset.removePrefix("+").removePrefix("-")
+                .trimStart('0')
+            val num = if (digits.length > 18) 86_400_000L
+                else (digits.toLongOrNull() ?: 0L).coerceAtMost(86_400_000L)
             sign * num
         } else {
             0L
@@ -200,7 +213,11 @@ object LrcParser {
                     val jsonTime = unwrapped?.first
                     val cleanText = unwrapped?.second?.let { sanitizeLyricText(it) }
                     if (jsonTime != null && !cleanText.isNullOrBlank()) {
-                        rawLines.add(LyricLine(timeMs = (jsonTime + offsetMs).coerceAtLeast(0L), text = cleanText))
+                        /* Saturate: a crafted NetEase t near Long.MAX
+                           plus a positive offset must not wrap
+                           negative and collapse the line to 0. */
+                        val shifted = jsonTime.coerceAtMost(Long.MAX_VALUE - 86_400_000L) + offsetMs
+                        rawLines.add(LyricLine(timeMs = shifted.coerceAtLeast(0L), text = cleanText))
                     }
                     continue
                 }
@@ -225,16 +242,22 @@ object LrcParser {
                     val cleanText = if (rawText.isBlank()) "" else (sanitizeLyricText(rawText) ?: continue)
                     for (match in matches) {
                         if (rawLines.size >= MAX_LYRIC_LINES) break
-                        val min = match.groupValues[1].toLongOrNull() ?: 0L
-                        val sec = match.groupValues[2].toLongOrNull() ?: 0L
-                        val msStr = match.groupValues[3]
+                        /* [h:mm:ss] and [mmm:ss] both parse; seconds
+                           (and minutes beside hours) must be < 60,
+                           so [03:99] is dropped instead of becoming
+                           279 s. */
+                        val hours = match.groupValues[1].toLongOrNull()
+                        val min = (match.groupValues[2].toLongOrNull()
+                            ?: match.groupValues[3].toLongOrNull()) ?: continue
+                        val sec = match.groupValues[4].toLongOrNull() ?: continue
+                        val msStr = match.groupValues[5]
                         val ms = when (msStr.length) {
                             1 -> msStr.toLong() * 100
                             2 -> msStr.toLong() * 10
                             3 -> msStr.toLong()
                             else -> 0L
                         }
-                        val timeMs = (min * 60_000L + sec * 1_000L + ms + offsetMs).coerceAtLeast(0L)
+                        val timeMs = ((hours ?: 0L) * 3_600_000L + min * 60_000L + sec * 1_000L + ms + offsetMs).coerceAtLeast(0L)
                         rawLines.add(LyricLine(timeMs = timeMs, text = cleanText))
                     }
                 }

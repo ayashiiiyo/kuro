@@ -257,8 +257,12 @@ fn unwrap_netease_json_line(text: &str) -> Option<(Option<i64>, Option<String>)>
 }
 
 fn starts_with_ignore_ascii_case(hay: &str, prefix: &str) -> bool {
-    hay.len() >= prefix.len()
-        && hay.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+    /* Byte-slice compare: indexing the &str at prefix.len() would
+       panic (panic = abort) when that offset falls inside a
+       multi-byte character of an untrusted lyric line. */
+    hay.as_bytes()
+        .get(..prefix.len())
+        .map_or(false, |head| head.eq_ignore_ascii_case(prefix.as_bytes()))
 }
 
 fn contains_ignore_ascii_case(hay: &str, needle: &str) -> bool {
@@ -398,6 +402,47 @@ fn sanitize_lyric_line_text(raw: &str) -> Option<(Option<i64>, String)> {
     }
 }
 
+/* Coverage-aware candidate score (Batch 3). Tier alone used to let
+   a 1-line syllable candidate (1000) beat a complete line-synced
+   lyric (500), and that truncated winner was then cached as final.
+   Now the tier bases are closer, completeness adds a bonus, and a
+   synced candidate that does not cover the song (<4 lines, or last
+   timestamp under 40% of a known duration, or far past its end) is
+   demoted below plain: it is only returned when nothing else
+   exists, and the Kotlin side rejects it as non-final. */
+fn candidate_score(
+    tier_base: i32,
+    provider_rank: i32,
+    is_synced: bool,
+    lines: &[NormalizedLyricLine],
+    duration_ms: i64,
+) -> i32 {
+    let non_blank = lines.iter().filter(|l| !l.text.trim().is_empty()).count();
+    if is_synced {
+        let last_ms = lines.iter().map(|l| l.time_ms).max().unwrap_or(0);
+        let covers = non_blank >= 4
+            && last_ms > 0
+            && (duration_ms <= 0
+                || (last_ms >= duration_ms.saturating_mul(2) / 5
+                    && last_ms <= duration_ms.saturating_add(15_000)));
+        if !covers {
+            return 40 - provider_rank;
+        }
+        let line_bonus = (non_blank.min(50) as i32) * 2;
+        let coverage_bonus = if duration_ms > 0 && last_ms >= duration_ms.saturating_mul(4) / 5 {
+            50
+        } else {
+            0
+        };
+        tier_base + line_bonus + coverage_bonus - provider_rank
+    } else {
+        if non_blank < 4 {
+            return 30 - provider_rank;
+        }
+        tier_base + (non_blank.min(50) as i32) - provider_rank
+    }
+}
+
 pub fn parse_liriqo_response(json_str: &str, duration_ms: i64) -> Option<NormalizedLyrics> {
     if json_str.len() > MAX_LIRIQO_JSON_BYTES || json_str.trim().is_empty() {
         return None;
@@ -420,10 +465,11 @@ pub fn parse_liriqo_response(json_str: &str, duration_ms: i64) -> Option<Normali
     for track in tracks.into_iter().take(MAX_TRACKS) {
         let p_rank = provider_rank(&track.provider) as i32;
 
-        /* Highest score this track could reach is the syllable/word timed
-           tier. If it cannot beat the current best, skip expanding it. */
+        /* Highest score this track could reach is the syllable/word
+           timed tier plus full completeness bonuses. If it cannot
+           beat the current best, skip expanding it. */
         if let Some((best_score, _, _, _)) = &best {
-            if 1000 - p_rank <= *best_score {
+            if 550 - p_rank <= *best_score {
                 continue;
             }
         }
@@ -449,7 +495,7 @@ pub fn parse_liriqo_response(json_str: &str, duration_ms: i64) -> Option<Normali
                         continue;
                     }
                     /* Fits duration guard: skip line if starts > 10s after track duration */
-                    if duration_ms > 0 && line.start > duration_ms + 10_000 {
+                    if duration_ms > 0 && line.start > duration_ms.saturating_add(10_000) {
                         continue;
                     }
 
@@ -462,11 +508,13 @@ pub fn parse_liriqo_response(json_str: &str, duration_ms: i64) -> Option<Normali
 
                 if !valid_lines.is_empty() {
                     valid_lines.sort_by_key(|l| l.time_ms);
-                    let score = if is_syllable_or_word {
-                        1000 - p_rank
-                    } else {
-                        500 - p_rank
-                    };
+                    let score = candidate_score(
+                        if is_syllable_or_word { 400 } else { 300 },
+                        p_rank,
+                        true,
+                        &valid_lines,
+                        duration_ms,
+                    );
                     if best.as_ref().map_or(true, |(best_score, _, _, _)| score > *best_score) {
                         best = Some((score, true, track.provider.clone(), valid_lines));
                     }
@@ -481,7 +529,8 @@ pub fn parse_liriqo_response(json_str: &str, duration_ms: i64) -> Option<Normali
                 let mut valid_lines = parse_lrc_lines(&lrc_str, duration_ms);
                 if !valid_lines.is_empty() {
                     valid_lines.sort_by_key(|l| l.time_ms);
-                    let score = 300 - p_rank;
+                    let score =
+                        candidate_score(200, p_rank, true, &valid_lines, duration_ms);
                     if best.as_ref().map_or(true, |(best_score, _, _, _)| score > *best_score) {
                         best = Some((score, true, track.provider.clone(), valid_lines));
                     }
@@ -507,7 +556,8 @@ pub fn parse_liriqo_response(json_str: &str, duration_ms: i64) -> Option<Normali
                     }
                 }
                 if !valid_lines.is_empty() {
-                    let score = 100 - p_rank;
+                    let score =
+                        candidate_score(100, p_rank, false, &valid_lines, duration_ms);
                     if best.as_ref().map_or(true, |(best_score, _, _, _)| score > *best_score) {
                         best = Some((score, false, track.provider.clone(), valid_lines));
                     }
@@ -525,9 +575,41 @@ pub fn parse_liriqo_response(json_str: &str, duration_ms: i64) -> Option<Normali
     })
 }
 
+/* One "[offset:...]" line, clamped to a day. A value with more
+   digits than an i64 holds is a huge offset, not zero: clamp it
+   by sign instead of dropping the shift. None = not an offset
+   line, or a malformed value. */
+fn parse_lrc_offset(trimmed: &str) -> Option<i64> {
+    if !starts_with_ignore_ascii_case(trimmed, "[offset:") || !trimmed.ends_with(']') {
+        return None;
+    }
+    let val = trimmed[8..trimmed.len() - 1].trim();
+    let (sign, digits) = match val.strip_prefix('-') {
+        Some(rest) => (-1i64, rest),
+        None => (1i64, val.strip_prefix('+').unwrap_or(val)),
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let significant = digits.trim_start_matches('0');
+    if significant.len() > 18 {
+        return Some(sign * 86_400_000);
+    }
+    let magnitude: i64 = significant.parse().ok()?;
+    Some(sign * magnitude.min(86_400_000))
+}
+
 fn parse_lrc_lines(lrc: &str, duration_ms: i64) -> Vec<NormalizedLyricLine> {
     let mut lines = Vec::new();
-    let mut offset_ms: i64 = 0;
+    /* The offset applies to the whole file wherever the tag sits
+       (matching the Kotlin parser, which searches the full text),
+       not only to lines after it. First valid tag wins. */
+    let offset_ms: i64 = lrc
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.len() <= 16 * 1024)
+        .find_map(parse_lrc_offset)
+        .unwrap_or(0);
 
     for raw_line in lrc.lines() {
         if lines.len() >= MAX_LYRIC_LINES {
@@ -541,10 +623,6 @@ fn parse_lrc_lines(lrc: &str, duration_ms: i64) -> Vec<NormalizedLyricLine> {
         }
         /* ASCII-case-insensitive prefix checks without a lowercase copy. */
         if starts_with_ignore_ascii_case(trimmed, "[offset:") && trimmed.ends_with(']') {
-            let val = trimmed[8..trimmed.len() - 1].trim();
-            if let Ok(parsed) = val.parse::<i64>() {
-                offset_ms = parsed;
-            }
             continue;
         }
         if trimmed.is_empty()
@@ -558,9 +636,12 @@ fn parse_lrc_lines(lrc: &str, duration_ms: i64) -> Vec<NormalizedLyricLine> {
 
         if trimmed.starts_with('{') && trimmed.ends_with('}') {
             if let Some((Some(json_time), clean_text)) = sanitize_lyric_line_text(trimmed) {
-                if duration_ms <= 0 || json_time <= duration_ms + 10_000 {
+                /* Same offset shift as timestamp tags (Kotlin parity);
+                   saturating so a crafted t cannot wrap to 0. */
+                let shifted = json_time.saturating_add(offset_ms).max(0);
+                if duration_ms <= 0 || shifted <= duration_ms.saturating_add(10_000) {
                     lines.push(NormalizedLyricLine {
-                        time_ms: json_time.max(0),
+                        time_ms: shifted,
                         text: clean_text,
                         end_time_ms: None,
                     });
@@ -587,7 +668,7 @@ fn parse_lrc_lines(lrc: &str, duration_ms: i64) -> Vec<NormalizedLyricLine> {
                         break;
                     }
                     if timestamps.len() < MAX_TIMESTAMPS_PER_LINE {
-                        timestamps.push((ts + offset_ms).max(0));
+                        timestamps.push(ts.saturating_add(offset_ms).max(0));
                     }
                     rest = &rest[close_bracket + 1..];
                     continue;
@@ -610,7 +691,7 @@ fn parse_lrc_lines(lrc: &str, duration_ms: i64) -> Vec<NormalizedLyricLine> {
            line can own the String outright (#20). */
         let kept: Vec<i64> = timestamps
             .into_iter()
-            .filter(|&t| duration_ms <= 0 || t <= duration_ms + 10_000)
+            .filter(|&t| duration_ms <= 0 || t <= duration_ms.saturating_add(10_000))
             .collect();
         let last_idx = kept.len().saturating_sub(1);
         for (i, time_ms) in kept.into_iter().enumerate() {
@@ -656,13 +737,21 @@ fn parse_lrc_timestamp(tag: &str) -> Option<i64> {
                 if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
                     return None;
                 }
-                Some((s.parse().ok()?, parse_frac_ms(frac.trim())?))
+                let sec: i64 = s.parse().ok()?;
+                if sec >= 60 {
+                    return None;
+                }
+                Some((sec, parse_frac_ms(frac.trim())?))
             }
             None => {
                 if f.is_empty() || !f.bytes().all(|b| b.is_ascii_digit()) {
                     return None;
                 }
-                Some((f.parse().ok()?, 0))
+                let sec: i64 = f.parse().ok()?;
+                if sec >= 60 {
+                    return None;
+                }
+                Some((sec, 0))
             }
         }
     }
@@ -724,7 +813,14 @@ pub fn pack_lyrics(lyrics: &NormalizedLyrics) -> String {
     let mut out = String::with_capacity(lyrics.lines.len() * 64 + 32);
     out.push_str(if lyrics.is_synced { "1" } else { "0" });
     out.push('\x1F');
-    out.push_str(&lyrics.provider);
+    /* The provider string is untrusted payload: it must not inject
+       packed-format separators or extra rows. */
+    let clean_provider: Cow<str> = if lyrics.provider.contains(['\x1F', '\n', '\r']) {
+        Cow::Owned(lyrics.provider.replace(['\x1F', '\n', '\r'], " "))
+    } else {
+        Cow::Borrowed(&lyrics.provider)
+    };
+    out.push_str(&clean_provider);
     for line in lyrics.lines.iter().take(MAX_LYRIC_LINES) {
         out.push('\n');
         out.push_str(&line.time_ms.to_string());
@@ -841,6 +937,68 @@ mod tests {
         ]}"#;
         let parsed = parse_liriqo_response(json, 0).expect("tie candidate");
         assert_eq!(parsed.lines[0].text, "first line");
+    }
+
+    #[test]
+    fn test_complete_line_lyrics_beat_one_line_syllable() {
+        /* Batch 3: a 1-line syllable candidate must not beat a
+           complete line-synced lyric for a 3-minute song. */
+        let mut timed = String::new();
+        for i in 0..30 {
+            timed.push_str(&format!(
+                "{{\"text\":\"line {}\",\"start\":{}}},",
+                i,
+                i * 6000
+            ));
+        }
+        timed.pop();
+        let json = format!(
+            "{{\"tracks\":[{{\"provider\":\"apple_music_liriqo\",\"syncLevel\":\"syllable\",\"timed\":[{{\"text\":\"only\",\"start\":1000}}]}},{{\"provider\":\"lrclib\",\"syncLevel\":\"line\",\"timed\":[{}]}}]}}",
+            timed
+        );
+        let parsed = parse_liriqo_response(&json, 180_000).expect("complete candidate");
+        assert_eq!(parsed.provider, "lrclib");
+        assert_eq!(parsed.lines.len(), 30);
+    }
+
+    #[test]
+    fn test_plain_beats_truncated_synced() {
+        /* Synced lines covering only the first seconds of a long
+           song are demoted below a complete plain lyric. */
+        let json = r#"{"tracks":[
+            {"provider":"musixmatch","syncLevel":"line","timed":[
+                {"text":"a","start":1000},{"text":"b","start":2000},
+                {"text":"c","start":3000},{"text":"d","start":4000}]},
+            {"provider":"lrclib","plain":"one\ntwo\nthree\nfour\nfive\nsix"}
+        ]}"#;
+        let parsed = parse_liriqo_response(json, 240_000).expect("plain candidate");
+        assert_eq!(parsed.provider, "lrclib");
+        assert!(!parsed.is_synced);
+    }
+
+    #[test]
+    fn test_lrc_long_minutes_and_offset_clamp() {
+        /* >=100 minutes parses; a late offset tag still shifts
+           earlier lines; an offset past i64 clamps by sign
+           instead of vanishing or wrapping timestamps to 0. */
+        let lines = parse_lrc_lines("[100:00.00]late\n[offset:500]", 0);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].time_ms, 6_000_500);
+
+        let lines = parse_lrc_lines(
+            "[offset:99999999999999999999999]\n[0:01]hello",
+            0,
+        );
+        assert_eq!(lines[0].time_ms, 86_401_000);
+
+        let lines = parse_lrc_lines(
+            "[offset:-99999999999999999999999]\n[0:01]hello",
+            0,
+        );
+        assert_eq!(lines[0].time_ms, 0);
+
+        /* Seconds >= 60 are not a timestamp. */
+        assert!(parse_lrc_lines("[03:99]hello", 0).is_empty());
     }
 
     #[test]

@@ -303,7 +303,7 @@ object MusixmatchSource {
 
     private fun normalizeAlignKey(text: String): String {
         val sb = StringBuilder(text.length)
-        for (c in text.lowercase()) {
+        for (c in text.lowercase(java.util.Locale.ROOT)) {
             if (c.isLetterOrDigit()) sb.append(c)
         }
         return sb.toString()
@@ -364,7 +364,8 @@ object MusixmatchSource {
                        chew on unbounded strings. */
                     name = track.optString("track_name", "").take(500),
                     artist = track.optString("artist_name", "").take(500),
-                    durationSeconds = optLongFlexible(track, "track_length").toInt(),
+                    durationSeconds = optLongFlexible(track, "track_length")
+                        .coerceIn(0L, 86_400L).toInt(),
                     hasSubtitles = optFlag(track, "has_subtitles"),
                     hasTranslations = optFlag(track, "has_translations")
                 )
@@ -426,6 +427,12 @@ object MusixmatchSource {
             }
             if (artistSim != null && artistSim < 0.60) continue
             if (artistSim == null && (titleSim < 0.95 || (diff != null && diff > 3L))) continue
+            /* Candidate duration unknown while the track duration is
+               known: the duration signal is missing, so only a
+               near-exact title+artist may match. */
+            if (diff == null && durationSeconds > 0L &&
+                (titleSim < 0.95 || (artistSim != null && artistSim < 0.85))
+            ) continue
 
             var score = if (artistSim == null) {
                 titleSim
@@ -455,10 +462,10 @@ object MusixmatchSource {
        spelling-tolerant. Remaster/remastered deliberately absent: a
        remaster is the same recording with identical lyrics, so it must
        never reject (or be required of) a candidate. */
-    private fun versionMarkers(text: String): Set<String> {
+    internal fun versionMarkers(text: String): Set<String> {
         val tokens = mutableListOf<String>()
         val current = StringBuilder()
-        for (c in text.lowercase()) {
+        for (c in text.lowercase(java.util.Locale.ROOT)) {
             if (c.isLetterOrDigit()) {
                 current.append(c)
             } else if (current.isNotEmpty()) {
@@ -492,8 +499,8 @@ object MusixmatchSource {
        drop a trailing feat./ft. clause, then keep letters/digits and single
        spaces. Applied to both query and candidate, so asymmetries like
        "Song (feat. A)" vs "Song" collapse to an exact match. */
-    private fun normalizeForMatch(text: String): String {
-        var normalized = text.lowercase()
+    internal fun normalizeForMatch(text: String): String {
+        var normalized = text.lowercase(java.util.Locale.ROOT)
         normalized = BRACKETED_REGEX.replace(normalized, " ")
         normalized = FEAT_REGEX.replace(normalized, " ")
         normalized = REMASTER_REGEX.replace(normalized, " ")
@@ -520,7 +527,7 @@ object MusixmatchSource {
        of a reasonably long string = 0.9, but only when the shorter
        string is at least 60% of the longer one — a short title buried
        inside a much longer different title is not a match. */
-    private fun similarity(a: String, b: String): Double {
+    internal fun similarity(a: String, b: String): Double {
         if (a.isEmpty() || b.isEmpty()) return 0.0
         if (a == b) return 1.0
         val shorter = minOf(a.length, b.length)

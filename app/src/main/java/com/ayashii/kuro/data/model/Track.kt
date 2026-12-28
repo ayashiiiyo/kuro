@@ -20,7 +20,14 @@ data class Track(
     val mimeType: String? = null,
     val isFavorite: Boolean = false,
     val browseId: String? = null,
-    val playlistId: String? = null
+    val playlistId: String? = null,
+    /* Channel/artist browse id (UC.../MPLAUC...) captured from the
+       artist run of a song row. Kept apart from browseId so a song
+       never reads as an artist profile; used to synthesize an
+       Artists-tab entry when the filtered artist search is empty
+       for a small artist who plainly has songs (user feedback:
+       searching the playing artist under Artists showed empty). */
+    val artistBrowseId: String? = null
 ) {
     val isCollection: Boolean
         get() {
@@ -57,7 +64,7 @@ data class Track(
                ggpht uses the same =w..-h.. sizing as
                googleusercontent (as ArtworkSizes already assumes). */
             val host = try {
-                java.net.URI(u).host?.lowercase()?.removeSuffix(".").orEmpty()
+                java.net.URI(u).host?.lowercase(java.util.Locale.ROOT)?.removeSuffix(".").orEmpty()
             } catch (_: Exception) {
                 ""
             }
@@ -101,7 +108,7 @@ data class Track(
            =w..-h.. / =s.. / trailing parameter, or append one. */
         val noFragment = highRes.substringBefore('#')
         val host = try {
-            java.net.URI(noFragment).host?.lowercase()?.removeSuffix(".").orEmpty()
+            java.net.URI(noFragment).host?.lowercase(java.util.Locale.ROOT)?.removeSuffix(".").orEmpty()
         } catch (_: Exception) {
             ""
         }

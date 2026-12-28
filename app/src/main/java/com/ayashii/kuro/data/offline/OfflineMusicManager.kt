@@ -1,17 +1,33 @@
 package com.ayashii.kuro.data.offline
 
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
 import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.database.Cursor
 import android.net.Uri
+import android.os.Build
+import android.os.IBinder
 import android.provider.DocumentsContract
 import android.util.Log
+import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
+import com.ayashii.kuro.MainActivity
+import com.ayashii.kuro.R
 import com.ayashii.kuro.data.JsonGuard
 import com.ayashii.kuro.data.model.ArtworkUrls
 import com.ayashii.kuro.data.model.Track
+import com.ayashii.kuro.data.quarantineCorruptValue
 import com.ayashii.kuro.data.remote.HttpClientProvider
 import com.ayashii.kuro.data.remote.MusicRepository
 import com.ayashii.kuro.data.remote.TrustedHosts
 import com.ayashii.kuro.data.remote.hasStrictHttpsShape
+import com.ayashii.kuro.data.safeGetString
+import com.ayashii.kuro.data.scrubQuarantinedValues
 import com.ayashii.kuro.data.settings.AudioSubQuality
 import com.ayashii.kuro.data.settings.SettingsManager
 import com.ayashii.kuro.widget.sanitizedPersistedTrackUrl
@@ -78,6 +94,28 @@ class OfflineMusicManager private constructor(private val context: Context) {
        one download replace the other (primitive F-e6a7677562). The lock
        is only held for the list+rename, never during transfer. */
     private val safPublishLock = Any()
+
+    /* Batch 4 staging registry: every in-flight staged target
+       (SAF document URI, internal .part path, thumbnail .tmp
+       path) is registered before its bytes land and unregistered
+       only when the download settles. Orphan cleanup and
+       retained-grant pruning consult it, so neither can delete a
+       staging file or release a folder grant out from under a
+       live download. stagingLock also serializes SAF staging
+       creation against cleanup's delete phase, closing the
+       create-then-register window. */
+    private val stagingLock = Any()
+    private val activeStagingTargets = HashSet<String>()
+    private val cleanedStagingTrees = HashSet<String>()
+    private var cleanedInternalStaging = false
+
+    private fun registerStagingTarget(key: String) {
+        synchronized(stagingLock) { activeStagingTargets.add(key) }
+    }
+
+    private fun unregisterStagingTarget(key: String) {
+        synchronized(stagingLock) { activeStagingTargets.remove(key) }
+    }
 
     /* Run-2 findings 15/42 + thumbnail primitive F-1a43aaf63e: derived
        download clients that (a) re-validate every redirect hop as a
@@ -146,6 +184,7 @@ class OfflineMusicManager private constructor(private val context: Context) {
                 prefs.edit().putString(KEY_INDEX, raw).commit()
             } else {
                 prefs.edit().putString(KEY_INDEX, raw).apply()
+                true
             }
         }
     )
@@ -187,12 +226,227 @@ class OfflineMusicManager private constructor(private val context: Context) {
     private val _downloadErrors = MutableStateFlow<Map<String, String>>(emptyMap())
     val downloadErrors: StateFlow<Map<String, String>> = _downloadErrors.asStateFlow()
 
+    /* Batch 3 claim/epoch guards. A download claim and a delete each take
+       a fresh per-track token under claimLock; only the newest token may
+       record a download or remove an entry, so a delete tapped during a
+       download is not undone when that download settles, and a delayed
+       delete cannot remove a newer re-download. progressOwners records
+       which claim owns the progress entry, so a settling job can never
+       clear (or resurrect) a newer claim's entry. Tokens are pruned when
+       their owner settles, so the maps stay bounded by in-flight work. */
+    private val claimLock = Any()
+    private var nextTrackToken = 0L
+    private val trackEpochs = HashMap<String, Long>()
+    private val progressOwners = HashMap<String, Long>()
+
+    private fun bumpTrackEpochLocked(trackId: String): Long {
+        val token = ++nextTrackToken
+        trackEpochs[trackId] = token
+        return token
+    }
+
+    private fun isTrackEpochCurrent(trackId: String, token: Long): Boolean =
+        synchronized(claimLock) { trackEpochs[trackId] == token }
+
+    private fun releaseTrackEpoch(trackId: String, token: Long) {
+        synchronized(claimLock) {
+            if (trackEpochs[trackId] == token) trackEpochs.remove(trackId)
+        }
+    }
+
+    /* True once the on-disk index has been read (or quarantined). Every
+       index mutation ensures this under indexMutex first: a download
+       finishing or a delete landing before the initial load must never
+       overwrite the stored library with the still-empty in-memory list. */
+    private var indexLoaded = false
+
+    private fun ensureIndexLoadedLocked() {
+        if (!indexLoaded) loadIndex()
+    }
+
+    /* Batch 4: delete staging orphans a killed process left
+       behind -- internal .part / thumbnail .tmp files and SAF
+       documents matching Kuro's unique staging name
+       ("<name>.<ext>.<nanoTime>.part") in the current and
+       retained download trees. Only provably-Kuro staging names
+       are touched in the user's folder, never a user file that
+       merely ends in .part; recorded documents (a publish whose
+       rename failed is recorded under its staging name) and
+       active staging targets are always kept. Each tree is
+       swept once per process: orphans are created by process
+       death, so the next process's sweep is the one that
+       matters, and a batch of downloads must not re-list the
+       folder per track. Callers ensure the index is loaded
+       first, so the recorded set is real. */
+    private fun cleanupOrphanStaging() {
+        synchronized(stagingLock) {
+            if (!cleanedInternalStaging) {
+                cleanedInternalStaging = true
+                val recorded = _offlineTracks.value.mapTo(HashSet()) { it.localUri }
+                val internalDirs = listOf(
+                    File(context.filesDir, "offline_music") to ".part",
+                    File(context.filesDir, "offline_thumbs") to ".jpg.tmp"
+                )
+                for ((dir, suffix) in internalDirs) {
+                    dir.listFiles()?.forEach { file ->
+                        if (file.isFile &&
+                            file.name.endsWith(suffix) &&
+                            file.absolutePath !in activeStagingTargets &&
+                            Uri.fromFile(file).toString() !in recorded
+                        ) {
+                            runCatching { file.delete() }
+                        }
+                    }
+                }
+            }
+        }
+        val settings = runCatching { SettingsManager.getInstance() }.getOrNull()
+            ?: return
+        val trees = (listOfNotNull(settings.downloadTreeUri.value) +
+            settings.retainedDownloadTreeUris()).distinct()
+        for (tree in trees) {
+            val firstSweep = synchronized(stagingLock) {
+                cleanedStagingTrees.add(tree)
+            }
+            if (!firstSweep) continue
+            val treeUri = runCatching { Uri.parse(tree) }.getOrNull()
+            val children = treeUri?.let { listChildDocuments(it) }
+            if (children == null) {
+                /* Listing unavailable (provider down, folder over
+                   the row cap): retry on a later download
+                   instead of marking the tree swept. */
+                synchronized(stagingLock) { cleanedStagingTrees.remove(tree) }
+                continue
+            }
+            synchronized(stagingLock) {
+                val recorded = _offlineTracks.value.mapTo(HashSet()) { it.localUri }
+                for ((name, uri) in children) {
+                    if (STAGING_NAME_PATTERN.matches(name) &&
+                        uri.toString() !in activeStagingTargets &&
+                        uri.toString() !in recorded
+                    ) {
+                        runCatching {
+                            DocumentsContract.deleteDocument(
+                                context.contentResolver,
+                                uri
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /* Batch 4: release a retained folder grant only once the
+       loaded index (and any active staging) provably references
+       nothing under that tree. Until then the grant keeps the
+       old folder's downloads readable and deletable after the
+       user picks a new folder or resets to internal storage. */
+    private fun pruneRetainedTreeGrants() {
+        val settings = runCatching { SettingsManager.getInstance() }.getOrNull()
+            ?: return
+        val currentTree = settings.downloadTreeUri.value
+        for (tree in settings.retainedDownloadTreeUris()) {
+            if (tree == currentTree) continue
+            if (isTreeReferenced(tree)) continue
+            runCatching {
+                context.contentResolver.releasePersistableUriPermission(
+                    Uri.parse(tree),
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                        Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                )
+            }
+            settings.forgetRetainedDownloadTreeUri(tree)
+        }
+    }
+
+    private fun isTreeReferenced(tree: String): Boolean {
+        val treeUri = runCatching { Uri.parse(tree) }.getOrNull() ?: return true
+        val treeDocId = runCatching {
+            DocumentsContract.getTreeDocumentId(treeUri)
+        }.getOrNull()
+        val candidates = _offlineTracks.value.map { it.localUri } +
+            synchronized(stagingLock) { activeStagingTargets.toList() }
+        for (recorded in candidates) {
+            if (!recorded.startsWith("content://")) continue
+            if (recorded == tree || recorded.startsWith("$tree/")) return true
+            val recordedUri = runCatching { Uri.parse(recorded) }.getOrNull()
+                ?: return true
+            if (recordedUri.authority != treeUri.authority) continue
+            /* A document URI built from a tree carries that tree's
+               document id: a different tree id proves this entry
+               lives in another folder of the same provider. */
+            val recordedTreeDocId = if (DocumentsContract.isTreeUri(recordedUri)) {
+                runCatching {
+                    DocumentsContract.getTreeDocumentId(recordedUri)
+                }.getOrNull()
+            } else {
+                null
+            }
+            if (recordedTreeDocId != null && treeDocId != null) {
+                if (recordedTreeDocId == treeDocId) return true
+                continue
+            }
+            val docId = runCatching {
+                DocumentsContract.getDocumentId(recordedUri)
+            }.getOrNull() ?: return true
+            if (treeDocId != null &&
+                (docId == treeDocId || docId.startsWith("$treeDocId/"))
+            ) {
+                return true
+            }
+            /* Path-style ids ("primary:Music/...") make the prefix
+               check definitive, so a non-match is another folder.
+               Opaque ids prove nothing either way: keep the grant
+               rather than orphan a download we cannot place. */
+            val pathStyleIds = treeDocId?.contains(':') == true &&
+                docId.contains(':')
+            if (!pathStyleIds) return true
+        }
+        return false
+    }
+
+    /* Batch 4 download foreground service: a user-started
+       download (batch included) runs under a dataSync FGS so
+       screen-off / swipe-away / Doze do not kill it with the
+       cached process. Started on claim, stopped when the last
+       download settles; both under claimLock so a settling
+       download can never stop the service a just-claimed
+       download started. A refused start (background-start
+       restriction) leaves the download running unprotected, as
+       before, instead of failing it. */
+    private fun startDownloadForegroundServiceLocked() {
+        runCatching {
+            ContextCompat.startForegroundService(
+                context,
+                Intent(context, DownloadForegroundService::class.java)
+            )
+        }.onFailure {
+            Log.w(
+                "OfflineMusicManager",
+                "Download foreground start refused: ${it.javaClass.simpleName}"
+            )
+        }
+    }
+
+    private fun stopDownloadForegroundServiceIfIdleLocked() {
+        if (_downloadProgress.value.isEmpty()) {
+            runCatching {
+                context.stopService(
+                    Intent(context, DownloadForegroundService::class.java)
+                )
+            }
+        }
+    }
+
     init {
         scope.launch {
             indexMutex.withLock {
                 scrubExistingIndexBackup()
-                loadIndex()
+                ensureIndexLoadedLocked()
             }
+            cleanupOrphanStaging()
+            pruneRetainedTreeGrants()
         }
     }
 
@@ -271,11 +525,12 @@ class OfflineMusicManager private constructor(private val context: Context) {
         ) {
             return null
         }
+        val safeId = sanitizeIdForFilename(track.id)
+        val thumbDir = File(context.filesDir, "offline_thumbs").apply { mkdirs() }
+        val thumbFile = File(thumbDir, "$safeId.jpg")
+        val tempFile = File(thumbDir, "$safeId.jpg.tmp")
+        registerStagingTarget(tempFile.absolutePath)
         return runCatching {
-            val safeId = sanitizeIdForFilename(track.id)
-            val thumbDir = File(context.filesDir, "offline_thumbs").apply { mkdirs() }
-            val thumbFile = File(thumbDir, "$safeId.jpg")
-            val tempFile = File(thumbDir, "$safeId.jpg.tmp")
             val req = Request.Builder()
                 .url(remoteUrl)
                 .header(
@@ -284,7 +539,14 @@ class OfflineMusicManager private constructor(private val context: Context) {
                 )
                 .build()
             thumbnailDownloadClient().newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@runCatching null
+                if (resp.code != 200) return@runCatching null
+                val thumbContentType = resp.header("Content-Type")
+                    ?.substringBefore(";")?.trim()?.lowercase()
+                if (!thumbContentType.isNullOrBlank() &&
+                    !thumbContentType.startsWith("image/")
+                ) {
+                    return@runCatching null
+                }
                 val body = resp.body ?: return@runCatching null
                 if (body.contentLength() > MAX_THUMBNAIL_BYTES) return@runCatching null
                 /* Stream to disk instead of loading the whole image into RAM,
@@ -293,12 +555,19 @@ class OfflineMusicManager private constructor(private val context: Context) {
                    the cap. */
                 var bytesWritten = 0L
                 var oversized = false
+                val header = ByteArray(12)
+                var headerBytes = 0
                 body.byteStream().use { input ->
                     tempFile.outputStream().use { out ->
                         val buf = ByteArray(16 * 1024)
                         while (true) {
                             val read = input.read(buf)
                             if (read == -1) break
+                            if (headerBytes < header.size) {
+                                val take = minOf(read, header.size - headerBytes)
+                                System.arraycopy(buf, 0, header, headerBytes, take)
+                                headerBytes += take
+                            }
                             bytesWritten += read
                             if (bytesWritten > MAX_THUMBNAIL_BYTES) {
                                 oversized = true
@@ -312,18 +581,61 @@ class OfflineMusicManager private constructor(private val context: Context) {
                     tempFile.delete()
                     return@runCatching null
                 }
-                if (bytesWritten <= 0L) {
+                /* A cleanly truncated chunked body or an HTML error page
+                   must not replace a good thumbnail: require the declared
+                   length (when present) and a real image signature. */
+                if (bytesWritten <= 0L ||
+                    (body.contentLength() > 0L && bytesWritten != body.contentLength()) ||
+                    !isImageHeader(header, headerBytes)
+                ) {
                     tempFile.delete()
                     return@runCatching null
                 }
-                if (thumbFile.exists()) thumbFile.delete()
                 if (!tempFile.renameTo(thumbFile)) {
                     tempFile.copyTo(thumbFile, overwrite = true)
                     tempFile.delete()
                 }
                 Uri.fromFile(thumbFile).toString()
             }
-        }.getOrNull()
+        }.getOrNull().also {
+            unregisterStagingTarget(tempFile.absolutePath)
+        }
+    }
+
+    private fun isImageHeader(header: ByteArray, length: Int): Boolean {
+        if (length < 3) return false
+        val b = { i: Int -> header[i].toInt() and 0xFF }
+        return when {
+            /* JPEG */
+            b(0) == 0xFF && b(1) == 0xD8 && b(2) == 0xFF -> true
+            /* PNG */
+            length >= 8 && b(0) == 0x89 && b(1) == 0x50 && b(2) == 0x4E &&
+                b(3) == 0x47 -> true
+            /* GIF */
+            b(0) == 0x47 && b(1) == 0x49 && b(2) == 0x46 -> true
+            /* WebP: RIFF....WEBP */
+            length >= 12 && b(0) == 0x52 && b(1) == 0x49 && b(2) == 0x46 &&
+                b(3) == 0x46 && b(8) == 0x57 && b(9) == 0x45 &&
+                b(10) == 0x42 && b(11) == 0x50 -> true
+            else -> false
+        }
+    }
+
+    /* Container signature of a downloaded audio body, or null when the
+       bytes are neither WebM/Matroska (EBML) nor MP4/M4A (ftyp/styp box)
+       -- e.g. an HTML/JSON error page served with HTTP 200. The mime is
+       derived from the bytes, not trusted from headers or the URL, so a
+       fallback stream in the other container is recorded correctly
+       instead of under a mislabelled extension. */
+    private fun audioMimeFromHeader(header: ByteArray, length: Int): String? {
+        if (length < 8) return null
+        val b = { i: Int -> header[i].toInt() and 0xFF }
+        if (b(0) == 0x1A && b(1) == 0x45 && b(2) == 0xDF && b(3) == 0xA3) {
+            return "audio/webm"
+        }
+        val boxType = String(header, 4, 4, Charsets.US_ASCII)
+        if (boxType in MP4_BOX_TYPES) return "audio/mp4"
+        return null
     }
 
     private fun deleteTargetUri(uriStr: String?) {
@@ -452,16 +764,20 @@ class OfflineMusicManager private constructor(private val context: Context) {
             )
             return
         }
-        var alreadyRunning = false
-        _downloadProgress.update { current ->
-            if (current.containsKey(track.id)) {
-                alreadyRunning = true
-                current
-            } else {
-                current + (track.id to 0.02f)
-            }
+        /* Atomic claim under claimLock. The previous shape set a flag
+           inside StateFlow.update's lambda, which CAS retries may invoke
+           more than once: a failed attempt could set alreadyRunning and
+           the successful retry then returned without launching, leaking
+           the progress entry forever (every later download of the track
+           was refused as already running until restart). */
+        val claimToken: Long
+        synchronized(claimLock) {
+            if (_downloadProgress.value.containsKey(track.id)) return
+            claimToken = bumpTrackEpochLocked(track.id)
+            progressOwners[track.id] = claimToken
+            _downloadProgress.value = _downloadProgress.value + (track.id to 0.02f)
+            startDownloadForegroundServiceLocked()
         }
-        if (alreadyRunning) return
         _downloadErrors.update { it - track.id }
 
         scope.launch {
@@ -473,13 +789,27 @@ class OfflineMusicManager private constructor(private val context: Context) {
             try {
                 gate?.acquire()
             } catch (e: CancellationException) {
-                clearProgress(track.id)
+                clearProgress(track.id, claimToken)
+                synchronized(claimLock) {
+                    stopDownloadForegroundServiceIfIdleLocked()
+                }
+                releaseTrackEpoch(track.id, claimToken)
                 throw e
             }
             try {
             var outputTarget: DownloadTarget? = null
             var completed = false
             try {
+                /* Load-guard: never mutate (or judge the cap against) an
+                   index that has not been read from disk yet. Inside the
+                   try so a load failure still clears the claim below. */
+                indexMutex.withLock { ensureIndexLoadedLocked() }
+                /* Batch 4: sweep staging orphans (once per tree
+                   per process) and release retained folder grants
+                   the index no longer references, now that the
+                   index is known to be loaded. */
+                cleanupOrphanStaging()
+                pruneRetainedTreeGrants()
                 /* Run-3 #10: queued batch tracks were all claimed while
                    the index still had room; re-check after the gate so
                    tracks past the cap fail before transferring instead
@@ -488,6 +818,7 @@ class OfflineMusicManager private constructor(private val context: Context) {
                 if (offlineIndexFullFor(track.id)) {
                     failDownload(
                         track.id,
+                        claimToken,
                         "Offline library is full ($MAX_OFFLINE_TRACKS downloads); " +
                             "delete some downloads first"
                     )
@@ -502,13 +833,14 @@ class OfflineMusicManager private constructor(private val context: Context) {
                 if (resolution == null) {
                     failDownload(
                         track.id,
+                        claimToken,
                         "Timed out resolving the stream URL for this track"
                     )
                     return@launch
                 }
                 val streamUrl = resolution.url
                 if (streamUrl.isNullOrBlank()) {
-                    failDownload(track.id, "Stream URL unavailable for this track")
+                    failDownload(track.id, claimToken, "Stream URL unavailable for this track")
                     return@launch
                 }
                 /* Run-2 finding 42: the resolved URL must be strict https
@@ -522,7 +854,7 @@ class OfflineMusicManager private constructor(private val context: Context) {
                     !parsedStreamUrl.hasStrictHttpsShape() ||
                     !TrustedHosts.isStreamUrl(streamUrl)
                 ) {
-                    failDownload(track.id, "Stream URL unavailable for this track")
+                    failDownload(track.id, claimToken, "Stream URL unavailable for this track")
                     return@launch
                 }
                 /* Size cap (finding 12): 64 KiB/s is twice the highest
@@ -541,6 +873,18 @@ class OfflineMusicManager private constructor(private val context: Context) {
                     256L * 1024 * 1024
                 }
 
+                /* Plausibility floor for bodies without a trustworthy
+                   length (chunked, clean early EOF): even the lowest
+                   offered bitrate is 48 kbps = 6 KiB/s, so 4 KiB/s of
+                   the known duration is a conservative minimum a real
+                   complete file always clears. Duration is clamped so
+                   bogus metadata cannot raise the floor without bound. */
+                val minAudioBytes = maxOf(
+                    MIN_AUDIO_BYTES,
+                    track.durationSeconds.coerceIn(0L, MAX_MIN_BYTES_DURATION_SECONDS) *
+                        MIN_AUDIO_BYTES_PER_SECOND
+                )
+
                 val req = Request.Builder()
                     .url(streamUrl)
                     .header("User-Agent", resolveStreamUserAgent(streamUrl))
@@ -555,71 +899,108 @@ class OfflineMusicManager private constructor(private val context: Context) {
                 }
 
                 audioDownloadClient(maxAudioBytes).newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) {
-                        failDownload(track.id, "Server returned HTTP ${resp.code}")
+                    /* No Range is sent, so anything but a plain 200 is not
+                       the whole file: a 206 here is a subset a proxy chose
+                       to send, and 204/205 carry no audio at all. The old
+                       isSuccessful check published such bodies as complete
+                       downloads. */
+                    if (resp.code != 200) {
+                        failDownload(track.id, claimToken, "Server returned HTTP ${resp.code}")
                         return@launch
                     }
+                    /* An HTML/JSON error page or captive-portal body with
+                       HTTP 200 must never be published as audio. Container
+                       types and octet-stream stay allowed; the magic check
+                       below decides what the bytes actually are. */
                     val contentTypeHeader = resp.header("Content-Type")?.substringBefore(";")?.trim()?.lowercase()
-                    if (!contentTypeHeader.isNullOrBlank() && contentTypeHeader.startsWith("audio/")) {
-                        resolvedMimeType = contentTypeHeader
+                    if (!contentTypeHeader.isNullOrBlank() &&
+                        !contentTypeHeader.startsWith("audio/") &&
+                        contentTypeHeader != "video/mp4" &&
+                        contentTypeHeader != "video/webm" &&
+                        contentTypeHeader != "application/octet-stream" &&
+                        contentTypeHeader != "binary/octet-stream"
+                    ) {
+                        failDownload(track.id, claimToken, "Server sent non-audio data")
+                        return@launch
                     }
-                    val isWebm = resolvedMimeType.contains("webm") || resolvedMimeType.contains("opus")
-                    val ext = if (isWebm) "webm" else "m4a"
-                    val safeId = sanitizeIdForFilename(track.id)
-                    /* Primitive F-e6a7677562: the FULL sanitized id goes
-                       in the display name, not a 32-char prefix. Two ids
-                       sharing that prefix (plus the same artist/title)
-                       previously produced the identical SAF name, so
-                       concurrent downloads could overwrite each other on
-                       providers that replace on renameDocument.
-                       sanitizeIdForFilename already appends a hash when
-                       sanitizing/truncation changed the id, so distinct
-                       ids always yield distinct names; real YouTube ids
-                       (11 chars) are unaffected. The artist/title part
-                       shrinks when a crafted long id would otherwise
-                       push the name toward filesystem limits. */
-                    val nameBudget = (150 - safeId.length - ext.length - 4)
-                        .coerceIn(16, 64)
-                    /* Run-3 #33: sanitizeDisplayName also strips
-                       control/newline and bidi formatting characters
-                       from the remote artist/title, so the SAF display
-                       name cannot render misleadingly (spoofed-looking
-                       extension, hidden/reordered text) in a file
-                       manager. Normal Unicode -- RTL letters, combining
-                       marks, ZWJ/ZWNJ, emoji -- is preserved. */
-                    val safeName = sanitizeDisplayName(
-                        "${track.artist} - ${track.title}",
-                        nameBudget
-                    ).ifBlank { safeId }
-                    /* The track id suffix keeps two different tracks with the*/
-                    /* same artist/title from colliding in a user-picked SAF*/
-                    /* folder, where a name clash must never be resolved by*/
-                    /* deleting the document that was already there.*/
-                    val fileName = "$safeName [$safeId].$ext"
-
                     val body = resp.body ?: run {
-                        failDownload(track.id, "Empty response body")
+                        failDownload(track.id, claimToken, "Empty response body")
                         return@launch
                     }
                     val contentLength = body.contentLength()
                     if (contentLength > maxAudioBytes) {
-                        failDownload(track.id, "Download exceeds the size limit for this track")
+                        failDownload(track.id, claimToken, "Download exceeds the size limit for this track")
                         return@launch
                     }
-                    val target = openOutputTarget(customTreeUri, fileName, resolvedMimeType, track.id, ext)
-                    if (target == null) {
-                        failDownload(track.id, "Could not create the download file (storage or folder permission)")
+                    if (contentLength in 1L until minAudioBytes) {
+                        failDownload(track.id, claimToken, "Incomplete download ($contentLength bytes)")
                         return@launch
                     }
-                    outputTarget = target
-                    /* 64 KiB buffers both ways: fewer, larger writes
-                       (a SAF document stream is an IPC per write) and
-                       fewer read syscalls. The BufferedOutputStream
-                       is closed -- flushing any tail bytes -- by use
-                       before publish() below renames the staged file,
-                       so nothing is published half-flushed. */
-                    BufferedOutputStream(target.stream, 64 * 1024).use { out ->
-                        body.byteStream().use { input ->
+                    body.byteStream().use { input ->
+                        /* Peek the container signature before creating any
+                           file: non-audio bytes fail here with nothing staged,
+                           and the recorded mime/extension come from the bytes
+                           themselves, not from headers or URL guesses. */
+                        val header = ByteArray(16)
+                        var headerBytes = 0
+                        while (headerBytes < header.size) {
+                            val read = input.read(header, headerBytes, header.size - headerBytes)
+                            if (read == -1) break
+                            headerBytes += read
+                        }
+                        val headerMime = audioMimeFromHeader(header, headerBytes)
+                        if (headerMime == null) {
+                            failDownload(track.id, claimToken, "Server sent non-audio data")
+                            return@launch
+                        }
+                        resolvedMimeType = headerMime
+                        val ext = if (headerMime == "audio/webm") "webm" else "m4a"
+                        val safeId = sanitizeIdForFilename(track.id)
+                        /* Primitive F-e6a7677562: the FULL sanitized id goes
+                           in the display name, not a 32-char prefix. Two ids
+                           sharing that prefix (plus the same artist/title)
+                           previously produced the identical SAF name, so
+                           concurrent downloads could overwrite each other on
+                           providers that replace on renameDocument.
+                           sanitizeIdForFilename already appends a hash when
+                           sanitizing/truncation changed the id, so distinct
+                           ids always yield distinct names; real YouTube ids
+                           (11 chars) are unaffected. The artist/title part
+                           shrinks when a crafted long id would otherwise
+                           push the name toward filesystem limits. */
+                        val nameBudget = (150 - safeId.length - ext.length - 4)
+                            .coerceIn(16, 64)
+                        /* Run-3 #33: sanitizeDisplayName also strips
+                           control/newline and bidi formatting characters
+                           from the remote artist/title, so the SAF display
+                           name cannot render misleadingly (spoofed-looking
+                           extension, hidden/reordered text) in a file
+                           manager. Normal Unicode -- RTL letters, combining
+                           marks, ZWJ/ZWNJ, emoji -- is preserved. */
+                        val safeName = sanitizeDisplayName(
+                            "${track.artist} - ${track.title}",
+                            nameBudget
+                        ).ifBlank { safeId }
+                        /* The track id suffix keeps two different tracks with the*/
+                        /* same artist/title from colliding in a user-picked SAF*/
+                        /* folder, where a name clash must never be resolved by*/
+                        /* deleting the document that was already there.*/
+                        val fileName = "$safeName [$safeId].$ext"
+                        val target = openOutputTarget(customTreeUri, fileName, resolvedMimeType, track.id, ext)
+                        if (target == null) {
+                            failDownload(track.id, claimToken, "Could not create the download file (storage or folder permission)")
+                            return@launch
+                        }
+                        outputTarget = target
+                        /* 64 KiB buffers both ways: fewer, larger writes
+                           (a SAF document stream is an IPC per write) and
+                           fewer read syscalls. The BufferedOutputStream
+                           is closed -- flushing any tail bytes -- by use
+                           before publish() below renames the staged file,
+                           so nothing is published half-flushed. */
+                        BufferedOutputStream(target.stream, 64 * 1024).use { out ->
+                            out.write(header, 0, headerBytes)
+                            totalBytes = headerBytes.toLong()
                             val buf = ByteArray(64 * 1024)
                             var read: Int
                             /* Backdated so the first chunk emits
@@ -647,28 +1028,39 @@ class OfflineMusicManager private constructor(private val context: Context) {
                                         lastEmitTimeMs = nowMs
                                         val pct = (totalBytes.toFloat() / contentLength.toFloat())
                                             .coerceIn(0.05f, 0.96f)
-                                        updateProgress(track.id, pct)
+                                        updateProgress(track.id, claimToken, pct)
                                     }
                                 }
                             }
                             out.flush()
                         }
                     }
-                    if (contentLength > 0L && totalBytes < contentLength) {
+                    /* Exact length when the server declared one; the
+                       plausibility floor below covers chunked bodies
+                       that end cleanly but early. */
+                    if (contentLength > 0L && totalBytes != contentLength) {
                         throw java.io.IOException("Incomplete download ($totalBytes of $contentLength bytes)")
                     }
                 }
-                if (totalBytes <= 0L) {
-                    failDownload(track.id, "Server sent no audio data")
+                if (totalBytes < minAudioBytes) {
+                    failDownload(track.id, claimToken, "Incomplete download ($totalBytes bytes)")
                     return@launch
                 }
+                /* Thumbnail first, publish last: the window where a
+                   published audio file exists without a durable index
+                   entry (process death = orphan in the user's folder)
+                   shrinks to publish -> index commit below, instead of
+                   spanning a thumbnail fetch of up to 30 s. */
+                val localThumbUri = downloadLocalThumbnail(track)
                 val publishedUri = outputTarget?.publish()
                 if (publishedUri.isNullOrBlank()) {
-                    failDownload(track.id, "Downloaded file could not be stored")
+                    if (offlineTrackById(track.id) == null) {
+                        deleteOwnThumbnail(localThumbUri)
+                    }
+                    failDownload(track.id, claimToken, "Downloaded file could not be stored")
                     return@launch
                 }
                 val finalUri = publishedUri
-                val localThumbUri = downloadLocalThumbnail(track)
                 val offlineTrackModel = if (!localThumbUri.isNullOrBlank()) {
                     track.copy(thumbnailUrl = localThumbUri)
                 } else {
@@ -685,7 +1077,17 @@ class OfflineMusicManager private constructor(private val context: Context) {
                 )
                 var previousUri: String? = null
                 var recorded = false
+                var recordFailure: String? = null
                 indexMutex.withLock {
+                    ensureIndexLoadedLocked()
+                    /* Delete-vs-download race: a delete (or a newer claim)
+                       after this download started bumped the epoch, so
+                       this completion must not resurrect the track. The
+                       published file is rolled back below, silently --
+                       the user's delete already said what they want. */
+                    if (!isTrackEpochCurrent(track.id, claimToken)) {
+                        return@withLock
+                    }
                     val existingEntry = offlineTrackById(track.id)
                     previousUri = existingEntry?.localUri
                     /* Run-3 #10 final guard: concurrent completions may
@@ -698,38 +1100,50 @@ class OfflineMusicManager private constructor(private val context: Context) {
                     if (existingEntry == null &&
                         _offlineTracks.value.size >= MAX_OFFLINE_TRACKS
                     ) {
+                        recordFailure =
+                            "Offline library is full ($MAX_OFFLINE_TRACKS downloads); " +
+                                "delete some downloads first"
                         return@withLock
                     }
-                    recorded = true
                     val updated = _offlineTracks.value.filterNot { it.track.id == track.id }.toMutableList().apply {
                         add(0, offlineItem)
                     }
+                    /* Durable before success: the index is committed
+                       synchronously (not apply(), not coalesced) and
+                       only then shown in memory. Process death after
+                       this point finds the entry on disk; a failed
+                       commit leaves memory and disk on the previous
+                       index and the published file is rolled back
+                       below instead of orphaned. Mid-batch completions
+                       pay the same commit -- a finished download is
+                       never lost to process death, at the cost of one
+                       index rewrite per completion. */
+                    if (!saveIndex(updated, immediate = true)) {
+                        recordFailure = "Could not save the download index"
+                        return@withLock
+                    }
+                    recorded = true
                     setOfflineTracks(updated)
-                    /* Flush point: when this is the last active download
-                       (queued batch tracks still hold progress entries, so
-                       they count as active), persist the index now rather
-                       than after the coalescing window, so a finished
-                       download is never lost to process death. Mid-batch
-                       completions coalesce into one later write. */
-                    val isLastActiveDownload =
-                        _downloadProgress.value.keys.all { it == track.id }
-                    saveIndex(updated, immediate = isLastActiveDownload)
                 }
                 if (!recorded) {
-                    /* Run-3 #10: remove the just-published file (and its
-                       thumbnail) rather than leaving an unrecorded
-                       download behind, then report through the existing
-                       error channel. completed = true keeps the finally
-                       block from also discarding the staged target,
-                       whose publish already consumed it. */
+                    /* Roll back the just-published file rather than
+                       leaving an unrecorded download behind. The
+                       thumbnail goes too unless a surviving entry still
+                       uses it. completed = true keeps the finally block
+                       from also discarding the staged target, whose
+                       publish already consumed it. A null recordFailure
+                       is the silent delete-wins path. */
                     deleteTargetUri(finalUri)
-                    deleteOwnThumbnail(localThumbUri)
+                    if (offlineTrackById(track.id) == null) {
+                        deleteOwnThumbnail(localThumbUri)
+                    }
                     completed = true
-                    failDownload(
-                        track.id,
-                        "Offline library is full ($MAX_OFFLINE_TRACKS downloads); " +
-                            "delete some downloads first"
-                    )
+                    val failure = recordFailure
+                    if (failure != null) {
+                        failDownload(track.id, claimToken, failure)
+                    } else {
+                        _downloadErrors.update { it - track.id }
+                    }
                     return@launch
                 }
                 if (!previousUri.isNullOrBlank() && previousUri != finalUri) {
@@ -739,7 +1153,7 @@ class OfflineMusicManager private constructor(private val context: Context) {
                    throttle above must never swallow the 100% state.
                    The finally below then clears the entry, which is
                    how the UI has always seen completion. */
-                updateProgress(track.id, 1f)
+                updateProgress(track.id, claimToken, 1f)
                 completed = true
                 _downloadErrors.update { it - track.id }
             } catch (e: CancellationException) {
@@ -748,14 +1162,24 @@ class OfflineMusicManager private constructor(private val context: Context) {
                 throw e
             } catch (e: Exception) {
                 Log.e("OfflineMusicManager", "Download failed for ${track.title}: ${e.message}", e)
-                failDownload(track.id, e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName)
+                failDownload(track.id, claimToken, e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName)
             } finally {
                 if (!completed) {
                     /* Drop the staged .part blob so a failed attempt leaves no*/
                     /* truncated file behind under either name.*/
                     outputTarget?.discard()
                 }
-                clearProgress(track.id)
+                /* The staging target stayed registered through
+                   publish + index recording, so orphan cleanup and
+                   grant pruning could not touch it mid-settle;
+                   now the recorded index (or the discard above)
+                   speaks for it. */
+                outputTarget?.let { unregisterStagingTarget(it.stagingKey) }
+                clearProgress(track.id, claimToken)
+                synchronized(claimLock) {
+                    stopDownloadForegroundServiceIfIdleLocked()
+                }
+                releaseTrackEpoch(track.id, claimToken)
                 /* Flush point: the last download to settle (success, failure
                    or cancellation) persists any coalesced index snapshot
                    now, so mid-batch completions are durable once the batch
@@ -771,10 +1195,43 @@ class OfflineMusicManager private constructor(private val context: Context) {
     }
 
     fun deleteOfflineTrack(trackId: String) {
+        /* Bump the epoch synchronously, before queueing the removal: a
+           download already in flight for this track loses the right to
+           record itself the moment the user taps delete, however long
+           the removal below waits for indexMutex. The in-flight job
+           keeps its progress entry until it settles (its published file
+           is rolled back then), so no second download of the same track
+           can start concurrently with it. */
+        val deleteToken = synchronized(claimLock) { bumpTrackEpochLocked(trackId) }
         scope.launch {
+            var superseded = false
             indexMutex.withLock {
+                ensureIndexLoadedLocked()
+                if (!isTrackEpochCurrent(trackId, deleteToken)) {
+                    /* A newer download claim or delete owns this track
+                       now; removing the entry here could delete that
+                       newer download. If the newer download later fails,
+                       the old entry survives and can be deleted again --
+                       the safe side of the race. */
+                    superseded = true
+                    return@withLock
+                }
                 val entry = offlineTrackById(trackId)
                 if (entry != null) {
+                    val updated = _offlineTracks.value.filterNot { it.track.id == trackId }
+                    /* Index first, committed synchronously, files second:
+                       process death after the commit cannot resurrect an
+                       entry pointing at a deleted file. A failed commit
+                       keeps entry and files untouched, so the track
+                       still shows as downloaded and delete can retry. */
+                    if (!saveIndex(updated, immediate = true)) {
+                        Log.e(
+                            "OfflineMusicManager",
+                            "Could not save the download index while deleting $trackId"
+                        )
+                        return@withLock
+                    }
+                    setOfflineTracks(updated)
                     /* localUri is the document this download published and*/
                     /* recorded, so it is Kuro's to remove, including files*/
                     /* recorded by older versions under a plain display name.*/
@@ -792,14 +1249,15 @@ class OfflineMusicManager private constructor(private val context: Context) {
                             "${sanitizeIdForFilename(trackId)}.jpg"
                         ).delete()
                     }
-                    val updated = _offlineTracks.value.filterNot { it.track.id == trackId }
-                    setOfflineTracks(updated)
-                    /* Flush point: the file is already deleted, so the index
-                       must not keep pointing at it across process death. */
-                    saveIndex(updated, immediate = true)
                 }
             }
-            _downloadErrors.update { it - trackId }
+            /* Deleting the last download under a retained tree
+               makes its grant releasable. */
+            pruneRetainedTreeGrants()
+            releaseTrackEpoch(trackId, deleteToken)
+            if (!superseded) {
+                _downloadErrors.update { it - trackId }
+            }
         }
     }
 
@@ -828,24 +1286,37 @@ class OfflineMusicManager private constructor(private val context: Context) {
                     treeUri,
                     DocumentsContract.getTreeDocumentId(treeUri)
                 )
-                /* A unique staging name means a leftover ".part" document is*/
-                /* never deleted on suspicion: it is not recorded in the index,*/
-                /* so Kuro cannot prove it created it, and it may be a file the*/
-                /* user placed in this folder themselves.*/
+                /* A unique staging name of a provable shape
+                   ("<name>.<ext>.<nanoTime>.part"): orphan cleanup
+                   sweeps exactly that shape when a killed process
+                   left it behind, and never a user file that merely
+                   ends in .part. Creation + registration run under
+                   stagingLock so cleanup cannot observe the new
+                   document before it is registered active. */
                 val stagingName = "$displayFileName.${System.nanoTime()}.part"
-                val stagingDocUri = DocumentsContract.createDocument(
-                    context.contentResolver,
-                    parentDocUri,
-                    mimeType,
-                    stagingName
-                ) ?: return@runCatching null
+                var createdStagingUri: Uri? = null
+                synchronized(stagingLock) {
+                    createdStagingUri = DocumentsContract.createDocument(
+                        context.contentResolver,
+                        parentDocUri,
+                        mimeType,
+                        stagingName
+                    )
+                    createdStagingUri?.let {
+                        activeStagingTargets.add(it.toString())
+                    }
+                }
+                val stagingDocUri = createdStagingUri
+                    ?: return@runCatching null
                 val stream = context.contentResolver.openOutputStream(stagingDocUri)
                 if (stream == null) {
                     runCatching { DocumentsContract.deleteDocument(context.contentResolver, stagingDocUri) }
+                    unregisterStagingTarget(stagingDocUri.toString())
                     return@runCatching null
                 }
                 DownloadTarget(
                     stream = stream,
+                    stagingKey = stagingDocUri.toString(),
                     publish = {
                         /* Primitive F-e6a7677562: list -> choose -> rename
                            runs under safPublishLock so a concurrent Kuro
@@ -898,19 +1369,36 @@ class OfflineMusicManager private constructor(private val context: Context) {
                 )
             }.getOrNull()
             if (created != null) return created
+            /* Batch 4: the user picked this folder. Silently
+               falling back to internal storage when it cannot be
+               written (grant revoked, folder deleted, provider
+               down) split the library across two places with no
+               signal; the download now fails with the existing
+               storage/folder-permission error instead, and the
+               user can re-pick or reset the folder. */
+            return null
         }
 
         val safeId = sanitizeIdForFilename(trackId)
         val dir = File(context.filesDir, "offline_music").apply { mkdirs() }
         val partFile = File(dir, "$safeId.$ext.part")
         val finalFile = File(dir, "$safeId.$ext")
+        registerStagingTarget(partFile.absolutePath)
         if (partFile.exists() && partFile.length() > 0L) {
             Log.i("OfflineMusicManager", "Dropping stale partial file for $trackId before retry")
         }
-        if (!partFile.delete() && partFile.exists()) return null
-        val stream = runCatching { partFile.outputStream() }.getOrNull() ?: return null
+        if (!partFile.delete() && partFile.exists()) {
+            unregisterStagingTarget(partFile.absolutePath)
+            return null
+        }
+        val stream = runCatching { partFile.outputStream() }.getOrNull()
+            ?: run {
+                unregisterStagingTarget(partFile.absolutePath)
+                return null
+            }
         return DownloadTarget(
             stream = stream,
+            stagingKey = partFile.absolutePath,
             publish = {
                 /* renameTo resolves to rename(2) on Android, which replaces the*/
                 /* destination atomically, so an existing valid file is only*/
@@ -1028,6 +1516,9 @@ class OfflineMusicManager private constructor(private val context: Context) {
 
     private class DownloadTarget(
         val stream: OutputStream,
+        /* Registry key of the staged file/document; the download
+           unregisters it when it settles (see stagingLock). */
+        val stagingKey: String,
         val publish: () -> String,
         val discard: () -> Unit
     )
@@ -1118,22 +1609,40 @@ class OfflineMusicManager private constructor(private val context: Context) {
         }
     }
 
-    private fun failDownload(trackId: String, message: String) {
+    private fun failDownload(trackId: String, claimToken: Long, message: String) {
         recordDownloadError(trackId, message)
-        clearProgress(trackId)
+        clearProgress(trackId, claimToken)
     }
 
-    private fun updateProgress(trackId: String, value: Float) {
-        _downloadProgress.update { it + (trackId to value) }
+    /* Owner-checked: a settling job must never overwrite or clear the
+       progress entry of a newer claim for the same track (possible after
+       failDownload cleared the entry early and the user retried at once). */
+    private fun updateProgress(trackId: String, claimToken: Long, value: Float) {
+        synchronized(claimLock) {
+            if (progressOwners[trackId] == claimToken) {
+                _downloadProgress.value = _downloadProgress.value + (trackId to value)
+            }
+        }
     }
 
-    private fun clearProgress(trackId: String) {
-        _downloadProgress.update { it - trackId }
+    private fun clearProgress(trackId: String, claimToken: Long) {
+        synchronized(claimLock) {
+            if (progressOwners[trackId] == claimToken) {
+                progressOwners.remove(trackId)
+                _downloadProgress.value = _downloadProgress.value - trackId
+            }
+        }
     }
 
     private fun loadIndex() {
-        val raw = prefs.getString(KEY_INDEX, "[]") ?: "[]"
+        var raw: String? = null
         try {
+            /* Safe getter + read inside the try: a poisoned key type
+               used to throw here, leaving indexLoaded false forever
+               so every download/delete mutation re-threw at
+               ensureIndexLoadedLocked. */
+            val rawValue = prefs.safeGetString(KEY_INDEX, "[]") ?: "[]"
+            raw = rawValue
             /* Reviewer B L7 (run-2): the stored index is local, but a
                corrupt or crafted value (bad restore, hand-edited
                prefs) must not crash or exhaust memory at startup.
@@ -1147,15 +1656,28 @@ class OfflineMusicManager private constructor(private val context: Context) {
                corrupt-index path as a parse failure. Legitimate
                indexes are depth 3 with ~27 nodes per track (see
                MAX_INDEX_JSON_NODES). */
-            if (JsonGuard.exceeds(raw, JsonGuard.MAX_JSON_DEPTH, MAX_INDEX_JSON_NODES)) {
+            if (JsonGuard.exceeds(rawValue, JsonGuard.MAX_JSON_DEPTH, MAX_INDEX_JSON_NODES)) {
                 throw IllegalArgumentException("Offline index exceeds JSON budget")
             }
-            val arr = JSONArray(raw)
+            val arr = JSONArray(rawValue)
             val list = ArrayList<OfflineTrack>(arr.length())
+            val seenTrackIds = HashSet<String>()
             for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: continue
                 val tObj = obj.optJSONObject("track") ?: continue
                 val trackId = tObj.optString("id")
+                /* Duplicate/blank ids from disk crash the keyed
+                   downloads LazyColumn on every visit; first copy
+                   wins (matching offlineTracksById), and an entry
+                   with no local file is unusable. "null" is JSON
+                   null coerced by optString, never a real id. */
+                if (trackId.isBlank() || trackId == "null" ||
+                    trackId.length > MAX_STORED_TRACK_ID_LENGTH ||
+                    obj.optString("localUri").isBlank() ||
+                    !seenTrackIds.add(trackId)
+                ) {
+                    continue
+                }
                 val storedThumb = obj.optString("localThumbnailUri", "").takeIf { it.isNotBlank() }
                 val verifiedThumb = storedThumb?.takeIf { File(it.removePrefix("file://")).exists() }
                     ?: File(
@@ -1194,21 +1716,29 @@ class OfflineMusicManager private constructor(private val context: Context) {
             }
             setOfflineTracks(list)
         } catch (_: Exception) {
-            quarantineCorruptIndex(raw)
+            raw?.let { quarantineCorruptIndex(it) }
         } catch (_: StackOverflowError) {
             /* Defense in depth (reviewer B L7): JsonGuard should
                already have rejected anything deep enough to overflow
                org.json's recursive parser, but if it ever happens the
                index is quarantined like any other corrupt value
                instead of crashing startup. */
-            quarantineCorruptIndex(raw)
+            raw?.let { quarantineCorruptIndex(it) }
+        } finally {
+            /* Always: a load that failed any other way must not leave
+               indexLoaded false and wedge every later mutation at
+               ensureIndexLoadedLocked. The corrupt raw stays on disk
+               (quarantined above) until a real mutation, which now
+               builds on the empty in-memory index, replaces it. */
+            indexLoaded = true
         }
     }
 
     /* Corrupt index (finding 13): quarantine the raw value under a
        backup key before any later saveIndex() overwrites it, so the
-       downloaded-file index stays recoverable. Only the first corrupt
-       copy is kept.
+       downloaded-file index stays recoverable. The shared helper
+       keeps two bounded slots, so a second, different corruption is
+       not silently overwritten either.
        Reviewer B4 L2: the backup is permanent, so a legacy signed
        googlevideo URL inside the raw index is scrubbed out first
        (structure preserved for recovery); a backup written verbatim
@@ -1217,19 +1747,10 @@ class OfflineMusicManager private constructor(private val context: Context) {
        scrubExistingIndexBackup below also scrubs any pre-existing
        backup proactively at init. */
     private fun quarantineCorruptIndex(raw: String) {
-        runCatching {
-            val existing = prefs.getString(KEY_INDEX_BACKUP, null)
-            if (existing == null) {
-                prefs.edit()
-                    .putString(KEY_INDEX_BACKUP, scrubGoogleVideoUrlsForBackup(raw))
-                    .apply()
-            } else {
-                val scrubbed = scrubGoogleVideoUrlsForBackup(existing)
-                if (scrubbed != existing) {
-                    prefs.edit().putString(KEY_INDEX_BACKUP, scrubbed).apply()
-                }
-            }
-        }
+        prefs.quarantineCorruptValue(
+            KEY_INDEX_BACKUP, raw,
+            scrub = ::scrubGoogleVideoUrlsForBackup, commit = true
+        )
     }
 
     /* Reviewer B5: a backup written verbatim by an older build must
@@ -1240,26 +1761,33 @@ class OfflineMusicManager private constructor(private val context: Context) {
        one getString, a present one is one scan, and prefs are
        written only when the value actually changed. */
     private fun scrubExistingIndexBackup() {
-        runCatching {
-            val existing = prefs.getString(KEY_INDEX_BACKUP, null)
-            if (existing != null) {
-                val scrubbed = scrubGoogleVideoUrlsForBackup(existing)
-                if (scrubbed != existing) {
-                    prefs.edit().putString(KEY_INDEX_BACKUP, scrubbed).apply()
-                }
-            }
-        }
+        prefs.scrubQuarantinedValues(
+            KEY_INDEX_BACKUP,
+            scrub = ::scrubGoogleVideoUrlsForBackup, commit = true
+        )
     }
 
-    private fun saveIndex(list: List<OfflineTrack>, immediate: Boolean = false) {
+    /* Returns false when the snapshot could not be persisted, so
+       critical callers (record/delete) can roll back instead of
+       reporting success the disk does not agree with. */
+    private fun saveIndex(list: List<OfflineTrack>, immediate: Boolean = false): Boolean {
+        /* Never persist a snapshot taken before the disk index was
+           read; callers ensure the load under indexMutex first, and
+           this keeps a future caller from reintroducing the
+           overwrite-the-library race. */
+        if (!indexLoaded) return false
         val snapshot = ArrayList(list)
-        if (immediate) {
-            /* Callers are already on an IO thread under indexMutex, so write
-               synchronously exactly as before; this also supersedes any
-               coalesced snapshot still waiting out its window. */
-            indexWriter.writeNowSync(snapshot, commit = false)
+        return if (immediate) {
+            /* Callers are already on an IO thread under indexMutex.
+               commit = true: the old apply() here meant process death
+               right after a reported success could lose the entry and
+               orphan the published file (or resurrect a deleted one).
+               This also supersedes any coalesced snapshot still
+               waiting out its window. */
+            indexWriter.writeNowSync(snapshot, commit = true)
         } else {
             indexWriter.schedule(snapshot)
+            true
         }
     }
 
@@ -1307,7 +1835,14 @@ class OfflineMusicManager private constructor(private val context: Context) {
         private const val PREF_NAME = "kuro_offline_music"
         private const val KEY_INDEX = "offline_index"
         private const val KEY_INDEX_BACKUP = "offline_index_corrupt_backup"
+        /* Stored track id cap on load, mirroring PlaylistManager. */
+        private const val MAX_STORED_TRACK_ID_LENGTH = 256
         private const val MAX_THUMBNAIL_BYTES = 5L * 1024 * 1024
+        /* Plausibility floor for a complete audio body (see
+           minAudioBytes in startDownload). */
+        private const val MIN_AUDIO_BYTES = 8L * 1024
+        private const val MIN_AUDIO_BYTES_PER_SECOND = 4L * 1024
+        private const val MAX_MIN_BYTES_DURATION_SECONDS = 4L * 60 * 60
         private const val MAX_AUDIO_BYTES = 1024L * 1024 * 1024
         private const val MAX_PUBLISH_NAME_ATTEMPTS = 100
         /* Run-3 #10 download-count cap (see offlineIndexFullFor):
@@ -1349,6 +1884,14 @@ class OfflineMusicManager private constructor(private val context: Context) {
         /* Hoisted: sanitizeIdForFilename runs per download, delete
            and index entry and must not recompile the pattern. */
         private val UNSAFE_FILENAME_CHARS = Regex("[^A-Za-z0-9_-]")
+        /* Kuro's unique SAF staging name (see openOutputTarget):
+           "<display name>.<ext>.<nanoTime>.part". Only names of
+           exactly this shape are swept as orphans from the user's
+           folder. */
+        private val STAGING_NAME_PATTERN =
+            Regex(""".+\.(?:webm|m4a)\.\d+\.part""")
+        /* MP4-family leading box types (see audioMimeFromHeader). */
+        private val MP4_BOX_TYPES = setOf("ftyp", "styp", "free", "skip", "mdat", "moov", "wide")
 
         @Volatile
         private var INSTANCE: OfflineMusicManager? = null
@@ -1358,6 +1901,94 @@ class OfflineMusicManager private constructor(private val context: Context) {
                 INSTANCE ?: OfflineMusicManager(context.applicationContext).also { INSTANCE = it }
             }
         }
+    }
+}
+
+/* Batch 4: foreground service shielding user-started offline
+   downloads from Doze/LMK while the screen is off or the task is
+   swiped away. Deliberately minimal -- no WorkManager redesign:
+   OfflineMusicManager starts it on the first download claim and
+   stops it when the last download settles, and this service only
+   owns the ongoing notification. dataSync is the declared type
+   (manifest + FOREGROUND_SERVICE_DATA_SYNC); Android 15 caps
+   dataSync foreground time, after which the system stops this
+   service and downloads continue unprotected rather than
+   failing. Not exported: only Kuro starts it. */
+class DownloadForegroundService : Service() {
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        val channel = NotificationChannel(
+            CHANNEL_ID,
+            "Downloads",
+            NotificationManager.IMPORTANCE_LOW
+        ).apply {
+            setShowBadge(false)
+        }
+        getSystemService(NotificationManager::class.java)
+            ?.createNotificationChannel(channel)
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val activeDownloads = runCatching {
+            OfflineMusicManager.getInstance(this).downloadProgress.value.size
+        }.getOrDefault(0)
+        val openAppIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP
+        }
+        val notification = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle(getString(R.string.app_name))
+            .setContentText(
+                if (activeDownloads > 1) {
+                    "$activeDownloads downloads in progress"
+                } else {
+                    "Downloading offline music"
+                }
+            )
+            .setContentIntent(
+                PendingIntent.getActivity(
+                    this,
+                    2,
+                    openAppIntent,
+                    PendingIntent.FLAG_IMMUTABLE or
+                        PendingIntent.FLAG_UPDATE_CURRENT
+                )
+            )
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .build()
+        /* Pay the startForegroundService debt first, even when
+           there turns out to be nothing to shield: stopSelf()
+           alone does not discharge it. */
+        runCatching {
+            ServiceCompat.startForeground(
+                this,
+                NOTIFICATION_ID,
+                notification,
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                } else {
+                    0
+                }
+            )
+        }
+        if (activeDownloads == 0) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf(startId)
+        }
+        /* Not sticky: if the process is killed the downloads are
+           gone too; a sticky restart would only resurrect an
+           empty notification. */
+        return START_NOT_STICKY
+    }
+
+    companion object {
+        private const val CHANNEL_ID = "kuro_download_channel"
+        private const val NOTIFICATION_ID = 1002
     }
 }
 
@@ -1373,7 +2004,7 @@ class OfflineMusicManager private constructor(private val context: Context) {
 private class CoalescedSnapshotWriter<T>(
     private val scope: CoroutineScope,
     private val serialize: (T) -> String,
-    private val persist: (raw: String, commit: Boolean) -> Unit
+    private val persist: (raw: String, commit: Boolean) -> Boolean
 ) {
     private val lock = Any()
     private var pending: T? = null
@@ -1401,7 +2032,7 @@ private class CoalescedSnapshotWriter<T>(
 
     /* Immediate write on the caller's thread (callers are on IO), superseding
        any pending coalesced snapshot. */
-    fun writeNowSync(snapshot: T, commit: Boolean) {
+    fun writeNowSync(snapshot: T, commit: Boolean): Boolean {
         val gen: Long
         synchronized(lock) {
             generation++
@@ -1410,32 +2041,34 @@ private class CoalescedSnapshotWriter<T>(
             job?.cancel()
             job = null
         }
-        writeIfCurrent(snapshot, gen, commit)
+        return writeIfCurrent(snapshot, gen, commit)
     }
 
-    /* Persist the pending snapshot now, if any, on the caller's thread. */
-    fun flushPendingSync() {
+    /* Persist the pending snapshot now, if any, on the caller's thread.
+       Committed: this is the last-download-settled flush point, whose
+       whole purpose is surviving process death. */
+    fun flushPendingSync(): Boolean {
         val snapshot: T
         val gen: Long
         synchronized(lock) {
-            snapshot = pending ?: return
+            snapshot = pending ?: return true
             gen = generation
             pending = null
             job?.cancel()
             job = null
         }
-        writeIfCurrent(snapshot, gen, commit = false)
+        return writeIfCurrent(snapshot, gen, commit = true)
     }
 
-    private fun writeIfCurrent(snapshot: T, gen: Long, commit: Boolean) {
-        val raw = runCatching { serialize(snapshot) }.getOrNull() ?: return
+    private fun writeIfCurrent(snapshot: T, gen: Long, commit: Boolean): Boolean {
+        val raw = runCatching { serialize(snapshot) }.getOrNull() ?: return false
         synchronized(lock) {
-            if (gen != generation) return
+            if (gen != generation) return false
             /* persist() under the lock keeps check-and-write atomic against
                a concurrent superseding write; apply() is a memory update
                plus a queued disk write, and commit() only happens on the
                rare flush paths. */
-            runCatching { persist(raw, commit) }
+            return runCatching { persist(raw, commit) }.getOrDefault(false)
         }
     }
 
