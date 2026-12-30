@@ -73,6 +73,8 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -170,14 +172,17 @@ fun FullPlayerSheet(
     val currentLyrics by viewModel.currentLyrics.collectAsState()
     val audioDeviceState by viewModel.audioDeviceState.collectAsState()
     val relatedTracks by viewModel.relatedTracks.collectAsState()
-    val downloadProgress by viewModel.downloadProgress.collectAsState()
+    /* Leaf boolean: emisi progress 500ms tidak me-recompose root
+       sheet; hanya perubahan ada/tidaknya download track ini. */
+    val isDownloading by remember(track.id) {
+        viewModel.downloadProgress
+            .map { it.containsKey(track.id) }
+            .distinctUntilChanged()
+    }.collectAsState(initial = false)
     val downloadErrors by viewModel.downloadErrors.collectAsState()
     val offlineTracks by viewModel.offlineTracks.collectAsState()
     val isDownloaded = remember(track.id, offlineTracks) {
         offlineTracks.any { it.track.id == track.id }
-    }
-    val isDownloading = remember(track.id, downloadProgress) {
-        downloadProgress.containsKey(track.id)
     }
     val downloadError = downloadErrors[track.id]
 

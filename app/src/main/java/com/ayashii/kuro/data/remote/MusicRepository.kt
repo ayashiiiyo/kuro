@@ -319,6 +319,8 @@ class MusicRepository {
            lands in radioCache for the next caller. */
         private val repositoryScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         private val radioInFlight = HashMap<String, Deferred<List<Track>>>()
+        /* Efisiensi batch 1: single-flight resolve stream, pola sama radio. */
+        private val streamInFlight = HashMap<String, Deferred<String?>>()
 
         private val VISITOR_DATA_REGEX = Regex("\"VISITOR_DATA\"\\s*:\\s*\"([^\"]{16,$MAX_VISITOR_DATA_CHARS})\"")
 
@@ -2833,11 +2835,32 @@ class MusicRepository {
         }
     }
 
+    /* Shared single-flight: caller yang batal tidak membunuh resolve
+       untuk caller lain; hasil tetap masuk streamUrlCache. */
+    private suspend fun sharedStreamResolve(
+        flightKey: String,
+        block: suspend () -> String?
+    ): String? {
+        val deferred = synchronized(streamInFlight) {
+            streamInFlight[flightKey] ?: repositoryScope.async { block() }.also { created ->
+                streamInFlight[flightKey] = created
+                created.invokeOnCompletion {
+                    synchronized(streamInFlight) {
+                        if (streamInFlight[flightKey] === created) {
+                            streamInFlight.remove(flightKey)
+                        }
+                    }
+                }
+            }
+        }
+        return deferred.await()
+    }
+
     suspend fun getAudioStreamUrl(
         url: String,
         quality: com.ayashii.kuro.data.settings.AudioQuality = com.ayashii.kuro.data.settings.AudioQuality.HIGH,
         subQualityOverride: com.ayashii.kuro.data.settings.AudioSubQuality? = null
-    ): String? = withContext(Dispatchers.IO) {
+    ): String? {
         val generation = accountGenerationOrNull()
         val subQuality = subQualityOverride ?: resolveActiveSubQuality(quality)
         val cacheKey = "$url#${quality.name}#${subQuality.name}"
@@ -2845,10 +2868,22 @@ class MusicRepository {
         synchronized(streamUrlCache) {
             streamUrlCache.get(cacheKey)?.let { (cachedUrl, timestamp) ->
                 if (now - timestamp < CACHE_EXPIRY_MS && TrustedHosts.isStreamUrl(cachedUrl)) {
-                    return@withContext cachedUrl
+                    return cachedUrl
                 }
             }
         }
+        return sharedStreamResolve("${generation ?: -1L}|$cacheKey") {
+            resolveAudioStreamUrlUncached(url, cacheKey, subQuality, generation)
+        }
+    }
+
+    private suspend fun resolveAudioStreamUrlUncached(
+        url: String,
+        cacheKey: String,
+        subQuality: com.ayashii.kuro.data.settings.AudioSubQuality,
+        generation: Long?
+    ): String? = withContext(Dispatchers.IO) {
+        val now = System.currentTimeMillis()
 
         try {
             ensureExtractorReady()
@@ -2975,7 +3010,30 @@ class MusicRepository {
         ResolvedStream(streamUrl, mime)
     }
 
-    suspend fun getFallbackStreamUrl(url: String): String? = withContext(Dispatchers.IO) {
+    suspend fun getFallbackStreamUrl(url: String): String? {
+        /* Fallback = opus maksimum, sama dengan kunci HIGH_OPUS_160:
+           pakai cache + single-flight yang sama, hasil resolve masuk
+           cache supaya error berikutnya tidak resolve dari nol. */
+        val generation = accountGenerationOrNull()
+        val cacheKey = "$url#HIGH#HIGH_OPUS_160"
+        val now = System.currentTimeMillis()
+        synchronized(streamUrlCache) {
+            streamUrlCache.get(cacheKey)?.let { (cachedUrl, timestamp) ->
+                if (now - timestamp < CACHE_EXPIRY_MS && TrustedHosts.isStreamUrl(cachedUrl)) {
+                    return cachedUrl
+                }
+            }
+        }
+        return sharedStreamResolve("${generation ?: -1L}|$cacheKey") {
+            resolveFallbackStreamUrlUncached(url, cacheKey, generation)
+        }
+    }
+
+    private suspend fun resolveFallbackStreamUrlUncached(
+        url: String,
+        cacheKey: String,
+        generation: Long?
+    ): String? = withContext(Dispatchers.IO) {
         try {
             ensureExtractorReady()
             val streamInfo = StreamInfo.getInfo(service, url)
@@ -2987,7 +3045,17 @@ class MusicRepository {
                 it.format?.name.equals("webm", ignoreCase = true) ||
                 it.format?.name.equals("opus", ignoreCase = true)
             }.maxByOrNull { it.averageBitrate }
-            opusStream?.content ?: httpAudios.maxByOrNull { it.averageBitrate }?.content
+            val resolved = opusStream?.content
+                ?: httpAudios.maxByOrNull { it.averageBitrate }?.content
+            if (resolved != null && isGenerationCurrent(generation)) {
+                synchronized(streamUrlCache) {
+                    streamUrlCache.put(
+                        cacheKey,
+                        Pair(resolved, System.currentTimeMillis())
+                    )
+                }
+            }
+            resolved
         } catch (_: Exception) {
             null
         }

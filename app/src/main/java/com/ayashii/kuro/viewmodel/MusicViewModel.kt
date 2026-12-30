@@ -199,7 +199,10 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         synchronized(favoritesPersistLock) {
             val arr = JSONArray()
             localOnlyFavoriteIds.sorted().forEach { arr.put(it) }
-            favPrefs.edit().putString("fav_local_only_ids", arr.toString()).commit()
+            val raw = arr.toString()
+            if (favPrefs.safeGetString("fav_local_only_ids", null) != raw) {
+                favPrefs.edit().putString("fav_local_only_ids", raw).commit()
+            }
         }
     }
 
@@ -1207,8 +1210,12 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
         lyricsJob?.cancel()
         lyricsJob = viewModelScope.launch(Dispatchers.IO) {
-            _isLoadingLyrics.value = true
             _currentLyrics.value = null
+            /* Efisiensi batch 1: debounce 1,5 dtk; skip cepat tidak
+               memulai rantai fetch lirik untuk track yang lewat. */
+            delay(1_500L)
+            if (_currentTrack.value?.id != track.id) return@launch
+            _isLoadingLyrics.value = true
             try {
                 val data = lyricsRepository.getLyrics(
                     trackId = track.id,

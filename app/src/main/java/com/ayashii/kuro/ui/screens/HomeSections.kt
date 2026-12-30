@@ -470,11 +470,13 @@ internal fun HomeMonochromeSkeleton() {
     /* Reduce motion: skeleton statis di alpha tengah, transisi tak
        hingga tidak dibuat sama sekali. */
     val reduceMotion = rememberReduceMotion()
-    val pulseAlpha: Float = if (reduceMotion) {
-        0.45f
+    /* State, bukan Float: dibaca di drawBehind saja, subtree skeleton
+       tidak recompose tiap frame pulse. */
+    val pulseAlphaState: androidx.compose.runtime.State<Float> = if (reduceMotion) {
+        remember { androidx.compose.runtime.mutableFloatStateOf(0.45f) }
     } else {
         val pulseTransition = rememberInfiniteTransition(label = "home_skeleton_pulse")
-        val animatedPulseAlpha by pulseTransition.animateFloat(
+        pulseTransition.animateFloat(
             initialValue = 0.28f,
             targetValue = 0.62f,
             animationSpec = infiniteRepeatable(
@@ -483,7 +485,6 @@ internal fun HomeMonochromeSkeleton() {
             ),
             label = "skeleton_alpha"
         )
-        animatedPulseAlpha
     }
     val baseColor = colors.card
     Column(
@@ -498,7 +499,7 @@ internal fun HomeMonochromeSkeleton() {
                 .height(22.dp)
                 .drawBehind {
                     drawRoundRect(
-                        color = baseColor.copy(alpha = pulseAlpha),
+                        color = baseColor.copy(alpha = pulseAlphaState.value),
                         cornerRadius = CornerRadius(8.dp.toPx())
                     )
                 }
@@ -513,7 +514,7 @@ internal fun HomeMonochromeSkeleton() {
                         .size(KuroSpacing.huge)
                         .drawBehind {
                             drawRoundRect(
-                                color = baseColor.copy(alpha = pulseAlpha),
+                                color = baseColor.copy(alpha = pulseAlphaState.value),
                                 cornerRadius = CornerRadius(KuroRadius.lg.toPx())
                             )
                         }
@@ -529,7 +530,7 @@ internal fun HomeMonochromeSkeleton() {
                             .height(14.dp)
                             .drawBehind {
                                 drawRoundRect(
-                                    color = baseColor.copy(alpha = pulseAlpha),
+                                    color = baseColor.copy(alpha = pulseAlphaState.value),
                                     cornerRadius = CornerRadius(4.dp.toPx())
                                 )
                             }
@@ -540,7 +541,7 @@ internal fun HomeMonochromeSkeleton() {
                             .height(11.dp)
                             .drawBehind {
                                 drawRoundRect(
-                                    color = baseColor.copy(alpha = pulseAlpha * 0.8f),
+                                    color = baseColor.copy(alpha = pulseAlphaState.value * 0.8f),
                                     cornerRadius = CornerRadius(4.dp.toPx())
                                 )
                             }
@@ -556,7 +557,7 @@ internal fun HomeMonochromeSkeleton() {
                         .size(156.dp)
                         .drawBehind {
                             drawRoundRect(
-                                color = baseColor.copy(alpha = pulseAlpha * 0.85f),
+                                color = baseColor.copy(alpha = pulseAlphaState.value * 0.85f),
                                 cornerRadius = CornerRadius(KuroRadius.xl.toPx())
                             )
                         }

@@ -2229,9 +2229,18 @@ class PlaybackService : MediaSessionService() {
                     HistoryStore.getInstance(this@PlaybackService).recordTrackPlayed(updatedTrack)
                 }
                 if (offlineUri == null && stillSameAccount && AuthManager.getInstance().isLoggedIn()) {
+                    /* Efisiensi batch 1: reporting (POST /player + 2 ping)
+                       ditunda 30 dtk dan hanya dikirim bila track yang
+                       sama masih diputar; skip dini tidak membayarnya,
+                       dan watchtime et=30 jadi jujur. */
                     launch(Dispatchers.IO) {
-                        runCatching {
-                            repository.reportPlaybackToYouTubeMusic(updatedTrack.id, generation)
+                        delay(30_000L)
+                        if (PlayerQueueManager.currentTrack.value?.id == updatedTrack.id &&
+                            AuthManager.getInstance().isLoggedIn()
+                        ) {
+                            runCatching {
+                                repository.reportPlaybackToYouTubeMusic(updatedTrack.id, generation)
+                            }
                         }
                     }
                 }
@@ -2535,6 +2544,9 @@ class PlaybackService : MediaSessionService() {
        logout, which loadPersistedQueue would accept as untagged).
        [expectedGeneration] additionally binds a debounced persist to
        the session that scheduled it. */
+    @Volatile
+    private var lastPersistedQueueSignature: String? = null
+
     private fun persistQueueNow(expectedGeneration: Long? = null) {
         try {
             val generation = expectedGeneration ?: runCatching {
@@ -2578,6 +2590,12 @@ class PlaybackService : MediaSessionService() {
                 })
             }
             val serialized = array.toString()
+            /* Dirty-check: emisi metadata track yang sama (streamUrl
+               dibersihkan saat persist) menghasilkan serialized sama;
+               lewati tulis prefs utuh bila tidak ada yang berubah. */
+            val signature = "$currentIndex|$repeatMode|$shuffle|" +
+                "${fingerprint.orEmpty()}|$serialized"
+            if (signature == lastPersistedQueueSignature) return
             synchronized(queuePersistLock) {
                 if (!isQueuePersistGenerationCurrent(generation, fingerprint)) return
                 prefs.edit()
@@ -2589,6 +2607,7 @@ class PlaybackService : MediaSessionService() {
                        one read at write time after a switch. */
                     .putString(KEY_QUEUE_ACCOUNT_FP, fingerprint.orEmpty())
                     .apply()
+                lastPersistedQueueSignature = signature
             }
         } catch (e: Exception) {
             Log.w(TAG, "Unable to persist queue: ${e.message}")

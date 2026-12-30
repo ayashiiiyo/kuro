@@ -613,6 +613,31 @@ class LyricsRepository(private val context: Context) {
            is not served blindly but kept as a fallback while the
            providers get one revalidation chance to upgrade it
            (plain -> synced, wrong duration -> corrected). */
+        /* Efisiensi batch 1: cache memori fresh dicek sebelum baca+
+           parse dua file disk. Identity tetap dijaga (trackId sama);
+           entri mem yang perlu revalidasi jatuh ke jalur disk lama. */
+        val memLangEarly = if (translate) getMemCache(cacheKey) else null
+        val memBaseEarly = getMemCache(trackId)
+        if (translate && memLangEarly != null &&
+            identityMatches(memLangEarly.data, trackId, title, artist) &&
+            translationCompleteness(memLangEarly.data.lines) > 0.0 &&
+            !needsRevalidation(
+                memLangEarly.data, memLangEarly.cachedAtMs,
+                translationCompleteness(memLangEarly.data.lines) >= TRANSLATION_COMPLETE_RATIO,
+                duration
+            )
+        ) {
+            clearNegativeCache(trackId, emptyMarker)
+            return@withContext memLangEarly.data
+        }
+        if (!translate && memBaseEarly != null &&
+            identityMatches(memBaseEarly.data, trackId, title, artist) &&
+            !needsRevalidation(memBaseEarly.data, memBaseEarly.cachedAtMs, null, duration)
+        ) {
+            clearNegativeCache(trackId, emptyMarker)
+            return@withContext memBaseEarly.data
+        }
+
         val baseCached = readCachedLyrics(baseDiskFile)
             ?.takeIf { identityMatches(it.data, trackId, title, artist) }
         val langCached = if (translate) {

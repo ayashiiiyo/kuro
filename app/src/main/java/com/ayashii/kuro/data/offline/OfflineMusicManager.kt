@@ -729,7 +729,10 @@ class OfflineMusicManager private constructor(private val context: Context) {
         track: Track,
         subQuality: AudioSubQuality = SettingsManager.getInstance().downloadSubQuality.value
     ) {
-        startDownload(track, subQuality, gate = null)
+        /* Efisiensi batch 1: single download ikut gate maks 2 yang
+           sama dengan batch; tap banyak track tidak lagi paralel
+           tak terbatas melawan playback. */
+        startDownload(track, subQuality, gate = batchDownloadSemaphore)
     }
 
     /* Batch entry point: every track is claimed up front (progress entry, so

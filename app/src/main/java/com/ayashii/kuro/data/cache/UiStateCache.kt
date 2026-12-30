@@ -68,6 +68,9 @@ object UiStateCache {
        lastWrittenSeq by this object's monitor (the file lock). */
     private var nextSaveSeq: Long = 0L
     private var lastWrittenSeq: Long = 0L
+    /* Dirty-check: hash isi snapshot terakhir yang benar-benar
+       ditulis (tanpa savedAtMs); snapshot identik tidak ditulis ulang. */
+    private var lastWrittenContentHash: Int? = null
     /* Bumped when the snapshot is cleared (logout / account switch) or
        checked against a new account on login. Saves captured under an
        older epoch are dropped instead of writing the previous account's
@@ -81,6 +84,7 @@ object UiStateCache {
             pendingSave = null
             lastSavedAtMs = 0L
         }
+        synchronized(this) { lastWrittenContentHash = null }
         runCatching {
             synchronized(this) {
                 File(context.cacheDir, SNAPSHOT_FILE).delete()
@@ -248,7 +252,15 @@ object UiStateCache {
                 ) {
                     return@runCatching
                 }
+                val savedAt = root.remove("savedAtMs")
+                val contentHash = root.toString().hashCode()
+                root.put("savedAtMs", savedAt)
+                if (contentHash == lastWrittenContentHash) {
+                    lastWrittenSeq = saveSeq
+                    return@runCatching
+                }
                 writeSnapshotFile(context, root.toString())
+                lastWrittenContentHash = contentHash
                 lastWrittenSeq = saveSeq
             }
         }

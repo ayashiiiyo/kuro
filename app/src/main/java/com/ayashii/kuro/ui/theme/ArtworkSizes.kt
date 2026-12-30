@@ -38,10 +38,19 @@ private val ARTWORK_TRAILING_PARAM_REGEX = Regex("=[^=&?]*$")
  */
 fun Track.artworkUrl(bucket: ArtworkBucket): String {
     val sized = thumbnailUrlForDisplay(bucket.pixels)
-    if (bucket != ArtworkBucket.SMALL) return sized
-    return sized
-        .replace("/hqdefault.jpg", "/mqdefault.jpg")
-        .replace("/hqdefault.webp", "/mqdefault.webp")
+    /* maxresdefault (1280x720) tidak boleh bocor ke slot kecil/sedang:
+       SMALL -> mqdefault, MEDIUM -> hqdefault, LARGE tetap maxres. */
+    return when (bucket) {
+        ArtworkBucket.SMALL -> sized
+            .replace("/maxresdefault.jpg", "/mqdefault.jpg")
+            .replace("/maxresdefault.webp", "/mqdefault.webp")
+            .replace("/hqdefault.jpg", "/mqdefault.jpg")
+            .replace("/hqdefault.webp", "/mqdefault.webp")
+        ArtworkBucket.MEDIUM -> sized
+            .replace("/maxresdefault.jpg", "/hqdefault.jpg")
+            .replace("/maxresdefault.webp", "/hqdefault.webp")
+        ArtworkBucket.LARGE -> sized
+    }
 }
 
 /**
@@ -69,10 +78,17 @@ fun String?.artworkUrl(bucket: ArtworkBucket): String? {
     }
     val noFragment = url.substringBefore('#')
     if (host == "ytimg.com" || host.endsWith(".ytimg.com")) {
-        if (bucket != ArtworkBucket.SMALL) return noFragment
-        return noFragment
-            .replace("/hqdefault.jpg", "/mqdefault.jpg")
-            .replace("/hqdefault.webp", "/mqdefault.webp")
+        return when (bucket) {
+            ArtworkBucket.SMALL -> noFragment
+                .replace("/maxresdefault.jpg", "/mqdefault.jpg")
+                .replace("/maxresdefault.webp", "/mqdefault.webp")
+                .replace("/hqdefault.jpg", "/mqdefault.jpg")
+                .replace("/hqdefault.webp", "/mqdefault.webp")
+            ArtworkBucket.MEDIUM -> noFragment
+                .replace("/maxresdefault.jpg", "/hqdefault.jpg")
+                .replace("/maxresdefault.webp", "/mqdefault.webp")
+            ArtworkBucket.LARGE -> noFragment
+        }
     }
     val isGoogleHost = host == "googleusercontent.com" || host.endsWith(".googleusercontent.com") ||
         host == "ggpht.com" || host.endsWith(".ggpht.com")
